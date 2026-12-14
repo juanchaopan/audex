@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Audex Settings — General (Validation Error)</title>
+  <link rel="stylesheet" href="shared.css" />
+</head>
+<body>
+  <div class="window-shell">
+    <div class="titlebar">
+      <div class="titlebar-left">
+        <span class="app-badge">A</span>
+        <span>Audex Settings</span>
+      </div>
+      <div class="win-controls"><span>&#8211;</span><span>&#10005;</span></div>
+    </div>
+
+    <div class="tabs">
+      <div class="tab active">General</div>
+      <div class="tab">Models</div>
+      <div class="tab">Audio &amp; Subtitles</div>
+    </div>
+
+    <div class="content">
+      <div class="card">
+        <div class="card-title">Transcript Output</div>
+        <div class="field-col">
+          <div class="label">Output folder</div>
+          <div class="input-group">
+            <div class="input error">\\fileserver\shared\transcripts</div>
+            <div class="btn">Browse…</div>
+            <div class="btn disabled">Open Folder</div>
+          </div>
+          <div class="error-banner">
+            <strong>!</strong>
+            <span>Output folder must be a local path and cannot use UNC/device prefixes or parent traversal ('..').</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Listening Mode</div>
+        <div class="radio-row">
+          <span class="radio-dot checked"></span>
+          <div class="field-col">
+            <div class="label">Auto-listen (Voice-activated)</div>
+            <div class="hint">Monitors audio with CPU Silero VAD (~34 MB RAM, 0 MB VRAM) and starts transcribing within 300 ms of speech.</div>
+          </div>
+        </div>
+        <div class="radio-row">
+          <span class="radio-dot"></span>
+          <div class="field-col">
+            <div class="label">Always-on</div>
+            <div class="hint">Continuously keeps the transcription worker active while listening is enabled.</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Startup &amp; Resource Management</div>
+        <div class="check-row">
+          <span class="checkbox checked">&#10003;</span>
+          <div class="field-col">
+            <div class="label">Launch Audex at Windows sign-in</div>
+            <div class="hint">Starts minimized in the Windows system tray under the current user account (HKCU Run).</div>
+          </div>
+        </div>
+        <div class="field-row">
+          <div class="field-col">
+            <div class="label">End session after continuous silence (seconds)</div>
+            <div class="hint">Range: 10–300 s.</div>
+          </div>
+          <div class="input short">30</div>
+        </div>
+        <div class="field-row">
+          <div class="field-col">
+            <div class="label">Release worker &amp; VRAM after idle timeout (seconds)</div>
+            <div class="hint">Range: 15–600 s.</div>
+          </div>
+          <div class="input short">60</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="footer">
+      <div style="display:flex;align-items:center;gap:8px;font-size:12px;color:#8b1c12;">
+        <span class="status-dot red"></span>
+        <span>Fix validation errors before saving. Previous settings remain active.</span>
+      </div>
+      <div style="display:flex;gap:8px;">
+        <div class="btn disabled">Save</div>
+        <div class="btn">Close</div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Audex Settings — Audio & Subtitles</title>
+  <link rel="stylesheet" href="shared.css" />
+  <style>
+    .meter-track {
+      height: 10px;
+      background: #e5e7eb;
+      border-radius: 5px;
+      overflow: hidden;
+      position: relative;
+    }
+    .meter-fill-me {
+      height: 100%;
+      width: 58%;
+      background: linear-gradient(90deg, #0078d4, #28a8ea);
+      border-radius: 5px;
+    }
+    .meter-fill-remote {
+      height: 100%;
+      width: 74%;
+      background: linear-gradient(90deg, #d97706, #f59e0b);
+      border-radius: 5px;
+    }
+    .slider-track {
+      width: 220px;
+      height: 4px;
+      background: #c8c8c8;
+      border-radius: 2px;
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+    .slider-fill {
+      width: 28%;
+      height: 4px;
+      background: var(--accent);
+      border-radius: 2px;
+    }
+    .slider-thumb {
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: #fff;
+      border: 4px solid var(--accent);
+      margin-left: -8px;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.25);
+    }
+    .preview-box {
+      background: rgba(20, 22, 26, 0.92);
+      border: 1px solid rgba(255,255,255,0.14);
+      border-radius: 8px;
+      padding: 10px 12px;
+      color: #f9fafb;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .prev-line {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      font-size: 16px;
+      line-height: 1.35;
+    }
+    .tag-me {
+      background: #1d4ed8;
+      color: #eff6ff;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 4px;
+    }
+    .tag-remote {
+      background: #b45309;
+      color: #fffbeb;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 4px;
+    }
+  </style>
+</head>
+<body>
+  <div class="window-shell">
+    <div class="titlebar">
+      <div class="titlebar-left">
+        <span class="app-badge">A</span>
+        <span>Audex Settings</span>
+      </div>
+      <div class="win-controls"><span>&#8211;</span><span>&#10005;</span></div>
+    </div>
+
+    <div class="tabs">
+      <div class="tab">General</div>
+      <div class="tab">Models</div>
+      <div class="tab active">Audio &amp; Subtitles</div>
+    </div>
+
+    <div class="content">
+      <div class="card">
+        <div class="field-row">
+          <div class="card-title">Live Dual-Source WASAPI Capture</div>
+          <span class="pill green">Hot-plug &amp; Sleep/Wake Recovery Active</span>
+        </div>
+
+        <div class="field-col" style="gap:5px;">
+          <div class="field-row">
+            <span class="label">Microphone (Me) — Shure MV7 USB (16 kHz mono)</span>
+            <span class="hint">-14 dBFS</span>
+          </div>
+          <div class="meter-track"><div class="meter-fill-me"></div></div>
+        </div>
+
+        <div class="field-col" style="gap:5px;">
+          <div class="field-row">
+            <span class="label">System Playback (Remote) — Speakers (Realtek Audio) [Loopback]</span>
+            <span class="hint">-9 dBFS</span>
+          </div>
+          <div class="meter-track"><div class="meter-fill-remote"></div></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Remote Multi-Speaker Handling</div>
+        <div class="check-row">
+          <span class="checkbox checked">&#10003;</span>
+          <div class="field-col">
+            <div class="label">Enable remote speaker diarization (Remote 1 / Remote 2)</div>
+            <div class="hint">Runs pyannote + 3dspeaker on CPU (0 MB VRAM) when the diarization pack is installed.</div>
+          </div>
+        </div>
+        <div class="check-row">
+          <span class="checkbox checked">&#10003;</span>
+          <div class="field-col">
+            <div class="label">Enable on-demand 2-speaker overlap separation (Conv-TasNet)</div>
+            <div class="hint">Triggered only during detected 2-speaker overlaps; degrades cleanly to [Overlap] tags if uninstalled or &gt;2 speakers talk simultaneously.</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Floating Subtitle Overlay</div>
+        <div class="field-row">
+          <div class="field-col">
+            <div class="label">Subtitle font size</div>
+            <div class="hint">Range: 14–32 pt · Applies immediately to the bottom-right overlay with HiDPI &amp; CJK font fallback.</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:12px;">
+            <div class="slider-track">
+              <div class="slider-fill"></div>
+              <div class="slider-thumb"></div>
+            </div>
+            <span style="font-weight:600;min-width:38px;text-align:right;">18 pt</span>
+          </div>
+        </div>
+        <div class="preview-box">
+          <div class="prev-line"><span class="tag-me">Me</span><span>Let's review the Q4 milestone timeline.</span></div>
+          <div class="prev-line"><span class="tag-remote">Remote 1</span><span>下周三发布前完成压力测试。</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="footer">
+      <div style="display:flex;align-items:center;gap:8px;font-size:12px;color:#444;">
+        <span class="status-dot green"></span>
+        <span>Dual capture active · Zero raw audio written to disk</span>
+      </div>
+      <div style="display:flex;gap:8px;">
+        <div class="btn primary">Save</div>
+        <div class="btn">Close</div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

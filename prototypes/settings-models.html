@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Audex Settings — Models</title>
+  <link rel="stylesheet" href="shared.css" />
+  <style>
+    .model-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+    .model-table th {
+      text-align: left;
+      font-weight: 600;
+      color: var(--text-secondary);
+      padding: 5px 6px;
+      border-bottom: 1px solid var(--border-card);
+      font-size: 11px;
+    }
+    .model-table td {
+      padding: 5px 6px;
+      border-bottom: 1px solid #f0f0f0;
+      vertical-align: middle;
+    }
+    .model-table td:nth-child(5),
+    .model-table td:nth-child(3) {
+      white-space: nowrap;
+    }
+    .model-table tr:last-child td { border-bottom: none; }
+    .model-name { font-weight: 600; color: var(--text-primary); }
+    .model-sub { font-size: 10.5px; color: var(--text-secondary); }
+    .progress-wrap {
+      width: 112px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .progress-bar {
+      height: 5px;
+      background: #e5e7eb;
+      border-radius: 3px;
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 42%;
+      background: var(--accent);
+    }
+    .addon-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 0;
+      border-top: 1px solid #f0f0f0;
+    }
+    .addon-row:first-of-type { border-top: none; padding-top: 0; }
+  </style>
+</head>
+<body>
+  <div class="window-shell">
+    <div class="titlebar">
+      <div class="titlebar-left">
+        <span class="app-badge">A</span>
+        <span>Audex Settings</span>
+      </div>
+      <div class="win-controls"><span>&#8211;</span><span>&#10005;</span></div>
+    </div>
+
+    <div class="tabs">
+      <div class="tab">General</div>
+      <div class="tab active">Models</div>
+      <div class="tab">Audio &amp; Subtitles</div>
+    </div>
+
+    <div class="content" style="gap:10px;">
+      <div class="card" style="padding:10px 14px;">
+        <div class="field-row">
+          <div class="field-col">
+            <div class="label">Execution Provider</div>
+            <div class="hint">INT8 profiles automatically run on CPU (0 MB VRAM); DirectML / opt-in CUDA accelerates FP32/FP16 separation &amp; GPU Whisper.</div>
+          </div>
+          <div class="select"><span>Auto (DirectML + CPU)</span><span>&#9662;</span></div>
+        </div>
+        <div class="field-row" style="border-top:1px solid #f0f0f0;padding-top:8px;">
+          <div class="field-col">
+            <div class="label">Auto-Listen VAD · Silero VAD v6.3 (MIT · 1.2 MB · CPU)</div>
+          </div>
+          <span class="pill green">Installed &amp; Verified (SHA-256)</span>
+        </div>
+      </div>
+
+      <div class="card" style="padding:10px 12px;gap:6px;">
+        <div class="field-row">
+          <div class="card-title">Speech-to-Text Model Catalog (Explicit User Download Only)</div>
+          <div style="display:flex;gap:6px;">
+            <div class="btn sm">Import Offline Folder…</div>
+            <div class="btn sm">Rebuild Cache</div>
+          </div>
+        </div>
+
+        <table class="model-table">
+          <thead>
+            <tr>
+              <th>Profile</th>
+              <th>Tier / VRAM</th>
+              <th>Mode</th>
+              <th>Languages</th>
+              <th>Size</th>
+              <th style="text-align:right;">Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>
+                <div class="model-name">Streaming Bilingual EN/ZH</div>
+                <div class="model-sub">Zipformer · Apache-2.0 · CPU</div>
+              </td>
+              <td><span class="pill blue">Ultra-light &le;300M</span></td>
+              <td>Streaming</td>
+              <td>EN, ZH</td>
+              <td>189 MB</td>
+              <td style="text-align:right;"><span class="pill green">Active</span></td>
+            </tr>
+            <tr>
+              <td>
+                <div class="model-name">Streaming English</div>
+                <div class="model-sub">Zipformer · Apache-2.0 · CPU</div>
+              </td>
+              <td><span class="pill blue">Ultra-light &le;300M</span></td>
+              <td>Streaming</td>
+              <td>English</td>
+              <td>69 MB</td>
+              <td style="text-align:right;"><div class="btn sm">Set Active</div></td>
+            </tr>
+            <tr>
+              <td>
+                <div class="model-name">Fast Multilingual CJK+EN</div>
+                <div class="model-sub">SenseVoice · FunAudioLLM · CPU</div>
+              </td>
+              <td><span class="pill blue">Ultra-light &le;300M</span></td>
+              <td>Chunked</td>
+              <td>EN, ZH, JA, KO</td>
+              <td>229 MB</td>
+              <td style="text-align:right;">
+                <div style="display:inline-flex;align-items:center;gap:6px;">
+                  <div class="progress-wrap">
+                    <div class="model-sub" style="text-align:right;">42% · 96/229 MB</div>
+                    <div class="progress-bar"><div class="progress-fill"></div></div>
+                  </div>
+                  <div class="btn sm danger">Cancel</div>
+                </div>
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <div class="model-name">Fast English (Punctuated)</div>
+                <div class="model-sub">Moonshine Base · MIT · CPU</div>
+              </td>
+              <td><span class="pill blue">Ultra-light &le;300M</span></td>
+              <td>Chunked</td>
+              <td>English</td>
+              <td>64 MB</td>
+              <td style="text-align:right;"><div class="btn sm primary">Download</div></td>
+            </tr>
+            <tr>
+              <td>
+                <div class="model-name">Multilingual 99-Lang Compact</div>
+                <div class="model-sub">Whisper Base int8 · MIT · CPU</div>
+              </td>
+              <td><span class="pill blue">Ultra-light &le;300M</span></td>
+              <td>Chunked</td>
+              <td>99 langs</td>
+              <td>102 MB</td>
+              <td style="text-align:right;"><div class="btn sm primary">Download</div></td>
+            </tr>
+            <tr>
+              <td>
+                <div class="model-name">EU + EN High-Precision</div>
+                <div class="model-sub">Parakeet-TDT 0.6B v3 · CC-BY-4.0</div>
+              </td>
+              <td><span class="pill amber">Balanced &le;600M</span></td>
+              <td>Chunked</td>
+              <td>25 EU + EN</td>
+              <td>639 MB</td>
+              <td style="text-align:right;"><div class="btn sm primary">Download</div></td>
+            </tr>
+            <tr>
+              <td>
+                <div class="model-name">Multilingual 99-Lang GPU</div>
+                <div class="model-sub">Whisper Base FP32 · MIT · Opt-in CUDA</div>
+              </td>
+              <td><span class="pill purple">High-acc &le;2G</span></td>
+              <td>Chunked</td>
+              <td>99 langs</td>
+              <td>398 MB</td>
+              <td style="text-align:right;"><div class="btn sm primary">Download</div></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="card" style="padding:10px 14px;gap:4px;">
+        <div class="card-title">Optional Remote Diarization &amp; Overlap Separation Packs</div>
+        <div class="addon-row">
+          <div>
+            <div class="model-name">Remote Speaker Diarization (pyannote + 3dspeaker · 39 MB · CPU)</div>
+            <div class="model-sub">MIT / Apache-2.0 · Labels Remote 1 / Remote 2 and detects overlap windows.</div>
+          </div>
+          <span class="pill green">Installed</span>
+        </div>
+        <div class="addon-row">
+          <div>
+            <div class="model-name">2-Speaker Overlap Separation (Conv-TasNet · 19 MB · DirectML/CUDA/CPU)</div>
+            <div class="model-sub">CC-BY-SA-4.0 (attribution included) · Triggered only during 2-speaker remote overlap.</div>
+          </div>
+          <div class="btn sm primary">Download</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="footer">
+      <div class="hint">Cache: %LOCALAPPDATA%\Audex\models · Zero automatic network calls.</div>
+      <div style="display:flex;gap:8px;">
+        <div class="btn primary">Save</div>
+        <div class="btn">Close</div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

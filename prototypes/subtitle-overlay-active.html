@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Audex Floating Subtitle Overlay — Active State</title>
+  <link rel="stylesheet" href="shared.css" />
+  <style>
+    body {
+      background: linear-gradient(145deg, #dbeafe 0%, #e2e8f0 50%, #cbd5e1 100%);
+      height: 320px;
+      display: flex;
+      flex-direction: column;
+      justify-content: flex-end;
+      overflow: hidden;
+    }
+    .desktop-area {
+      flex: 1;
+      position: relative;
+      display: flex;
+      align-items: flex-end;
+      justify-content: flex-end;
+      padding: 16px 20px;
+    }
+    .bg-app-hint {
+      position: absolute;
+      top: 14px;
+      left: 18px;
+      color: #475569;
+      font-size: 11.5px;
+      background: rgba(255,255,255,0.68);
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid rgba(148,163,184,0.4);
+    }
+    .overlay-card {
+      width: 580px;
+      background: rgba(18, 20, 24, 0.88);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 10px;
+      padding: 12px 15px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.32);
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      color: #ffffff;
+    }
+    .sub-line {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      font-size: 15.5px;
+      line-height: 1.38;
+    }
+    .ts {
+      font-size: 11px;
+      color: #9ca3af;
+      font-variant-numeric: tabular-nums;
+      flex-shrink: 0;
+    }
+    .spk {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 1px 7px;
+      border-radius: 4px;
+      flex-shrink: 0;
+    }
+    .spk.me { background: #1d4ed8; color: #eff6ff; }
+    .spk.r1 { background: #b45309; color: #fffbeb; }
+    .spk.r2 { background: #0f766e; color: #f0fdfa; }
+    .ovl {
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: rgba(255, 255, 255, 0.14);
+      color: #e5e7eb;
+      flex-shrink: 0;
+    }
+    .text-final { color: #f9fafb; }
+    .text-partial {
+      color: #cbd5e1;
+      font-style: italic;
+    }
+    .stream-dot {
+      display: inline-block;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #38bdf8;
+      margin-left: 4px;
+      vertical-align: middle;
+    }
+    .taskbar {
+      height: 44px;
+      background: rgba(24, 27, 33, 0.94);
+      border-top: 1px solid rgba(255,255,255,0.1);
+      padding: 0 18px;
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 14px;
+      color: #e5e7eb;
+      font-size: 11.5px;
+    }
+    .tray-glyph {
+      width: 18px;
+      height: 18px;
+      border-radius: 4px;
+      background: #d97706;
+      color: #fff;
+      font-size: 10px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+  </style>
+</head>
+<body>
+  <div class="desktop-area">
+    <div class="bg-app-hint">Click-through · Always-on-top · Direct2D/DirectWrite · 18 pt (HiDPI + CJK)</div>
+    <div class="overlay-card">
+      <div class="sub-line">
+        <span class="ts">14:32</span>
+        <span class="spk me">Me</span>
+        <span class="text-final">Let's confirm the Q4 release checklist before we wrap up.</span>
+      </div>
+      <div class="sub-line">
+        <span class="ts">14:32</span>
+        <span class="spk r1">Remote 1</span>
+        <span class="text-final">下周三发布前完成压力测试，DirectML 显存已稳定在 0 MB 空闲。</span>
+      </div>
+      <div class="sub-line">
+        <span class="ts">14:32</span>
+        <span class="spk r2">Remote 2</span>
+        <span class="ovl">Overlap</span>
+        <span class="text-final">I will verify the Windows installer upgrade path tonight.</span>
+      </div>
+      <div class="sub-line">
+        <span class="ts">14:32</span>
+        <span class="spk me">Me</span>
+        <span class="text-partial">Great, then I'll tag the release candidate right after…<span class="stream-dot"></span></span>
+      </div>
+    </div>
+  </div>
+
+  <div class="taskbar">
+    <span>^</span>
+    <span class="tray-glyph">A</span>
+    <span>ENG</span>
+    <span>14:32 · 2026/12/25</span>
+  </div>
+</body>
+</html>
