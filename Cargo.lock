@@ -82,7 +82,10 @@ dependencies = [
  "audex-core",
  "crossbeam-channel",
  "rubato",
+ "thiserror",
+ "tracing",
  "windows",
+ "windows-core",
 ]
 
 [[package]]
