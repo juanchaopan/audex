@@ -1,9 +1,12 @@
 //! Local speech-to-text inference adapter crate (ONNX Runtime: CUDA / `DirectML` / CPU).
 //!
-//! Houses the CPU Silero VAD runtime, parent↔worker stdio IPC envelopes, FFT spectrogram
-//! feature utilities, and the isolated user-initiated [`downloader`] module.
+//! Houses the CPU Silero VAD runtime, parent↔worker stdio IPC protocol ([`ipc`]),
+//! parent-side child worker supervisor ([`worker_client`]), FFT spectrogram feature
+//! utilities, and the isolated user-initiated [`downloader`] module.
 
 pub mod downloader;
+pub mod ipc;
+pub mod worker_client;
 
 use std::sync::Arc;
 
@@ -11,7 +14,16 @@ use audex_core::ports::{AudioFrame, PortError, SpeechRecognizer, TranscriptChunk
 use ort::ep::{CPU, CUDA, DirectML, ExecutionProviderDispatch};
 use rustfft::{Fft, FftPlanner};
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
+
+pub use downloader::{
+    DownloadError, DownloadProgress, ModelDownloader, delete_installed_profile,
+    import_offline_profile, is_profile_installed, list_installed_profiles,
+};
+pub use ipc::{
+    FRAME_KIND_JSON, FRAME_KIND_PCM_AUDIO, IpcAudioChunk, IpcError, MAX_IPC_FRAME_BYTES,
+    ParentMessage, WorkerRequest, WorkerResponse,
+};
+pub use worker_client::{ActiveWorkerInfo, ChildWorkerBackend, WorkerLaunchSpec};
 
 /// Execution provider preference for ONNX Runtime sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -43,15 +55,7 @@ pub fn plan_forward_fft(fft_len: usize) -> Arc<dyn Fft<f32>> {
     planner.plan_fft_forward(fft_len)
 }
 
-/// Errors produced by parent↔worker IPC serialization.
-#[derive(Debug, Error)]
-pub enum IpcError {
-    /// JSON framing serialization or deserialization failed.
-    #[error("worker IPC JSON error: {0}")]
-    Json(#[from] serde_json::Error),
-}
-
-/// Minimal JSON control envelope exchanged over anonymous stdio with `--inference-worker`.
+/// Minimal JSON control envelope retained for lightweight diagnostics and backward compatibility.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerEnvelope {
     /// Monotonic request identifier.

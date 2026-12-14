@@ -110,11 +110,15 @@ name = "audex-inference"
 version = "0.0.0"
 dependencies = [
  "audex-core",
+ "crossbeam-channel",
  "ort",
  "rustfft",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
  "thiserror",
+ "tracing",
  "ureq",
 ]
 
