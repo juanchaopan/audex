@@ -1,0 +1,159 @@
+name: Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Deployment target
+        required: true
+        type: choice
+        default: production
+        options:
+          - production
+      version:
+        description: Semantic version to deploy (e.g. 1.0.0); leave empty to use VERSION from main
+        required: false
+        type: string
+        default: ""
+
+permissions: {}
+
+jobs:
+  deploy:
+    name: deploy
+    runs-on: windows-2025
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve and checkout target release tag
+        shell: pwsh
+        env:
+          GITHUB_REF: ${{ github.ref }}
+          INPUT_TARGET: ${{ inputs.target }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          if ($env:GITHUB_REF -ne 'refs/heads/main') {
+            throw "Deploy workflow must be dispatched from refs/heads/main (got '$env:GITHUB_REF')."
+          }
+
+          if ($env:INPUT_TARGET -ne 'production') {
+            throw "Unsupported deployment target: '$env:INPUT_TARGET'"
+          }
+
+          $ver = $env:INPUT_VERSION.Trim()
+          if ([string]::IsNullOrWhiteSpace($ver)) {
+            $ver = ([System.IO.File]::ReadAllText('VERSION')).Trim()
+          }
+          if ($ver -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid semantic version: '$ver'"
+          }
+
+          $tag = "v$ver"
+          & git checkout --detach "refs/tags/$tag"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to checkout release tag $tag."
+          }
+
+          $tagVersion = ([System.IO.File]::ReadAllText('VERSION')).Trim()
+          if ($tagVersion -cne $ver) {
+            throw "VERSION at tag $tag ('$tagVersion') does not match requested version '$ver'."
+          }
+
+          Write-Host "Deploying Audex $tag to $env:INPUT_TARGET"
+          Add-Content -Path $env:GITHUB_ENV -Value "RELEASE_VERSION=$ver"
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          # renovate: datasource=crate depName=cargo-nextest
+          tool: cargo-nextest@0.9.152
+
+      - name: Set up Task
+        uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          # renovate: datasource=github-releases depName=go-task/task
+          version: "3.55.0"
+
+      - name: Set up .NET SDK for WiX
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          # renovate: datasource=dotnet-sdk depName=dotnet
+          dotnet-version: "10.0.102"
+
+      - name: Build release binary
+        run: task build-release
+
+      - name: Run desktop smoke check against release binary
+        run: task test-smoke-release
+
+      - name: Package portable zip and validated x64 MSI installer
+        run: task package -- -SkipBuild
+
+      - name: Publish artifacts to GitHub Release and verify
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $ver = $env:RELEASE_VERSION
+          $tag = "v$ver"
+          $zipName = "audex-$ver-windows-x64-portable.zip"
+          $msiName = "audex-$ver-windows-x64.msi"
+          $zipPath = "dist\$zipName"
+          $msiPath = "dist\$msiName"
+
+          $prevPref = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          & gh release view $tag --json tagName 2>$null | Out-Null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevPref
+
+          if (-not $releaseExists) {
+            $createArgs = @('release', 'create', $tag, '--title', $tag, '--notes', "Release $tag")
+            if ($ver -match '-') {
+              $createArgs += '--prerelease'
+            }
+            & gh @createArgs
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to create GitHub Release $tag."
+            }
+          } else {
+            $existingAssets = @(& gh release view $tag --json assets --jq '.assets[].name' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to inspect existing assets on release $tag."
+            }
+            foreach ($expected in @($zipName, $msiName)) {
+              if ($existingAssets -contains $expected) {
+                throw "Release asset '$expected' already exists on GitHub Release $tag; refusing to overwrite published release binaries."
+              }
+            }
+          }
+
+          & gh release upload $tag $zipPath $msiPath
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to upload release assets to $tag."
+          }
+
+          $assets = @(& gh release view $tag --json assets --jq '.assets[].name')
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to verify assets on release $tag."
+          }
+
+          foreach ($expected in @($zipName, $msiName)) {
+            if ($assets -notcontains $expected) {
+              throw "Expected asset '$expected' not found on GitHub Release $tag."
+            }
+          }
+
+          Write-Host "Verified published release assets for ${tag}: $($assets -join ', ')"

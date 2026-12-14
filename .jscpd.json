@@ -1,0 +1,14 @@
+{
+  "threshold": 5,
+  "minLines": 8,
+  "minTokens": 60,
+  "reporters": ["console"],
+  "ignore": [
+    "**/target/**",
+    "**/dist/**",
+    "**/node_modules/**",
+    "**/__screenshots__/**",
+    "**/*-snapshots/**"
+  ],
+  "path": ["crates"]
+}

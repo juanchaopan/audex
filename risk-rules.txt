@@ -1,0 +1,40 @@
+# Audex PR Risk Classification Rules
+# Read from main during PR evaluation. High beats low.
+# Branches matching release/* are always risk:high.
+# Anything not matching [high] or exclusively [low] is risk:medium.
+
+[high]
+.github/**
+.githooks/**
+.claude/**
+.codex/**
+.agents/**
+**/AGENTS.md
+**/CLAUDE.md
+**/GEMINI.md
+REVIEW.md
+risk-rules.txt
+Taskfile.yml
+scripts/**
+deny.toml
+rustfmt.toml
+clippy.toml
+.rumdl.toml
+.jscpd.json
+.gitleaks.toml
+rust-toolchain.toml
+renovate.json
+**/__screenshots__/**
+**/*-snapshots/**
+**/migrations/**
+crates/audex-audio/**
+crates/audex-inference/**
+crates/audex-core/src/storage/**
+installer/**
+**/.env*
+
+[low]
+.docs/**
+**/*.md
+**/*.txt
+LICENSE

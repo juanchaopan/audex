@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+
+task format
+task lint
+task check-secrets
+task check-docs
+task check-workflows

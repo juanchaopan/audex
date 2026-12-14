@@ -1,0 +1,64 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:best-practices"
+  ],
+  "vulnerabilityAlerts": {
+    "enabled": true
+  },
+  "packageRules": [
+    {
+      "description": "Production Cargo runtime dependencies use fix(deps)",
+      "matchManagers": ["cargo"],
+      "matchDepTypes": ["dependencies", "workspace.dependencies"],
+      "semanticCommitType": "fix",
+      "semanticCommitScope": "deps"
+    },
+    {
+      "description": "Dev-only workspace Cargo dependencies use chore(deps)",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": [
+        "rstest",
+        "mockall",
+        "proptest",
+        "tempfile",
+        "assert_cmd",
+        "criterion"
+      ],
+      "semanticCommitType": "chore",
+      "semanticCommitScope": "deps"
+    },
+    {
+      "description": "Dev/build Cargo dependencies use chore(deps)",
+      "matchManagers": ["cargo"],
+      "matchDepTypes": ["dev-dependencies", "build-dependencies"],
+      "semanticCommitType": "chore",
+      "semanticCommitScope": "deps"
+    },
+    {
+      "description": "Non-runtime managers use chore(deps)",
+      "matchManagers": [
+        "github-actions",
+        "rust-toolchain",
+        "nuget",
+        "custom.regex"
+      ],
+      "semanticCommitType": "chore",
+      "semanticCommitScope": "deps"
+    }
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Update pinned CLI tool and runtime versions in GitHub workflows and Taskfile.yml",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/.*\\.ya?ml$/",
+        "/^Taskfile\\.yml$/"
+      ],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>[^\\s]+) depName=(?<depName>[^\\s]+)(?: versioning=(?<versioning>[^\\s]+))?\\r?\\n\\s*(?:[A-Z0-9_]+|(?:node-|dotnet-)?version):\\s*[\"']?(?<currentValue>[^\"'\\s]+)[\"']?",
+        "# renovate: datasource=(?<datasource>[^\\s]+) depName=(?<depName>[^\\s]+)(?: versioning=(?<versioning>[^\\s]+))?\\r?\\n[^\\r\\n]*?@(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)"
+      ]
+    }
+  ]
+}

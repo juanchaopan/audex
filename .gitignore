@@ -1,0 +1,10 @@
+/target/
+/dist/
+secrets.local.env
+*.msi
+*.wixpdb
+.task/
+coverage/
+*.profraw
+*.profdata
+node_modules/

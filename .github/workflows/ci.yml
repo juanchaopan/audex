@@ -1,0 +1,377 @@
+name: CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+jobs:
+  step-check:
+    name: step-check
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify commit messages and step file boundaries
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REF: ${{ github.head_ref }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          if ($env:EVENT_NAME -ne 'pull_request') {
+            Write-Host 'Not a pull_request event; skipping step-check.'
+            exit 0
+          }
+
+          $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("audex-step-check-" + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+          try {
+            $stepScript = './scripts/check-step.ps1'
+
+            $prevPref = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            & git cat-file -e "origin/$($env:BASE_REF):scripts/check-step.ps1" 2>$null
+            $hasBaseStep = ($LASTEXITCODE -eq 0)
+            & git cat-file -e "origin/$($env:BASE_REF):scripts/check-commit-msg.ps1" 2>$null
+            $hasBaseMsg = ($LASTEXITCODE -eq 0)
+            $ErrorActionPreference = $prevPref
+
+            if ($hasBaseStep -and $hasBaseMsg) {
+              $stepContent = (& git show "origin/$($env:BASE_REF):scripts/check-step.ps1") -join "`n"
+              if ($LASTEXITCODE -ne 0) { throw 'Failed to load check-step.ps1 from base branch.' }
+              $msgContent = (& git show "origin/$($env:BASE_REF):scripts/check-commit-msg.ps1") -join "`n"
+              if ($LASTEXITCODE -ne 0) { throw 'Failed to load check-commit-msg.ps1 from base branch.' }
+
+              $stepScript = Join-Path $tmpDir 'check-step.ps1'
+              [System.IO.File]::WriteAllText($stepScript, $stepContent + "`n")
+              [System.IO.File]::WriteAllText((Join-Path $tmpDir 'check-commit-msg.ps1'), $msgContent + "`n")
+            }
+
+            & $stepScript `
+              -Mode range `
+              -BaseRef $env:BASE_SHA `
+              -HeadRef $env:HEAD_SHA `
+              -BranchName $env:HEAD_REF
+            if ($LASTEXITCODE -ne 0) {
+              exit $LASTEXITCODE
+            }
+          } finally {
+            if (Test-Path -LiteralPath $tmpDir) {
+              Remove-Item -LiteralPath $tmpDir -Recurse -Force
+            }
+          }
+
+  pr-title:
+    name: pr-title
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify pull request title
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          HEAD_REF: ${{ github.head_ref }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          if ($env:EVENT_NAME -ne 'pull_request') {
+            Write-Host 'Not a pull_request event; skipping pr-title.'
+            exit 0
+          }
+
+          $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("audex-pr-title-" + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+          try {
+            $msgScript = './scripts/check-commit-msg.ps1'
+
+            $prevPref = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            & git cat-file -e "origin/$($env:BASE_REF):scripts/check-commit-msg.ps1" 2>$null
+            $hasBaseMsg = ($LASTEXITCODE -eq 0)
+            $ErrorActionPreference = $prevPref
+
+            if ($hasBaseMsg) {
+              $msgContent = (& git show "origin/$($env:BASE_REF):scripts/check-commit-msg.ps1") -join "`n"
+              if ($LASTEXITCODE -ne 0) { throw 'Failed to load check-commit-msg.ps1 from base branch.' }
+              $msgScript = Join-Path $tmpDir 'check-commit-msg.ps1'
+              [System.IO.File]::WriteAllText($msgScript, $msgContent + "`n")
+            }
+
+            & $msgScript `
+              -Mode pr-title `
+              -Message $env:PR_TITLE `
+              -BranchName $env:HEAD_REF
+            if ($LASTEXITCODE -ne 0) {
+              exit $LASTEXITCODE
+            }
+          } finally {
+            if (Test-Path -LiteralPath $tmpDir) {
+              Remove-Item -LiteralPath $tmpDir -Recurse -Force
+            }
+          }
+
+  format:
+    name: format
+    runs-on: windows-2025
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Task
+        uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          # renovate: datasource=github-releases depName=go-task/task
+          version: "3.55.0"
+
+      - name: Check formatting
+        run: task format
+
+  lint:
+    name: lint
+    runs-on: windows-2025
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install cargo-machete
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          # renovate: datasource=crate depName=cargo-machete
+          tool: cargo-machete@0.10.1
+
+      - name: Set up Task
+        uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          # renovate: datasource=github-releases depName=go-task/task
+          version: "3.55.0"
+
+      - name: Run Clippy and cargo-machete
+        run: task lint
+
+  typecheck:
+    name: typecheck
+    runs-on: windows-2025
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Set up Task
+        uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          # renovate: datasource=github-releases depName=go-task/task
+          version: "3.55.0"
+
+      - name: Run strict typecheck
+        run: task typecheck
+
+  policy-and-security:
+    name: policy-and-security
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Task
+        uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          # renovate: datasource=github-releases depName=go-task/task
+          version: "3.55.0"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          # renovate: datasource=node-version depName=node
+          node-version: "26.13.1"
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          # renovate: datasource=crate depName=cargo-deny
+          tool: cargo-deny@0.22.3
+
+      - name: Install zizmor
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          # renovate: datasource=crate depName=zizmor
+          tool: zizmor@1.33.1
+
+      - name: Install pinned rumdl, gitleaks, and actionlint
+        shell: bash
+        env:
+          # renovate: datasource=github-releases depName=rvben/rumdl
+          RUMDL_VERSION: "0.4.2"
+          RUMDL_SHA256: "7aca5b15811abc34ce1a235d73b0936900a37dd09b639604f874f7d350610a92"
+          # renovate: datasource=github-releases depName=gitleaks/gitleaks
+          GITLEAKS_VERSION: "8.30.1"
+          GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+          # renovate: datasource=github-releases depName=rhysd/actionlint
+          ACTIONLINT_VERSION: "1.7.12"
+          ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+        run: |
+          set -euo pipefail
+          BIN_DIR="${HOME}/.local/bin"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          mkdir -p "$BIN_DIR"
+          cd "$TMP_DIR"
+
+          RUMDL_TAR="rumdl-v${RUMDL_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSLO "https://github.com/rvben/rumdl/releases/download/v${RUMDL_VERSION}/${RUMDL_TAR}"
+          printf '%s  %s\n' "${RUMDL_SHA256}" "${RUMDL_TAR}" | sha256sum -c -
+          tar -xzf "${RUMDL_TAR}" -C "$BIN_DIR" rumdl
+
+          GITLEAKS_TAR="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSLO "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${GITLEAKS_TAR}"
+          printf '%s  %s\n' "${GITLEAKS_SHA256}" "${GITLEAKS_TAR}" | sha256sum -c -
+          tar -xzf "${GITLEAKS_TAR}" -C "$BIN_DIR" gitleaks
+
+          ACTIONLINT_TAR="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl -fsSLO "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${ACTIONLINT_TAR}"
+          printf '%s  %s\n' "${ACTIONLINT_SHA256}" "${ACTIONLINT_TAR}" | sha256sum -c -
+          tar -xzf "${ACTIONLINT_TAR}" -C "$BIN_DIR" actionlint
+
+          chmod +x "${BIN_DIR}/rumdl" "${BIN_DIR}/gitleaks" "${BIN_DIR}/actionlint"
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+
+      - name: Run cargo-deny
+        run: task check-deny
+
+      - name: Run duplicate code check
+        run: task check-dup
+
+      - name: Run secret scan
+        run: task check-secrets
+
+      - name: Run Markdown lint
+        run: task check-docs
+
+      - name: Run workflow lint and security audit
+        run: task check-workflows
+
+  test:
+    name: test-${{ matrix.subject }}
+    runs-on: windows-2025
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        subject: [unit, component, integration, security, migration, e2e]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          # renovate: datasource=crate depName=cargo-nextest
+          tool: cargo-nextest@0.9.152
+
+      - name: Set up Task
+        uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          # renovate: datasource=github-releases depName=go-task/task
+          version: "3.55.0"
+
+      - name: Run ${{ matrix.subject }} tests
+        shell: pwsh
+        env:
+          TEST_SUBJECT: ${{ matrix.subject }}
+        run: task "test-$env:TEST_SUBJECT"
+
+  build-and-smoke:
+    name: build-and-smoke
+    runs-on: windows-2025
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          # renovate: datasource=crate depName=cargo-nextest
+          tool: cargo-nextest@0.9.152
+
+      - name: Set up Task
+        uses: arduino/setup-task@c0bc642852239c2689f73f4ea6459c29405f3c52 # v3.0.0
+        with:
+          # renovate: datasource=github-releases depName=go-task/task
+          version: "3.55.0"
+
+      - name: Set up .NET SDK for WiX
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          # renovate: datasource=dotnet-sdk depName=dotnet
+          dotnet-version: "10.0.102"
+
+      - name: Build release binary
+        run: task build-release
+
+      - name: Run desktop smoke check against release binary
+        run: task test-smoke-release
+
+      - name: Package portable zip and validated x64 MSI installer
+        run: task package -- -SkipBuild

@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+
+MSG_FILE="$1"
+
+if command -v pwsh >/dev/null 2>&1; then
+  PS_CMD="pwsh -NoProfile"
+else
+  PS_CMD="powershell.exe -NoProfile -ExecutionPolicy Bypass"
+fi
+
+$PS_CMD -File scripts/check-commit-msg.ps1 -Mode commit-msg -MessageFile "$MSG_FILE"
+$PS_CMD -File scripts/check-step.ps1 -Mode staged -MessageFile "$MSG_FILE"

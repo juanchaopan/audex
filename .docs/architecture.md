@@ -1,0 +1,288 @@
+# Audex — Architecture
+
+## Overview
+
+Audex is a single standalone native Windows desktop application written in Rust. It runs in the Windows system tray, captures system playback (WASAPI loopback) and microphone input simultaneously, performs 100% local speech-to-text inference on NVIDIA CUDA, vendor-neutral DirectML GPUs, or CPU fallback via ONNX Runtime (`ort`), renders real-time floating subtitles via Direct2D/DirectWrite, and writes plain-text transcripts to a user-configured folder.
+
+```mermaid
+flowchart TB
+    subgraph WindowsDesktop["Windows 10/11 x64 Desktop (audex.exe)"]
+        App["audex-app (Binary Entrypoint & Wiring)"]
+        UI["audex-ui (Win32 Tray, Settings Dialog, Direct2D/DirectWrite Overlay)"]
+        Audio["audex-audio (WASAPI Loopback + Mic Capture, rubato 16 kHz Resampler)"]
+        Inference["audex-inference (ONNX Runtime: CUDA / DirectML / CPU, VAD, ASR, Summary)"]
+        Core["audex-core (Domain State Machine, Traits, Config & Migrations, Transcript Writer)"]
+
+        App --> UI
+        App --> Audio
+        App --> Inference
+        App --> Core
+        UI --> Core
+        Audio --> Core
+        Inference --> Core
+    end
+
+    AppData["%APPDATA%\\Audex\\ (Versioned config & state)"]
+    ModelCache["%LOCALAPPDATA%\\Audex\\models\\ (Rebuildable ONNX model cache)"]
+    Transcripts["User Output Folder (<date> <time> <summary>.txt)"]
+
+    Core --> AppData
+    Inference --> ModelCache
+    Core --> Transcripts
+```
+
+## Metrics
+
+### Derived Baseline Metrics
+
+- **Scale**: Single-user local Windows desktop application per machine; supports continuous multi-hour sessions (such as back-to-back online meetings) with zero multi-tenant server load.
+- **Availability**: Resident background desktop tray service expected to stay running reliably all day without crashes or memory leaks across multi-hour sessions, Windows sleep/wake cycles, and audio-device hot-plugging; no server SLA.
+- **Consistency**: Single-machine local state only; versioned local configuration/state and atomic, durable writes of plain-text transcript files to the user-configured directory.
+- **Cost**: `$0` ongoing operating cost (100% local inference and storage; public GitHub repository with unlimited standard CI minutes; free open-source tools).
+- **Maintenance capacity**: Solo developer maintaining the repository with AI-assisted workflows; prioritizes low-maintenance, well-supported, self-contained tooling and compile-time architecture enforcement.
+
+### Formal Quality Metrics
+
+- **Performance**:
+  - Live partial subtitle update latency: `<= 500 ms` on streaming model profiles.
+  - Finalized utterance latency: `<= 1.0 s` after speech pause.
+  - Auto-listen VAD onset trigger latency: `<= 300 ms`.
+  - Model profiles in the tray/settings UI clearly disclose their speed mode (streaming vs. chunked), language coverage (English-only vs. multilingual), and size/VRAM tier (accuracy).
+- **Resources**:
+  - Application baseline overhead (excluding loaded ASR model): idle resident RAM `<= 150 MB`, idle CPU `<= 2%` in auto-listen mode, idle VRAM releasable to `0 MB`.
+  - User-selectable model VRAM tiers by hardware capability: Ultra-light (`<= 300 MB`), Balanced (`<= 600 MB`), High-accuracy (`<= 2 GB`), offering both English-only and multilingual profiles.
+- **Security and Privacy**:
+  - Zero network transmission of captured audio or generated transcripts.
+  - Zero raw audio samples persisted to disk.
+  - Transcript files written exclusively inside the user-configured output folder (with strict filename sanitization against path traversal and reserved Windows filenames).
+  - Explicit user-initiated model selection/download only (if remote model downloads are added in a future issue).
+- **Accessibility**: No formal accessibility certification metric recorded (standard readable UI with Windows HiDPI scaling and adjustable subtitle font size).
+- **Compatibility**: Windows 10 (21H2+) and Windows 11 x64; NVIDIA CUDA + vendor-neutral GPU (DirectML) with automatic CPU fallback.
+
+## Components
+
+| Component | Kind | Language / Platform | Runtime Responsibility |
+|---|---|---|---|
+| `audex` | Desktop app | Rust (Windows x64 native executable) | Single standalone native Windows binary hosting the system tray, settings dialog, Direct2D/DirectWrite floating subtitle overlay, dual-source WASAPI audio capture, ONNX Runtime local inference, versioned local config/state migrations, and plain-text transcript persistence. |
+
+No separate backend service, database server, cache, or message queue exists.
+
+## Technology Choices and Decision Points
+
+- **UI & Windows Shell**: Pure Win32 + Direct2D / DirectWrite using Microsoft's official `windows` crate. Avoids third-party GUI runtimes for minimal resident RAM, tiny executable size, native Windows look and feel, and native multilingual/CJK system font fallback. Offscreen Direct2D tests use the Windows WARP software renderer (`D3D_DRIVER_TYPE_WARP`) for deterministic pixel baselines on headless CI runners.
+- **Audio Capture**: Direct Windows WASAPI calls via `windows` crate (system playback loopback + microphone capture + `IMMNotificationClient` hot-plug handling) paired with `rubato` for resampling to 16 kHz mono.
+- **Local GPU Inference**: `ort` (ONNX Runtime Rust bindings) supporting NVIDIA CUDA, DirectML (AMD/Intel/NVIDIA vendor-neutral GPU), and CPU fallback as a single unified runtime for VAD, ASR, and optional diarization/summarization. Concrete ASR model catalog selection, overlapping multi-speaker speech extraction / remote diarization feasibility, and low-VRAM local filename summary generation are deferred to an early `spike` issue before locking model choices.
+- **Concurrency & Runtime Model**: Pure OS threads + `crossbeam-channel` bounded pipelines (no async runtime such as `tokio`). Dedicated threads isolate real-time WASAPI capture callbacks, ONNX inference, and the Win32 UI message loop.
+- **Build & Toolchain**: Cargo workspace with an exact pinned Rust toolchain in `rust-toolchain.toml` and committed `Cargo.lock`.
+- **Packaging**: Portable `.zip` archive and WiX Toolset `.msi` Windows installer built cleanly via CI and release workflows.
+- **Task Runner**: `Task` (`Taskfile.yml`) at the repository root — single native Windows binary with built-in cross-platform shell interpreter, requiring no MSYS2/WSL on Windows and working identically on GitHub Actions.
+
+## Libraries per Component
+
+### `audex` (Rust Workspace)
+
+Generated with `cargo init` / Cargo workspace manifests. Direct runtime and testing libraries (versions live exclusively in `Cargo.toml` and `Cargo.lock`):
+
+- `windows` — Official Microsoft Win32, Direct2D/DirectWrite, WIC, and WASAPI bindings — MIT OR Apache-2.0
+- `crossbeam-channel` — Bounded multi-producer/multi-consumer channels for audio and inference pipelines — MIT OR Apache-2.0
+- `serde` — Serialization and deserialization framework for configuration and state schemas — MIT OR Apache-2.0
+- `toml` — TOML parser and serializer for local configuration files — MIT OR Apache-2.0
+- `thiserror` — Ergonomic typed domain error definitions — MIT OR Apache-2.0
+- `anyhow` — Application-level error propagation and context in the binary entrypoint — MIT OR Apache-2.0
+- `tracing` — Structured local diagnostics and instrumentation — MIT
+- `tracing-subscriber` — Log formatting and filtering for local diagnostic output — MIT
+- `directories` — Standard Windows `%APPDATA%` and `%LOCALAPPDATA%` directory resolution — MIT OR Apache-2.0
+- `sha2` — SHA-256 checksums for versioned local migration verification — MIT OR Apache-2.0
+- `rubato` — High-quality audio resampling to 16 kHz mono (added when `audex-audio` capture is implemented) — MIT
+- `ort` — ONNX Runtime Rust bindings with CUDA, DirectML, and CPU execution providers (added when `audex-inference` is implemented) — MIT OR Apache-2.0
+- `rstest` (dev) — Parameterized tests and fixtures — MIT OR Apache-2.0
+- `mockall` (dev) — Trait mock generation for unit tests — MIT OR Apache-2.0
+- `proptest` (dev) — Property-based testing for filename sanitization, state transitions, and parsers — MIT OR Apache-2.0
+- `tempfile` (dev) — Throwaway temporary directories for integration, security, and migration tests — MIT OR Apache-2.0
+- `assert_cmd` (dev) — End-to-end execution and assertions on the compiled `audex.exe` binary — MIT OR Apache-2.0
+- `criterion` (dev) — Statistical micro-benchmarks and latency measurement — MIT OR Apache-2.0
+
+## Code Structure
+
+Audex uses a five-crate Cargo workspace so the Rust compiler mechanically enforces layered architecture boundaries:
+
+```text
+audex/
+  Cargo.toml                     # Workspace root + shared workspace lints & dependencies
+  Cargo.lock                     # Committed lock file
+  rust-toolchain.toml            # Exact pinned Rust version
+  Taskfile.yml                   # Root task runner entrypoint
+  deny.toml                      # cargo-deny advisories, licenses, bans
+  rustfmt.toml                   # Formatting rules
+  clippy.toml                    # Clippy thresholds
+  .rumdl.toml                    # Markdown lint rules
+  .jscpd.json                    # Duplicate code rules
+  .gitleaks.toml                 # Secret scanning rules
+  renovate.json                  # Dependency update configuration
+  risk-rules.txt                 # PR high/low risk path patterns
+  REVIEW.md                      # AI and human code review standards
+  AGENTS.md                      # Agent rules
+  CLAUDE.md                      # @AGENTS.md
+  README.md                      # Project overview and local run instructions
+  VERSION                        # Current semantic version
+  CHANGELOG.md                   # Release history (updated by /release)
+  .githooks/                     # Versioned Git hooks (core.hooksPath)
+  scripts/                       # Self-contained CI and hook enforcement scripts
+  installer/                     # WiX Toolset .msi packaging definitions
+  crates/
+    audex-core/                  # Pure domain logic (#![deny(unsafe_code)]), zero Win32/ORT deps
+      src/
+        config/                  # Config schema & validation
+        migrations/              # Versioned incremental local config/state migrations (V1, V2, ...)
+        pipeline/                # Listening state machine, VAD gating, utterance assembly
+        storage/                 # Plain-text transcript formatting & safe file writing
+        ports.rs                 # Traits implemented by audio, inference, and UI adapters
+    audex-audio/                 # WASAPI loopback + mic capture & resampling; depends only on audex-core
+    audex-inference/             # ONNX Runtime VAD/ASR/summary adapters; depends only on audex-core
+    audex-ui/                    # Win32 tray, settings dialog, Direct2D/DirectWrite overlay; depends only on audex-core
+    audex-app/                   # Thin binary entrypoint wiring adapters together & CLI smoke flags
+```
+
+### Layer Dependency & Testing Rules
+
+- **`audex-core`**: Must have `#![deny(unsafe_code)]` and zero dependency on `windows`, `ort`, `audex-audio`, `audex-inference`, `audex-ui`, or `audex-app`. Tested thoroughly with unit, property, security, and migration tests.
+- **`audex-audio`**, **`audex-inference`**, **`audex-ui`**: May depend only on `audex-core` (never on each other or `audex-app`). Any `unsafe` block for Win32/COM/FFI must carry a `// SAFETY:` justification comment. Tested with integration tests (using synthetic audio/CPU test doubles) and Direct2D WARP offscreen component screenshot tests.
+- **`audex-app`**: Thin composition root only (argument parsing, startup migrations, adapter wiring, shutdown). Contains no business logic; verified by end-to-end and smoke tests launching the compiled binary.
+
+## Deployment Targets
+
+Audex is user-installed Windows desktop software with no server address, no cloud infrastructure (no IaC needed), and no separate staging environment. Merging to `main` runs full CI and desktop smoke checks; production releases are published manually via `/release` and `/deploy production`.
+
+| Target | Where deployed | Address | Resources used |
+|---|---|---|---|
+| `production` | GitHub Releases (`juanchaopan/audex`) — portable `.zip` and WiX `.msi` installer | none (user-installed Windows desktop software) | GitHub Releases storage on existing public repository `juanchaopan/audex` (`$0`/month; no cloud infrastructure) |
+
+## Data Migration
+
+- **Incrementally migrated data**: Local user configuration and state files under `%APPDATA%\Audex\` (starting with `V1` creating the initial `config.toml` and migration metadata record).
+  - **Method**: Incremental, sequential versioned migrations (`V1`, `V2`, ...) compiled into `audex-core/src/migrations/`.
+  - **Tool**: Project-owned lightweight Rust sequential migration runner in `audex-core`. It applies unapplied versions in ascending order (supporting version skips), persists applied version numbers and SHA-256 checksums, stops with an error if a previously applied migration definition changed, and supports migrating up to a specified target version for automated migration testing.
+  - **Where it runs**: On the user's Windows device automatically at application startup after install or upgrade; in throwaway temporary directories during integration and migration tests (also invocable via `task migrate`).
+- **Rebuildable data**: Local ONNX model cache under `%LOCALAPPDATA%\Audex\models\` is fully derivable/downloadable and rebuilt/cleaned by a dedicated cache reset command rather than incrementally migrated.
+- **Unmigrated user files**: Plain-text transcripts in the user-configured output folder are immutable user-owned files and are never migrated.
+
+## How Components Run
+
+| Component | Developer Machine (Windows x64) | CI (GitHub Actions `windows-2025`) |
+|---|---|---|
+| `audex` (desktop app) | Runs natively on Windows with the pinned Rust toolchain (`1.100.1`), connecting directly to real WASAPI audio devices and local GPU (NVIDIA CUDA / DirectML / CPU). | Runs natively on GitHub `windows-2025` runner with the pinned Rust toolchain; because hosted runners lack audio hardware and discrete GPUs, audio capture, inference, and Direct2D component rendering run with in-memory/CPU test doubles and WARP software rendering. |
+
+## Static Checks
+
+Git hooks are managed via native Git `core.hooksPath` pointing to `.githooks/` (configured once via `task setup`, zero extra hook-manager runtime required on Windows). Every hook check also runs in PR CI.
+
+| Subject | Tool | Notes |
+|---|---|---|
+| Format | `rustfmt` (`cargo fmt --all -- --check`) | Bundled with Rust toolchain. |
+| Lint | `Clippy` (`cargo clippy --workspace --all-targets -- -D warnings`) + `cargo-machete` | Enforces 750+ Rust lints plus unused-dependency detection. |
+| Type check | `rustc` (`cargo check --workspace --all-targets`, `RUSTFLAGS=-D warnings`) | Strict warning-free compilation check. |
+| Compile and build | `cargo build --workspace` (`--release` in CI/release) | Verifies full desktop binary compilation. |
+| Architecture rules | Cargo workspace crate dependency graph + `cargo-deny bans` | Compiler prevents illegal cross-layer imports; `cargo-deny` bans forbidden/duplicate crates. |
+| Duplicate code | `jscpd` (pinned version via Node/npm) | Detects copy-pasted code across Rust crates. |
+| Code security scan (SAST) | `Clippy` security/correctness lints + `#![deny(unsafe_code)]` in `audex-core` + GitHub `CodeQL` (Rust) | CodeQL is free on public GitHub repositories. |
+| Dependency vulnerabilities (SCA) | `cargo-deny advisories` | Checks RustSec advisory database. |
+| Secret leaks | `gitleaks` + GitHub native secret scanning & push protection | Runs locally on staged files and in CI. |
+| Licenses | `cargo-deny licenses` | Enforces permissive OSI license allowlist (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `MPL-2.0`, `Zlib`, `Unicode-3.0`, `CC0-1.0`). |
+| Container & deployment config | Skipped for containers/IaC (no Docker/cloud infra); `actionlint` + `zizmor` for `.github/workflows/*.yml` | Validates GitHub Actions syntax, shell scripts, and workflow security. |
+| Commit message format | `scripts/check-commit-msg.ps1` (Conventional Commits + `#N` issue reference + commit type matches branch) | Enforced in `commit-msg` hook and PR CI (`pr-title` / commit check). |
+| Step check | `scripts/check-step.ps1` (`Step: <step>` trailer validated against changed file paths) | Enforced in `commit-msg` hook and PR CI (`step-check`). |
+| Document format | `rumdl` | Pure Rust Markdown linter compatible with markdownlint rules; covers `.docs/**/*.md` and root `*.md`. |
+| AI simplification | Independent subagent running `review-simplify.md` | Runs before opening a PR. |
+| AI review | Independent subagent running `review-correctness.md` at level `max` | Runs before opening a PR. |
+| AI security review | Independent subagent running `review-security.md` | Runs before opening a PR. |
+
+## Tests
+
+### Enabled Subjects and Tools
+
+| Subject | Status | Tools | What It Verifies |
+|---|---|---|---|
+| Unit | Enabled | `cargo-nextest`, `rstest`, `mockall`, `proptest`, `cargo-llvm-cov` | Pure domain logic in `audex-core` (state machine, VAD gating, utterance assembly, config validation, filename sanitization). |
+| Component | Enabled | Direct2D + WIC WARP offscreen renderer + pixel baseline comparison (`**/__screenshots__/**`) | UI states, English screen text, HiDPI layout, and pixel regression baselines for tray/settings/subtitle rendering using test doubles for audio and inference. |
+| Integration | Enabled | `cargo-nextest`, `tempfile` | Cross-crate pipeline (`audex-core` + `audex-audio` resampler + `audex-inference` CPU test double + transcript storage + config loading) in throwaway directories. |
+| Contract | Skipped | — | Not applicable: single standalone desktop executable with no separate services or external API callers. |
+| End-to-end (incl. Smoke) | Enabled | `assert_cmd` + real compiled `audex.exe` on Windows | Launches `audex.exe` in a throwaway profile directory, verifying startup migrations, initialization, user journeys, and clean exit (`--smoke` / desktop smoke check). |
+| Performance and load | Enabled | `criterion` + sustained audio-replay resource harness | Runs via `/perf-test` manual workflow on GitHub `windows-2025` (`$0`/month) for CPU latency, idle RAM, and idle CPU, plus local `task perf` on the developer's GPU for CUDA/DirectML VRAM and latency verification. |
+| Security | Enabled (cases); DAST skipped | `cargo-nextest` security test cases | Verifies zero audio/transcript network calls, zero raw audio files on disk, path traversal/reserved filename sanitization, and malformed file resilience. Web DAST (ZAP/Nuclei) is skipped because Audex exposes no network server or listening port. |
+| Migration | Enabled | `cargo-nextest` + `tempfile` | Verifies `previous -> new` upgrade on raw previous-version files, sequential execution order, version/checksum recording, and failure if an already-applied migration changes. |
+
+### Metrics to Test Subjects Mapping
+
+| Metric / Requirement | Verified By |
+|---|---|
+| Live subtitle latency (`<= 500 ms` streaming / `<= 1.0 s` final) & VAD trigger (`<= 300 ms`) | Performance and load (`criterion` + sustained audio-replay harness on CI CPU & local GPU) |
+| Idle RAM (`<= 150 MB`), idle CPU (`<= 2%`), idle VRAM (`0 MB`), profile VRAM tiers | Performance and load (resource harness on CI + local GPU) |
+| Zero audio/transcript network upload, zero raw audio persisted, safe transcript output path | Security test cases + Integration + SAST/SCA |
+| Windows 10/11 x64 compatibility & CPU/GPU fallback | End-to-end & Integration on `windows-2025` CI + local CUDA/DirectML verification |
+| English UI text & confirmed screen designs | Component (Direct2D WARP offscreen screenshot baselines) |
+| Safe config/state schema upgrades across releases | Migration tests |
+
+### Timings and Local Run Scope
+
+No staging environment exists, so six timings are active. Public GitHub repository standard runner minutes are unlimited (`$0`/month; estimated ~200–400 minutes/month at ~50 PRs/month).
+
+- **Local run scope**: All test subjects run **in full** locally (same commands as CI).
+
+| Check / Test Subject | Before commit | Before push | Before PR | PR CI (Required) | After merge to `main` | Before release |
+|---|---|---|---|---|---|---|
+| Format (`rustfmt`), Lint (`Clippy` + `cargo-machete`), Secret leaks (`gitleaks`), Doc format (`rumdl`), Workflow config (`actionlint` + `zizmor`) | Yes | — | Yes | Yes | Yes | Yes |
+| Commit message format & `step-check` | Yes (`commit-msg`) | — | Yes | Yes | — | Yes |
+| Type check (`rustc`), Compile & build | — | Yes | Yes | Yes (incl. `--release`) | Yes (incl. `--release`) | Yes (incl. `.zip` + `.msi`) |
+| Architecture rules (`cargo-deny bans` + workspace), Duplicate code (`jscpd`), SCA (`cargo-deny advisories`), Licenses (`cargo-deny licenses`), SAST (`CodeQL`) | — | — | Yes (excl. GitHub CodeQL) | Yes | Yes | Yes |
+| AI simplification, AI review (`max`), AI security review | — | — | Yes | — | — | — |
+| `pr-title` & `risk-gate` | — | — | — | Yes | — | Yes |
+| Unit tests | — | Yes | Yes | Yes | Yes | Yes |
+| Component, Integration, End-to-end, Security cases, Migration | — | — | Yes | Yes | Yes | Yes |
+| Desktop Smoke check (`audex.exe --smoke`) | — | — | Yes | Yes | Yes | Yes |
+| Performance and load | — | — | — | — | — | Manual `/perf-test` & local `task perf` |
+
+## Review Standards, AI Review, and Risk Rules
+
+- **Pre-PR AI checks**: Independent subagents run `review-simplify.md`, `review-correctness.md` at level **`max`**, and `review-security.md` before every PR is opened.
+- **CI AI reviewer**: **None** (zero API key cost or third-party reviewer app; pre-PR AI checks cover every PR).
+- **`REVIEW.md` standards** (review language: English):
+  1. Strict Cargo workspace layering (`audex-core` zero Win32/WASAPI/ORT dependencies; adapters implement `audex-core` traits; `audex-app` wires adapters only).
+  2. Every `unsafe` block (permitted only in FFI/Win32 adapter crates) must include a `// SAFETY:` comment stating the upheld invariant.
+  3. Audio capture and transcription code must never write raw audio to disk or initiate network connections.
+  4. Never block the Win32 UI message loop or WASAPI capture callback with inference, disk I/O, or long-held locks.
+  5. All user-visible strings and errors are concise English; generated `<date> <time> <summary>` filenames sanitize path separators and reserved Windows names.
+  6. Never silently swallow errors on audio-device hot-plug switches or transcript file writes.
+- **Risk rules (`risk-rules.txt`)** (read from `main`; high beats low; `release/*` is always `risk:high`):
+  - **High risk**: `.github/**`, `.githooks/**`, `.claude/**`, `.codex/**`, `.agents/**`, `**/AGENTS.md`, `**/CLAUDE.md`, `**/GEMINI.md`, `REVIEW.md`, `risk-rules.txt`, `Taskfile.yml`, `scripts/**`, `deny.toml`, `rustfmt.toml`, `clippy.toml`, `.rumdl.toml`, `.jscpd.json`, `.gitleaks.toml`, `rust-toolchain.toml`, `renovate.json`, `**/__screenshots__/**`, `**/*-snapshots/**`, `**/migrations/**`, `crates/audex-audio/**`, `crates/audex-inference/**`, `crates/audex-core/src/storage/**`, `installer/**`, `**/.env*`.
+  - **Low risk**: `.docs/**`, `**/*.md`, `**/*.txt`, `LICENSE`.
+  - **Medium risk**: Everything else.
+
+## Dependency Updates
+
+- **Tool**: **Renovate** via the free **Mend Renovate Community Cloud** GitHub App (`renovate.json`), with GitHub **Dependabot security alerts** kept enabled (and Dependabot version updates kept off to avoid duplicate PRs).
+- **Coverage**: Cargo crates (`Cargo.toml` / `Cargo.lock`), `rust-toolchain.toml`, GitHub Actions pinned by commit SHA (`helpers:pinGitHubActionDigests`), and custom regex managers for pinned CLI tool versions in workflows/`Taskfile.yml`.
+- **Commit and PR title convention**: `fix(deps): ...` for production runtime dependencies; `chore(deps): ...` for dev-dependencies, Rust toolchain, GitHub Actions, and CI/linting tools (no issue number, no `Step:` trailer).
+
+## Platform Settings, Apps, Environment Variables, and Secrets
+
+### GitHub Repository & Branch Rules (`main` Ruleset)
+
+- Enforced natively on the public repository `juanchaopan/audex` (free on GitHub Free for public repos):
+  - Require pull request before merging (no direct pushes to `main`).
+  - Allowed merge method: **Squash merge only** (linear history).
+  - Require branches to be up to date before merging.
+  - Require conversation resolution before merging.
+  - Block force pushes and branch deletion on `main`.
+  - Required status checks: `step-check`, `pr-title`, `risk-gate`, and all PR CI static-check/build/test jobs.
+- **Remote issue branches**: Kept forever after merge (`delete_branch_on_merge: false`).
+
+### Platform Apps
+
+- **Mend Renovate Community Cloud GitHub App** (free) — installed on `juanchaopan/audex` during scaffold.
+
+### Environment Variables and Secrets
+
+- **Custom secrets**: None required (no CI AI reviewer API key, no cloud deployment credentials, no external test accounts). Built-in `GITHUB_TOKEN` with least-privilege job permissions handles PR risk labeling, `risk-gate`, CodeQL SARIF upload, and GitHub Releases asset publishing.
+- **External test accounts**: None.
+
+Last changed: #1 (2026-12-13)
