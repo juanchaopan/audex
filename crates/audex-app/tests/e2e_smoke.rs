@@ -1,32 +1,54 @@
 //! End-to-end tests executing the real compiled `audex.exe` binary.
 
+use std::f32::consts::PI;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command as StdCommand, Stdio};
 
 use assert_cmd::Command;
 use assert_cmd::cargo::cargo_bin_cmd;
 use audex_core::cache::CACHE_MARKER_FILE;
-use audex_core::config::CONFIG_FILE_NAME;
+use audex_core::catalog::ExecutionProvider;
+use audex_core::config::{AppConfig, CONFIG_FILE_NAME};
 use audex_core::migrations::SCHEMA_STATE_FILE_NAME;
+use audex_core::ports::AudioSource;
+use audex_inference::ENV_SYNTHETIC_WORKER;
+use audex_inference::ipc::{
+    IpcAudioChunk, WorkerRequest, WorkerResponse, read_worker_response, write_audio_chunk,
+    write_request,
+};
+
+fn resolve_audex_bin_path() -> Option<PathBuf> {
+    let bin_path = std::env::var("AUDEX_BIN").ok()?;
+    let candidate = PathBuf::from(&bin_path);
+    if candidate.is_absolute() || candidate.exists() {
+        return Some(candidate);
+    }
+    if let Some(workspace_root) = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+    {
+        let from_root = workspace_root.join(&candidate);
+        if from_root.exists() {
+            return Some(from_root);
+        }
+    }
+    Some(candidate)
+}
 
 fn audex_cmd() -> Command {
-    if let Ok(bin_path) = std::env::var("AUDEX_BIN") {
-        let candidate = PathBuf::from(&bin_path);
-        if candidate.is_absolute() || candidate.exists() {
-            return Command::new(candidate);
-        }
-        if let Some(workspace_root) = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(Path::parent)
-        {
-            let from_root = workspace_root.join(&candidate);
-            if from_root.exists() {
-                return Command::new(from_root);
-            }
-        }
-        Command::new(candidate)
+    if let Some(path) = resolve_audex_bin_path() {
+        Command::new(path)
     } else {
         cargo_bin_cmd!("audex")
+    }
+}
+
+fn audex_std_cmd() -> StdCommand {
+    if let Some(path) = resolve_audex_bin_path() {
+        StdCommand::new(path)
+    } else {
+        StdCommand::new(env!("CARGO_BIN_EXE_audex"))
     }
 }
 
@@ -61,8 +83,19 @@ fn migrate_flag_initializes_config_and_schema_state() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(config_dir.join(CONFIG_FILE_NAME).exists());
-    assert!(config_dir.join(SCHEMA_STATE_FILE_NAME).exists());
+    let config_path = config_dir.join(CONFIG_FILE_NAME);
+    let state_path = config_dir.join(SCHEMA_STATE_FILE_NAME);
+    assert!(config_path.exists());
+    assert!(state_path.exists());
+
+    let loaded = AppConfig::load_from_file(&config_path).expect("load migrated V2 config");
+    assert_eq!(loaded.version, 2);
+
+    let state_raw = fs::read_to_string(&state_path).expect("read migrations.toml");
+    assert!(
+        state_raw.contains("version = 1") && state_raw.contains("version = 2"),
+        "expected both V1 and V2 migrations recorded, got:\n{state_raw}"
+    );
 }
 
 #[test]
@@ -129,7 +162,93 @@ fn smoke_flag_runs_full_headless_desktop_smoke_check() {
         combined.contains("audex smoke check passed"),
         "expected smoke confirmation in output, got:\n{combined}"
     );
-    assert!(config_dir.join(CONFIG_FILE_NAME).exists());
+    let cfg =
+        AppConfig::load_from_file(&config_dir.join(CONFIG_FILE_NAME)).expect("load V2 config");
+    assert_eq!(cfg.version, 2);
+}
+
+#[test]
+fn inference_worker_flag_round_trips_binary_ipc_and_exits_cleanly() {
+    let mut child = audex_std_cmd()
+        .arg("--inference-worker")
+        .env(ENV_SYNTHETIC_WORKER, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn audex --inference-worker");
+
+    let mut stdin = child.stdin.take().expect("worker stdin");
+    let mut stdout = child.stdout.take().expect("worker stdout");
+
+    write_request(
+        &mut stdin,
+        &WorkerRequest::Init {
+            profile_id: "streaming-bilingual-zh-en".to_owned(),
+            model_dir: PathBuf::from("C:/Models/streaming-bilingual-zh-en"),
+            execution_provider: ExecutionProvider::Auto,
+            enable_remote_diarization: true,
+            enable_overlap_separation: false,
+            diarization_dir: Some(PathBuf::from("C:/Models/remote-diarization-pack")),
+            separation_dir: None,
+        },
+    )
+    .expect("write Init frame");
+
+    let samples: Vec<f32> = (0..1_600)
+        .map(|i| {
+            #[allow(clippy::cast_precision_loss)]
+            let t = i as f32 / 16_000.0;
+            0.25 * (2.0 * PI * 440.0 * t).sin()
+        })
+        .collect();
+    write_audio_chunk(
+        &mut stdin,
+        &IpcAudioChunk {
+            source: AudioSource::Me,
+            timestamp_ms: 100,
+            samples,
+        },
+    )
+    .expect("write PCM audio chunk");
+    write_request(&mut stdin, &WorkerRequest::FlushSession).expect("write FlushSession");
+    write_request(&mut stdin, &WorkerRequest::Shutdown).expect("write Shutdown");
+    drop(stdin);
+
+    let mut responses = Vec::new();
+    while let Some(resp) = read_worker_response(&mut stdout).expect("read WorkerResponse") {
+        responses.push(resp);
+    }
+
+    let status = child.wait().expect("wait for worker exit");
+    assert_eq!(status.code(), Some(0), "expected clean exit code 0");
+
+    assert!(
+        matches!(
+            responses.first(),
+            Some(WorkerResponse::Ready {
+                profile_id,
+                active_ep: ExecutionProvider::Cpu,
+                ..
+            }) if profile_id == "streaming-bilingual-zh-en"
+        ),
+        "expected Ready as first response, got: {responses:?}"
+    );
+    assert!(
+        responses.iter().any(|r| matches!(
+            r,
+            WorkerResponse::Final {
+                source: AudioSource::Me,
+                ..
+            }
+        )),
+        "expected Final utterance response, got: {responses:?}"
+    );
+    assert_eq!(
+        responses.last(),
+        Some(&WorkerResponse::ShutdownAck),
+        "expected ShutdownAck as final response, got: {responses:?}"
+    );
 }
 
 #[test]
@@ -137,6 +256,8 @@ fn rejects_conflicting_action_flags_and_invalid_dir_arguments() {
     for args in [
         vec!["--smoke", "--migrate"],
         vec!["--version", "--smoke"],
+        vec!["--inference-worker", "--smoke"],
+        vec!["--unknown-flag"],
         vec!["--config-dir"],
         vec!["--config-dir", ""],
         vec!["--config-dir", "--smoke"],

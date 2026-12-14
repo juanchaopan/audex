@@ -69,10 +69,13 @@ dependencies = [
  "audex-core",
  "audex-inference",
  "audex-ui",
+ "crossbeam-channel",
  "directories",
+ "jiff",
  "tempfile",
  "tracing",
  "tracing-subscriber",
+ "windows",
 ]
 
 [[package]]

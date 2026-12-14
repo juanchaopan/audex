@@ -487,6 +487,7 @@ struct TrayWindowContext {
     tooltip: String,
     icon: OwnedIcon,
     taskbar_created_msg: u32,
+    show_settings_msg: u32,
     event_tx: Sender<UiEvent>,
     on_command_wakeup: Option<Box<dyn FnMut()>>,
 }
@@ -534,8 +535,9 @@ impl Win32TrayHost {
         }
         .map_err(win_err("CreateWindowExW(AudexTrayHostWindowClass)"))?;
 
-        // SAFETY: `"TaskbarCreated"` is a null-terminated UTF-16 string.
+        // SAFETY: `"TaskbarCreated"` and `"Audex.ShowSettings"` are null-terminated UTF-16 strings.
         let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+        let show_settings_msg = unsafe { RegisterWindowMessageW(w!("Audex.ShowSettings")) };
         let initial_icon = OwnedIcon::from_raw(create_tray_hicon(initial_state)?);
         let tooltip = initial_tooltip.into();
 
@@ -545,6 +547,7 @@ impl Win32TrayHost {
             tooltip,
             icon: initial_icon,
             taskbar_created_msg,
+            show_settings_msg,
             event_tx,
             on_command_wakeup: None,
         });
@@ -809,6 +812,10 @@ unsafe extern "system" fn tray_wnd_proc(
 
     if ctx.taskbar_created_msg != 0 && msg == ctx.taskbar_created_msg {
         readd_tray_icon_after_taskbar_restart(hwnd, ctx);
+        return LRESULT(0);
+    }
+    if ctx.show_settings_msg != 0 && msg == ctx.show_settings_msg {
+        emit_non_blocking(&ctx.event_tx, UiEvent::OpenSettings);
         return LRESULT(0);
     }
 

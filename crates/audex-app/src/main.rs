@@ -1,16 +1,26 @@
 //! Thin composition root and CLI entrypoint for `audex.exe`.
 
+mod autostart;
+mod runtime;
+
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use audex_audio::StubAudioCapture;
+use audex_audio::DualStubAudioCapture;
 use audex_core::cache::rebuild_model_cache;
 use audex_core::config::{AppConfig, CONFIG_FILE_NAME};
 use audex_core::migrations::MigrationRunner;
-use audex_core::ports::run_pipeline_step;
-use audex_inference::StubSpeechRecognizer;
-use audex_ui::{PNG_MAGIC, WarpSubtitleRenderer};
+use audex_core::pipeline::{SessionCoordinator, SessionPaths};
+use audex_core::ports::{
+    AudioSource, DualAudioFrame, InferenceBackend, PortError, SpeakerLabel, TrayNotification,
+    TrayNotifier, TrayState, UtteranceEvent,
+};
+use audex_inference::{EnergyVad, run_stdio_worker_from_env};
+use audex_ui::{PNG_MAGIC, WarpOverlayPresenter};
 use directories::BaseDirs;
+use jiff::ZonedDateTime;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -22,6 +32,7 @@ enum CliAction {
     Migrate,
     RebuildCache,
     Smoke,
+    InferenceWorker,
 }
 
 #[derive(Debug, Default)]
@@ -66,6 +77,13 @@ where
                 set_action(&mut action, CliAction::RebuildCache, "--rebuild-cache")?;
             }
             "--smoke" => set_action(&mut action, CliAction::Smoke, "--smoke")?,
+            "--inference-worker" => {
+                set_action(
+                    &mut action,
+                    CliAction::InferenceWorker,
+                    "--inference-worker",
+                )?;
+            }
             "--config-dir" => config_dir = Some(parse_dir_arg("--config-dir", &mut iter)?),
             "--cache-dir" => cache_dir = Some(parse_dir_arg("--cache-dir", &mut iter)?),
             other => bail!("unknown argument: {other}"),
@@ -98,41 +116,256 @@ fn resolve_dirs(opts: &CliOptions) -> Result<(PathBuf, PathBuf)> {
     Ok((config_dir, cache_dir))
 }
 
-fn init_tracing() {
+fn init_tracing(stderr_only: bool) {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .try_init();
+    if stderr_only {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(false)
+            .with_writer(std::io::stderr)
+            .try_init();
+    } else {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(false)
+            .try_init();
+    }
+}
+
+struct ThrowawayDir {
+    path: PathBuf,
+}
+
+impl ThrowawayDir {
+    fn create(prefix: &str) -> Result<Self> {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("{prefix}-{}-{nonce}", std::process::id()));
+        fs::create_dir_all(&path)
+            .with_context(|| format!("failed to create throwaway dir {}", path.display()))?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ThrowawayDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[derive(Default)]
+struct SmokeInferenceBackend {
+    running: bool,
+    emitted_me: bool,
+    emitted_remote: bool,
+}
+
+impl InferenceBackend for SmokeInferenceBackend {
+    fn ensure_started(&mut self, _config: &AppConfig) -> Result<(), PortError> {
+        self.running = true;
+        Ok(())
+    }
+
+    fn process_frame(&mut self, frame: &DualAudioFrame) -> Result<Vec<UtteranceEvent>, PortError> {
+        if !self.running {
+            return Err(PortError::Inference(
+                "smoke worker was not started".to_owned(),
+            ));
+        }
+        let mut events = Vec::new();
+        if frame.source == AudioSource::Me && !self.emitted_me && frame.rms_dbfs > -40.0 {
+            self.emitted_me = true;
+            events.push(UtteranceEvent {
+                source: AudioSource::Me,
+                speaker: SpeakerLabel::Me,
+                text: "Confirming Audex Q4 architecture checklist.".to_owned(),
+                is_final: true,
+                overlap: false,
+                timestamp_ms: frame.timestamp_ms,
+            });
+        } else if frame.source == AudioSource::Remote
+            && !self.emitted_remote
+            && frame.rms_dbfs > -40.0
+        {
+            self.emitted_remote = true;
+            events.push(UtteranceEvent {
+                source: AudioSource::Remote,
+                speaker: SpeakerLabel::RemoteSpeaker(1),
+                text: "DirectML idle VRAM check verified.".to_owned(),
+                is_final: true,
+                overlap: false,
+                timestamp_ms: frame.timestamp_ms,
+            });
+        }
+        Ok(events)
+    }
+
+    fn flush_session(&mut self) -> Result<Vec<UtteranceEvent>, PortError> {
+        Ok(Vec::new())
+    }
+
+    fn shutdown_worker(&mut self) -> Result<(), PortError> {
+        self.running = false;
+        Ok(())
+    }
+
+    fn is_worker_running(&self) -> bool {
+        self.running
+    }
+}
+
+#[derive(Default)]
+struct SmokeTrayNotifier {
+    states: Vec<TrayState>,
+    notifications: Vec<TrayNotification>,
+}
+
+impl TrayNotifier for SmokeTrayNotifier {
+    fn set_state(&mut self, state: TrayState, _tooltip: &str) -> Result<(), PortError> {
+        self.states.push(state);
+        Ok(())
+    }
+
+    fn notify(&mut self, notification: &TrayNotification) -> Result<(), PortError> {
+        self.notifications.push(notification.clone());
+        Ok(())
+    }
+}
+
+fn contains_raw_audio_files(dir: &Path) -> Result<bool> {
+    if !dir.exists() {
+        return Ok(false);
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            if contains_raw_audio_files(&path)? {
+                return Ok(true);
+            }
+        } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            let lower = ext.to_ascii_lowercase();
+            if matches!(lower.as_str(), "wav" | "pcm" | "raw") {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn run_smoke(config_dir: &Path) -> Result<()> {
     let report = MigrationRunner::default()
         .migrate_up(config_dir)
         .context("startup migration failed during smoke check")?;
+    if report.current_version != 2 {
+        bail!(
+            "expected V2 schema after migration, got v{}",
+            report.current_version
+        );
+    }
 
-    let _config = AppConfig::load_from_file(&config_dir.join(CONFIG_FILE_NAME))
+    let loaded_config = AppConfig::load_from_file(&config_dir.join(CONFIG_FILE_NAME))
         .context("config load failed during smoke check")?;
 
-    let mut capture = StubAudioCapture::with_single_silent_frame("smoke-stub");
-    let mut recognizer = StubSpeechRecognizer::default();
-    let mut renderer = WarpSubtitleRenderer::new(480, 96);
+    let scratch = ThrowawayDir::create("audex-smoke")?;
+    let output_dir = scratch.path().join("transcripts");
+    let smoke_config = AppConfig {
+        output_dir: Some(output_dir.clone()),
+        ..loaded_config
+    };
+    let session_paths = SessionPaths {
+        user_documents_dir: scratch.path().join("Documents"),
+        fallback_output_dir: scratch.path().join("unsaved-transcripts"),
+    };
 
-    let chunk = run_pipeline_step(&mut capture, &mut recognizer, &mut renderer)
-        .context("pipeline wiring step failed")?
-        .context("stub pipeline produced no transcript chunk")?;
+    let capture = DualStubAudioCapture::with_defaults();
+    capture.push_silence(AudioSource::Me, 2, 0);
+    capture.push_silence(AudioSource::Remote, 2, 64);
+    capture.push_tone(AudioSource::Me, 440.0, 0.45, 2, 128);
+    capture.push_tone(AudioSource::Remote, 520.0, 0.45, 2, 192);
 
-    let png = renderer
+    let vad = EnergyVad::default();
+    let backend = SmokeInferenceBackend::default();
+    let overlay = WarpOverlayPresenter::new(640, 200, 96.0);
+    let tray = SmokeTrayNotifier::default();
+    let fixed_clock = || -> ZonedDateTime {
+        "2026-12-25T20:31:00+00:00[UTC]"
+            .parse()
+            .expect("valid fixed smoke timestamp")
+    };
+
+    let mut coordinator =
+        SessionCoordinator::new(smoke_config, session_paths, vad, backend, overlay, tray)
+            .with_clock(fixed_clock);
+    coordinator
+        .start_listening(true)
+        .context("smoke coordinator start_listening failed")?;
+
+    let mut last_ts = 0_u64;
+    while let Ok(frame) = capture.frames_receiver().try_recv() {
+        last_ts = last_ts.max(frame.timestamp_ms);
+        coordinator
+            .on_audio_frame(frame)
+            .context("smoke coordinator audio frame step failed")?;
+    }
+
+    if !coordinator.subtitle_snapshot().visible {
+        bail!("expected visible subtitle snapshot during active smoke session");
+    }
+
+    let transcript_path = coordinator
+        .current_transcript_path()
+        .context("smoke session did not create a direct transcript file")?
+        .to_path_buf();
+
+    let silence_ms = u64::from(coordinator.config().session_silence_timeout_secs) * 1_000;
+    coordinator
+        .on_tick(last_ts + silence_ms + 1_000)
+        .context("smoke coordinator silence timeout tick failed")?;
+    coordinator
+        .stop_listening()
+        .context("smoke coordinator stop_listening failed")?;
+
+    let (_vad, _backend, overlay, _tray) = coordinator.into_parts();
+    let png = overlay
         .last_png()
-        .context("WARP subtitle renderer produced no PNG output")?;
+        .context("WARP overlay presenter produced no PNG output")?;
     if !png.starts_with(&PNG_MAGIC) {
-        bail!("WARP subtitle renderer output did not start with PNG signature");
+        bail!("WARP overlay presenter output did not start with PNG signature");
+    }
+
+    let file_name = transcript_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("smoke transcript filename missing")?;
+    let has_txt_ext = transcript_path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"));
+    if !file_name.starts_with("202612252031 ") || !has_txt_ext {
+        bail!("unexpected smoke transcript filename format: {file_name}");
+    }
+    let transcript_body =
+        fs::read_to_string(&transcript_path).context("failed to read smoke transcript output")?;
+    if transcript_body.trim().is_empty()
+        || !transcript_body.contains("Me:")
+        || !transcript_body.contains("Remote 1:")
+    {
+        bail!("smoke transcript output missing expected speaker lines");
+    }
+
+    if contains_raw_audio_files(scratch.path())? || contains_raw_audio_files(config_dir)? {
+        bail!("raw audio files (.wav/.pcm/.raw) must never be written to disk");
     }
 
     info!(
         schema_version = report.current_version,
         rendered_bytes = png.len(),
-        sample_text = %chunk.text,
+        transcript_file = %file_name,
         "audex smoke check passed"
     );
     Ok(())
@@ -146,11 +379,19 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    init_tracing();
+    if opts.action == CliAction::InferenceWorker {
+        init_tracing(true);
+        run_stdio_worker_from_env().context("inference worker stdio loop failed")?;
+        return Ok(());
+    }
+
+    init_tracing(false);
     let (config_dir, cache_dir) = resolve_dirs(&opts)?;
 
     match opts.action {
-        CliAction::Version => unreachable!("handled before tracing initialization"),
+        CliAction::Version | CliAction::InferenceWorker => {
+            unreachable!("handled before directory resolution")
+        }
         CliAction::Migrate => {
             let report = MigrationRunner::default()
                 .migrate_up(&config_dir)
@@ -170,20 +411,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         CliAction::Smoke => run_smoke(&config_dir),
-        CliAction::Run => {
-            let report = MigrationRunner::default()
-                .migrate_up(&config_dir)
-                .context("failed to run startup migrations")?;
-            let _config = AppConfig::load_from_file(&config_dir.join(CONFIG_FILE_NAME))
-                .context("failed to load configuration")?;
-
-            println!(
-                "audex {} (skeleton ready; schema v{})",
-                env!("CARGO_PKG_VERSION"),
-                report.current_version
-            );
-            Ok(())
-        }
+        CliAction::Run => runtime::run_desktop_runtime(&config_dir, &cache_dir),
     }
 }
 
@@ -196,10 +424,53 @@ mod tests {
     }
 
     #[test]
+    fn parse_args_recognizes_all_action_flags() {
+        assert_eq!(
+            parse_args(to_args(&["audex"])).expect("default").action,
+            CliAction::Run
+        );
+        assert_eq!(
+            parse_args(to_args(&["audex", "--version"]))
+                .expect("version")
+                .action,
+            CliAction::Version
+        );
+        assert_eq!(
+            parse_args(to_args(&["audex", "--migrate"]))
+                .expect("migrate")
+                .action,
+            CliAction::Migrate
+        );
+        assert_eq!(
+            parse_args(to_args(&["audex", "--rebuild-cache"]))
+                .expect("rebuild")
+                .action,
+            CliAction::RebuildCache
+        );
+        assert_eq!(
+            parse_args(to_args(&["audex", "--smoke"]))
+                .expect("smoke")
+                .action,
+            CliAction::Smoke
+        );
+        assert_eq!(
+            parse_args(to_args(&["audex", "--inference-worker"]))
+                .expect("worker")
+                .action,
+            CliAction::InferenceWorker
+        );
+    }
+
+    #[test]
     fn parse_args_rejects_conflicting_actions() {
-        let err = parse_args(to_args(&["audex", "--smoke", "--migrate"]))
-            .expect_err("must reject conflicting action flags");
-        assert!(err.to_string().contains("conflicting action flag"));
+        for pair in [
+            ["audex", "--smoke", "--migrate"],
+            ["audex", "--inference-worker", "--smoke"],
+            ["audex", "--version", "--inference-worker"],
+        ] {
+            let err = parse_args(to_args(&pair)).expect_err("must reject conflicting action flags");
+            assert!(err.to_string().contains("conflicting action flag"));
+        }
     }
 
     #[test]

@@ -57,6 +57,8 @@ pub struct WorkerLaunchSpec {
     pub flush_timeout: Duration,
     /// Whether child `stderr` inherits the parent's `stderr` (`false` redirects to null).
     pub inherit_stderr: bool,
+    /// Additional environment variables passed exclusively to the spawned child process.
+    pub env_vars: Vec<(String, String)>,
 }
 
 impl WorkerLaunchSpec {
@@ -86,7 +88,15 @@ impl WorkerLaunchSpec {
             shutdown_timeout: DEFAULT_WORKER_SHUTDOWN_TIMEOUT,
             flush_timeout: DEFAULT_WORKER_FLUSH_TIMEOUT,
             inherit_stderr: true,
+            env_vars: Vec::new(),
         }
+    }
+
+    /// Appends an environment variable override for the spawned worker child process.
+    #[must_use]
+    pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env_vars.push((key.into(), value.into()));
+        self
     }
 
     /// Overrides the startup handshake timeout.
@@ -200,18 +210,20 @@ impl ProcessLauncher for OsProcessLauncher {
         } else {
             Stdio::null()
         };
-        let mut child = Command::new(&spec.executable)
-            .args(&spec.args)
+        let mut cmd = Command::new(&spec.executable);
+        cmd.args(&spec.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(stderr_cfg)
-            .spawn()
-            .map_err(|err| {
-                PortError::Inference(format!(
-                    "failed to spawn inference worker '{}': {err}",
-                    spec.executable.display()
-                ))
-            })?;
+            .stderr(stderr_cfg);
+        for (key, value) in &spec.env_vars {
+            cmd.env(key, value);
+        }
+        let mut child = cmd.spawn().map_err(|err| {
+            PortError::Inference(format!(
+                "failed to spawn inference worker '{}': {err}",
+                spec.executable.display()
+            ))
+        })?;
 
         let Some(stdin) = child.stdin.take() else {
             let _ = child.kill();
