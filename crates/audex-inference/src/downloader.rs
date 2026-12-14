@@ -4,12 +4,13 @@
 //! download actions. Audio capture and transcription paths must never import or invoke
 //! network functions from this module.
 
-use std::fmt::Write as _;
+use std::collections::HashMap;
+use std::fmt::{self, Write as _};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf, Prefix};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use audex_core::cache::CACHE_MARKER_FILE;
@@ -42,6 +43,8 @@ pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_MAX_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 const STREAM_BUFFER_BYTES: usize = 64 * 1024;
+const MAX_REDIRECTS: usize = 10;
+const MAX_CACHED_PROXY_AGENTS: usize = 16;
 
 static PART_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -120,7 +123,7 @@ pub enum DownloadError {
     Manifest(#[from] CatalogError),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 enum ProxyDiscoveryMode {
     Auto,
     #[cfg(test)]
@@ -130,10 +133,36 @@ enum ProxyDiscoveryMode {
     },
 }
 
+impl fmt::Debug for ProxyDiscoveryMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("Auto"),
+            #[cfg(test)]
+            Self::Fixed { .. } => f.write_str("Fixed(..)"),
+        }
+    }
+}
+
+/// Thread-safe cache of `ureq::Agent` instances keyed by normalized proxy URI.
+///
+/// Custom `Debug` ensures cached proxy keys (which may contain credentials) are never printed.
+#[derive(Clone, Default)]
+struct ProxyAgentCache(Arc<Mutex<HashMap<String, Agent>>>);
+
+impl fmt::Debug for ProxyAgentCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let entries = self.0.lock().map_or(0, |cache| cache.len());
+        f.debug_struct("ProxyAgentCache")
+            .field("entries", &entries)
+            .finish()
+    }
+}
+
 /// Configured synchronous HTTPS client using `rustls` (`ring`) and Windows OS root certificates.
 #[derive(Debug, Clone)]
 pub struct ModelDownloader {
     agent: Agent,
+    proxy_agents: ProxyAgentCache,
     tls_config: TlsConfig,
     connect_timeout: Duration,
     allow_insecure_http_for_tests: bool,
@@ -150,6 +179,18 @@ impl ModelDownloader {
     /// Creates an idle HTTPS-only downloader client without opening any network connection.
     pub fn new(connect_timeout: Duration) -> Self {
         Self::build(connect_timeout, false, ProxyDiscoveryMode::Auto)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_https_no_proxy_for_tests(connect_timeout: Duration) -> Self {
+        Self::build(
+            connect_timeout,
+            false,
+            ProxyDiscoveryMode::Fixed {
+                env: EnvProxyConfig::default(),
+                windows: None,
+            },
+        )
     }
 
     #[cfg(test)]
@@ -198,6 +239,7 @@ impl ModelDownloader {
         );
         Self {
             agent,
+            proxy_agents: ProxyAgentCache::default(),
             tls_config,
             connect_timeout,
             allow_insecure_http_for_tests,
@@ -215,11 +257,141 @@ impl ModelDownloader {
             .tls_config(tls_config)
             .https_only(!allow_insecure_http_for_tests)
             .proxy(proxy)
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .http_status_as_error(false)
+            .timeout_resolve(Some(connect_timeout))
             .timeout_connect(Some(connect_timeout))
             .timeout_recv_response(Some(connect_timeout))
             .timeout_per_read(Some(DEFAULT_READ_TIMEOUT))
             .build();
         Agent::new_with_config(config)
+    }
+
+    fn get_or_build_proxy_agent(&self, proxy_info: &ResolvedProxy) -> Result<Agent, DownloadError> {
+        if let Ok(cache) = self.proxy_agents.0.lock()
+            && let Some(existing) = cache.get(proxy_info.raw_url())
+        {
+            return Ok(existing.clone());
+        }
+
+        let proxy = Proxy::new(proxy_info.raw_url()).map_err(|_| DownloadError::Proxy {
+            message: format!(
+                "Invalid proxy URL '{}' (check HTTPS_PROXY/ALL_PROXY or Windows system proxy settings).",
+                proxy_info.redacted_url()
+            ),
+        })?;
+        let built = Self::build_agent(
+            self.tls_config.clone(),
+            self.connect_timeout,
+            self.allow_insecure_http_for_tests,
+            Some(proxy),
+        );
+
+        if let Ok(mut cache) = self.proxy_agents.0.lock() {
+            if cache.len() >= MAX_CACHED_PROXY_AGENTS {
+                cache.clear();
+            }
+            cache.insert(proxy_info.raw_url().to_owned(), built.clone());
+        }
+
+        Ok(built)
+    }
+
+    fn validate_download_url(&self, url: &str) -> Result<(), DownloadError> {
+        if self.allow_insecure_http_for_tests {
+            if !starts_with_https(url) && !is_loopback_http_url(url) {
+                return Err(DownloadError::UnsafePath {
+                    path: PathBuf::from(url),
+                });
+            }
+        } else if !starts_with_https(url) {
+            return Err(DownloadError::Http(
+                "Only HTTPS URLs are allowed for model downloads.".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn open_response_with_redirects(
+        &self,
+        initial_url: &str,
+        cancel: &AtomicBool,
+    ) -> Result<(ureq::http::Response<ureq::Body>, Option<String>), DownloadError> {
+        let mut current_url = initial_url.to_owned();
+
+        for hop in 0..=MAX_REDIRECTS {
+            if cancel.load(Ordering::Acquire) {
+                return Err(DownloadError::Cancelled);
+            }
+            self.validate_download_url(&current_url)?;
+
+            let resolved_proxy = self.resolve_proxy_for_request(&current_url)?;
+            if cancel.load(Ordering::Acquire) {
+                return Err(DownloadError::Cancelled);
+            }
+
+            let (agent, proxy_redacted) = match resolved_proxy {
+                Some(proxy_info) => {
+                    debug!(
+                        proxy = %proxy_info.redacted_url(),
+                        source = proxy_info.source().label(),
+                        hop,
+                        "routing model download through proxy"
+                    );
+                    let agent = self.get_or_build_proxy_agent(&proxy_info)?;
+                    (agent, Some(proxy_info.redacted_url().to_owned()))
+                }
+                None => (self.agent.clone(), None),
+            };
+
+            let response = agent
+                .get(&current_url)
+                .call()
+                .map_err(|err| classify_ureq_error(err, proxy_redacted.as_deref()))?;
+
+            let status = response.status().as_u16();
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                let via = proxy_redacted
+                    .as_deref()
+                    .map_or_else(String::new, |p| format!(" via proxy {p}"));
+                if hop == MAX_REDIRECTS {
+                    return Err(DownloadError::Http(format!(
+                        "Too many redirects (exceeded {MAX_REDIRECTS}){via}."
+                    )));
+                }
+                let location = response
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        DownloadError::Http(format!(
+                            "Server returned HTTP {status} redirect without a valid Location header{via}."
+                        ))
+                    })?;
+                current_url = resolve_redirect_url(&current_url, location).ok_or_else(|| {
+                    DownloadError::Http(format!(
+                        "Server returned HTTP {status} redirect with an invalid Location header{via}."
+                    ))
+                })?;
+                continue;
+            }
+
+            if (200..300).contains(&status) {
+                return Ok((response, proxy_redacted));
+            }
+
+            return Err(classify_ureq_error(
+                ureq::Error::StatusCode(status),
+                proxy_redacted.as_deref(),
+            ));
+        }
+
+        Err(DownloadError::Http(format!(
+            "Too many redirects (exceeded {MAX_REDIRECTS})."
+        )))
     }
 
     fn resolve_proxy_for_request(&self, url: &str) -> Result<Option<ResolvedProxy>, DownloadError> {
@@ -285,47 +457,7 @@ impl ModelDownloader {
         on_chunk: &mut dyn FnMut(u64, Option<u64>),
     ) -> Result<(String, u64), DownloadError> {
         let normalized_expected = validate_expected_sha256(file_label, expected_sha256)?;
-        if cancel.load(Ordering::Acquire) {
-            return Err(DownloadError::Cancelled);
-        }
-        if self.allow_insecure_http_for_tests
-            && !url.starts_with("https://")
-            && !is_loopback_http_url(url)
-        {
-            return Err(DownloadError::UnsafePath {
-                path: PathBuf::from(url),
-            });
-        }
-
-        let resolved_proxy = self.resolve_proxy_for_request(url)?;
-        let mut response = if let Some(proxy_info) = resolved_proxy {
-            let proxy = Proxy::new(proxy_info.raw_url()).map_err(|_| DownloadError::Proxy {
-                message: format!(
-                    "Invalid proxy URL '{}' (check HTTPS_PROXY/ALL_PROXY or Windows system proxy settings).",
-                    proxy_info.redacted_url()
-                ),
-            })?;
-            debug!(
-                proxy = %proxy_info.redacted_url(),
-                source = proxy_info.source().label(),
-                "routing model download through proxy"
-            );
-            let proxy_agent = Self::build_agent(
-                self.tls_config.clone(),
-                self.connect_timeout,
-                self.allow_insecure_http_for_tests,
-                Some(proxy),
-            );
-            proxy_agent
-                .get(url)
-                .call()
-                .map_err(|err| classify_ureq_error(err, Some(proxy_info.redacted_url())))?
-        } else {
-            self.agent
-                .get(url)
-                .call()
-                .map_err(|err| classify_ureq_error(err, None))?
-        };
+        let (mut response, proxy_redacted) = self.open_response_with_redirects(url, cancel)?;
         let total_bytes = response.body().content_length();
         let mut reader = response.body_mut().as_reader();
 
@@ -338,6 +470,7 @@ impl ModelDownloader {
             max_bytes,
             Some(cancel),
             Some(on_chunk),
+            |io_err| classify_ureq_error(ureq::Error::from(io_err), proxy_redacted.as_deref()),
         )
     }
 
@@ -484,6 +617,10 @@ pub fn import_offline_profile(
             max_bytes,
             None,
             None,
+            |source| DownloadError::Io {
+                path: src_path.clone(),
+                source,
+            },
         )
     })
 }
@@ -705,10 +842,105 @@ fn validate_expected_sha256(
     Ok(normalized)
 }
 
+fn starts_with_https(url: &str) -> bool {
+    url.get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+}
+
 fn is_loopback_http_url(url: &str) -> bool {
     url.starts_with("http://127.0.0.1:")
         || url.starts_with("http://localhost:")
         || url.starts_with("http://[::1]:")
+}
+
+fn resolve_redirect_url(current_url: &str, location: &str) -> Option<String> {
+    let trimmed = location.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+
+    let loc = trimmed.split('#').next().unwrap_or(trimmed);
+    if loc.is_empty() {
+        return None;
+    }
+
+    // Preserve any explicit URI scheme (e.g. `https://...`, `http://...`, `file:...`) so
+    // `validate_download_url` enforces HTTPS-only on the next hop.
+    let first_delim = loc.find(['/', '?', '#']).unwrap_or(loc.len());
+    if let Some(colon_idx) = loc[..first_delim].find(':') {
+        let scheme = &loc[..colon_idx];
+        if !scheme.is_empty()
+            && scheme
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic())
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            return Some(loc.to_owned());
+        }
+    }
+
+    let (current_scheme, after_scheme) = current_url.split_once("://")?;
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let origin = format!("{current_scheme}://{}", &after_scheme[..authority_end]);
+
+    if loc.starts_with("//") {
+        return Some(format!("{current_scheme}:{loc}"));
+    }
+    if loc.starts_with('/') {
+        return Some(format!("{origin}{loc}"));
+    }
+    if loc.starts_with('?') {
+        let base_no_query = current_url.split(['?', '#']).next().unwrap_or(current_url);
+        return Some(format!("{base_no_query}{loc}"));
+    }
+
+    let current_path = after_scheme[authority_end..]
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("");
+    let base_dir = match current_path.rfind('/') {
+        Some(idx) => &current_path[..=idx],
+        None => "/",
+    };
+
+    let (rel_path, rel_query) = match loc.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (loc, None),
+    };
+    let merged = normalize_url_path(&format!("{base_dir}{rel_path}"));
+    match rel_query {
+        Some(q) => Some(format!("{origin}{merged}?{q}")),
+        None => Some(format!("{origin}{merged}")),
+    }
+}
+
+fn normalize_url_path(path: &str) -> String {
+    let mut stack: Vec<&str> = Vec::new();
+    let trailing_slash = path.ends_with('/') && path.len() > 1;
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                let _ = stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    let mut out = String::from("/");
+    out.push_str(&stack.join("/"));
+    if trailing_slash && !out.ends_with('/') {
+        out.push('/');
+    }
+    out
 }
 
 fn is_regular_non_symlink_file(path: &Path) -> bool {
@@ -913,7 +1145,7 @@ fn unique_part_path_for(final_path: &Path) -> PathBuf {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stream_reader_to_part(
+fn stream_reader_to_part<E>(
     reader: &mut dyn Read,
     dest_part: &Path,
     file_label: &str,
@@ -922,7 +1154,11 @@ fn stream_reader_to_part(
     max_bytes: u64,
     cancel: Option<&AtomicBool>,
     mut on_chunk: Option<&mut dyn FnMut(u64, Option<u64>)>,
-) -> Result<(String, u64), DownloadError> {
+    mut map_read_err: E,
+) -> Result<(String, u64), DownloadError>
+where
+    E: FnMut(std::io::Error) -> DownloadError,
+{
     if let Some(declared) = total_bytes
         && declared > max_bytes
     {
@@ -952,10 +1188,7 @@ fn stream_reader_to_part(
                 return Err(DownloadError::Cancelled);
             }
 
-            let read_len = reader.read(&mut buf).map_err(|source| DownloadError::Io {
-                path: dest_part.to_path_buf(),
-                source,
-            })?;
+            let read_len = reader.read(&mut buf).map_err(&mut map_read_err)?;
             if read_len == 0 {
                 break;
             }
@@ -1158,10 +1391,10 @@ fn classify_ureq_error(err: ureq::Error, proxy_redacted: Option<&str>) -> Downlo
             }
         }
         ureq::Error::HostNotFound => {
-            if proxy_redacted.is_some() {
+            if let Some(proxy) = proxy_redacted {
                 DownloadError::Proxy {
                     message: format!(
-                        "Proxy host could not be resolved{via} (check VPN/proxy settings and DNS)."
+                        "Host could not be resolved via proxy {proxy} (check DNS or proxy settings; use socks5h:// for remote DNS resolution)."
                     ),
                 }
             } else {
@@ -1379,7 +1612,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let dest = temp.path().join("file.bin.part");
         let cancel = AtomicBool::new(false);
-        let prod_downloader = ModelDownloader::new(Duration::from_secs(2));
+        let prod_downloader = ModelDownloader::new_https_no_proxy_for_tests(Duration::from_secs(2));
 
         let err = prod_downloader
             .download_file(
@@ -1606,6 +1839,10 @@ mod tests {
             1024,
             None,
             None,
+            |source| DownloadError::Io {
+                path: existing_part.clone(),
+                source,
+            },
         )
         .expect_err("create_new must reject preexisting .part file");
         assert!(matches!(
@@ -1875,7 +2112,7 @@ mod tests {
         let dest = temp.path().join("model.onnx.part");
         let sha = sha256_hex(b"expected");
         let cancel = AtomicBool::new(false);
-        let downloader = ModelDownloader::new(Duration::from_secs(2));
+        let downloader = ModelDownloader::new_https_no_proxy_for_tests(Duration::from_secs(2));
 
         let err = downloader
             .download_file(
@@ -1901,30 +2138,50 @@ mod tests {
         assert!(!dest.exists());
     }
 
-    #[test]
-    fn proxy_authentication_required_status_emits_proxy_diagnostic() {
+    fn drain_http_headers(stream: &std::net::TcpStream) -> String {
+        let mut reader = BufReader::new(stream);
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line).is_err() {
+            return request_line;
+        }
+        let mut line = String::new();
+        while let Ok(n) = reader.read_line(&mut line) {
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            line.clear();
+        }
+        request_line
+    }
+
+    fn spawn_single_response_server(
+        response: Vec<u8>,
+        abrupt_shutdown: bool,
+    ) -> (std::net::SocketAddr, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let addr = listener.local_addr().expect("local addr");
         let server = thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                {
-                    let mut reader = BufReader::new(&stream);
-                    let mut line = String::new();
-                    while let Ok(n) = reader.read_line(&mut line) {
-                        if n == 0 || line == "\r\n" || line == "\n" {
-                            break;
-                        }
-                        line.clear();
-                    }
-                }
-                let _ = stream.write_all(
-                    b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
+                let _ = drain_http_headers(&stream);
+                let _ = stream.write_all(&response);
                 let _ = stream.flush();
+                if abrupt_shutdown {
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                }
             }
         });
+        (addr, server)
+    }
+
+    #[test]
+    fn proxy_authentication_required_status_emits_proxy_diagnostic() {
+        let (addr, server) = spawn_single_response_server(
+            b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+            false,
+        );
 
         let temp = tempfile::tempdir().expect("tempdir");
         let dest = temp.path().join("model.onnx.part");
@@ -1952,15 +2209,7 @@ mod tests {
         assert!(!dest.exists());
     }
 
-    #[test]
-    fn downloads_file_through_loopback_http_connect_proxy_and_verifies_sha256() {
-        let payload = b"model-weights-routed-through-connect-proxy".to_vec();
-        let sha = sha256_hex(&payload);
-        let mut routes = HashMap::new();
-        routes.insert("/model.onnx".to_owned(), payload.clone());
-        let (origin_base_url, origin_server) = spawn_mock_http_server(routes, None, 1024, 1, false);
-
-        // Spawn a hermetic loopback HTTP CONNECT proxy server that records headers and tunnels TCP.
+    fn spawn_mock_connect_proxy() -> (std::net::SocketAddr, thread::JoinHandle<(String, bool)>) {
         let proxy_listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy");
         let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
         let proxy_server = thread::spawn(move || -> (String, bool) {
@@ -1993,7 +2242,10 @@ mod tests {
                 .nth(1)
                 .expect("CONNECT target")
                 .to_owned();
-            let mut upstream = std::net::TcpStream::connect(&target).expect("connect origin");
+            let dial_target = target
+                .strip_prefix("localhost:")
+                .map_or_else(|| target.clone(), |port| format!("127.0.0.1:{port}"));
+            let mut upstream = std::net::TcpStream::connect(&dial_target).expect("connect origin");
             let _ = upstream.set_read_timeout(Some(Duration::from_secs(5)));
             let _ = upstream.set_write_timeout(Some(Duration::from_secs(5)));
 
@@ -2014,6 +2266,17 @@ mod tests {
 
             (connect_line, saw_proxy_auth)
         });
+        (proxy_addr, proxy_server)
+    }
+
+    #[test]
+    fn downloads_file_through_loopback_http_connect_proxy_and_verifies_sha256() {
+        let payload = b"model-weights-routed-through-connect-proxy".to_vec();
+        let sha = sha256_hex(&payload);
+        let mut routes = HashMap::new();
+        routes.insert("/model.onnx".to_owned(), payload.clone());
+        let (origin_base_url, origin_server) = spawn_mock_http_server(routes, None, 1024, 1, false);
+        let (proxy_addr, proxy_server) = spawn_mock_connect_proxy();
 
         let env = EnvProxyConfig {
             http: Some(format!("http://alice:s3cr3t@{proxy_addr}")),
@@ -2043,32 +2306,156 @@ mod tests {
         assert_eq!(actual_sha, sha);
         assert_eq!(bytes, payload.len() as u64);
         assert_eq!(fs::read(&dest).expect("read downloaded file"), payload);
+        // Debug representation of downloader with cached proxy agents must never leak credentials.
+        let dbg = format!("{downloader:?}");
+        assert!(!dbg.contains("alice"));
+        assert!(!dbg.contains("s3cr3t"));
+    }
+
+    #[test]
+    fn redirects_re_resolve_proxy_per_hop_and_reject_https_downgrade() {
+        let payload = b"redirected-model-weights-payload".to_vec();
+        let sha = sha256_hex(&payload);
+        let mut routes = HashMap::new();
+        routes.insert("/final/model.onnx".to_owned(), payload.clone());
+        let (final_base_url, final_server) = spawn_mock_http_server(routes, None, 1024, 1, false);
+        let final_port = final_base_url
+            .rsplit_once(':')
+            .expect("origin port")
+            .1
+            .to_owned();
+        let (proxy_addr, proxy_server) = spawn_mock_connect_proxy();
+
+        // Spawn a redirector on 127.0.0.1 that bounces `/start` -> relative `/hop2` ->
+        // cross-host `http://localhost:<final_port>/final/model.onnx`.
+        let redir_listener = TcpListener::bind("127.0.0.1:0").expect("bind redirector");
+        let redir_addr = redir_listener.local_addr().expect("redir addr");
+        let redir_final_port = final_port.clone();
+        let redir_server = thread::spawn(move || {
+            for expected_hop in 0..2 {
+                let Ok((mut stream, _)) = redir_listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let _ = drain_http_headers(&stream);
+                let location = if expected_hop == 0 {
+                    "/hop2".to_owned()
+                } else {
+                    format!("http://localhost:{redir_final_port}/final/model.onnx")
+                };
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        // Bypass `127.0.0.1` (hops 0 and 1 go direct) while routing `localhost` (hop 2) through
+        // the CONNECT proxy to prove proxy/bypass re-resolution happens on every redirect hop.
+        let env = EnvProxyConfig {
+            http: Some(format!("http://bob:p,a's)s@{proxy_addr}")),
+            bypass: Some("127.0.0.1".to_owned()),
+            ..EnvProxyConfig::default()
+        };
+        let downloader =
+            ModelDownloader::new_for_loopback_proxy_tests(Duration::from_secs(5), env, None);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dest = temp.path().join("redirected.onnx.part");
+        let cancel = AtomicBool::new(false);
+
+        let (actual_sha, bytes) = downloader
+            .download_file(
+                &format!("http://{redir_addr}/start"),
+                &dest,
+                &sha,
+                &cancel,
+                &mut |_, _| {},
+            )
+            .expect("multi-hop redirect with per-hop proxy resolution must succeed");
+
+        let (connect_line, saw_proxy_auth) = proxy_server.join().expect("proxy thread");
+        redir_server.join().expect("redirector thread");
+        final_server.join().expect("final origin thread");
+
+        assert!(
+            connect_line.starts_with(&format!("CONNECT localhost:{final_port}")),
+            "expected CONNECT to localhost:{final_port}, got: {connect_line}"
+        );
+        assert!(saw_proxy_auth);
+        assert_eq!(actual_sha, sha);
+        assert_eq!(bytes, payload.len() as u64);
+
+        // Verify relative/absolute redirect resolution and HTTPS downgrade rejection in production.
+        assert_eq!(
+            resolve_redirect_url(
+                "https://huggingface.co/org/repo/resolve/main/model.onnx",
+                "../v2/model.onnx?dl=1#frag"
+            ),
+            Some("https://huggingface.co/org/repo/resolve/v2/model.onnx?dl=1".to_owned())
+        );
+        let downgraded = resolve_redirect_url(
+            "https://huggingface.co/org/repo/resolve/main/model.onnx",
+            "http://insecure.cdn.example/model.onnx",
+        )
+        .expect("resolve downgrade location");
+        let prod = ModelDownloader::new_https_no_proxy_for_tests(Duration::from_secs(2));
+        let downgrade_err = prod
+            .validate_download_url(&downgraded)
+            .expect_err("production downloader must reject HTTPS->HTTP downgrade redirect");
+        assert!(matches!(downgrade_err, DownloadError::Http(_)));
+    }
+
+    #[test]
+    fn mid_stream_peer_disconnect_is_classified_as_network_error_not_disk_io() {
+        // Declare 16 KiB Content-Length, write only 32 bytes, then close abruptly.
+        let mut truncated_resp =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 16384\r\nConnection: close\r\n\r\n".to_vec();
+        truncated_resp.extend_from_slice(&[0xAB_u8; 32]);
+        let (addr, server) = spawn_single_response_server(truncated_resp, true);
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dest = temp.path().join("truncated.onnx.part");
+        let sha = sha256_hex(&[0xAB_u8; 16384]);
+        let cancel = AtomicBool::new(false);
+        let downloader = ModelDownloader::new_for_loopback_http_tests(Duration::from_secs(2));
+
+        let err = downloader
+            .download_file(
+                &format!("http://{addr}/model.onnx"),
+                &dest,
+                &sha,
+                &cancel,
+                &mut |_, _| {},
+            )
+            .expect_err("truncated body must fail");
+        let _ = server.join();
+
+        assert!(
+            matches!(
+                err,
+                DownloadError::Http(_) | DownloadError::Proxy { .. } | DownloadError::Tls { .. }
+            ),
+            "mid-stream disconnect must not be misclassified as disk Io error, got: {err:?}"
+        );
+        assert!(
+            !err.to_string().contains(".part"),
+            "network disconnect message must not blame .part file: {err}"
+        );
+        assert!(
+            !dest.exists(),
+            ".part file must be deleted after disconnect"
+        );
     }
 
     #[test]
     fn proxy_connect_failure_redacts_embedded_credentials() {
-        let proxy_listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy");
-        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
-        let proxy_server = thread::spawn(move || {
-            if let Ok((mut client, _)) = proxy_listener.accept() {
-                let _ = client.set_read_timeout(Some(Duration::from_secs(2)));
-                let _ = client.set_write_timeout(Some(Duration::from_secs(2)));
-                {
-                    let mut reader = BufReader::new(&client);
-                    let mut line = String::new();
-                    while let Ok(n) = reader.read_line(&mut line) {
-                        if n == 0 || line == "\r\n" || line == "\n" {
-                            break;
-                        }
-                        line.clear();
-                    }
-                }
-                let _ = client.write_all(
-                    b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
-                let _ = client.flush();
-            }
-        });
+        let (proxy_addr, proxy_server) = spawn_single_response_server(
+            b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+            false,
+        );
 
         let env = EnvProxyConfig {
             http: Some(format!("http://alice:s3cr3t@{proxy_addr}")),
@@ -2134,5 +2521,12 @@ mod tests {
         let dns_err = classify_ureq_error(ureq::Error::HostNotFound, None);
         assert!(matches!(dns_err, DownloadError::Http(_)));
         assert!(dns_err.to_string().contains("DNS"));
+
+        let proxy_dns_err =
+            classify_ureq_error(ureq::Error::HostNotFound, Some("socks5://127.0.0.1:1080"));
+        assert!(matches!(proxy_dns_err, DownloadError::Proxy { .. }));
+        let proxy_dns_msg = proxy_dns_err.to_string();
+        assert!(proxy_dns_msg.contains("socks5://127.0.0.1:1080"));
+        assert!(proxy_dns_msg.contains("socks5h://"));
     }
 }

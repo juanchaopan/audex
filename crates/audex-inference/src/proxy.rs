@@ -28,6 +28,19 @@ impl ProxySource {
     }
 }
 
+/// Normalized proxy URI alongside its precomputed credential-redacted form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NormalizedProxy {
+    pub(crate) raw_url: String,
+    pub(crate) redacted_url: String,
+}
+
+impl NormalizedProxy {
+    pub(crate) fn into_resolved(self, source: ProxySource) -> ResolvedProxy {
+        ResolvedProxy::from_parts(self.raw_url, self.redacted_url, source)
+    }
+}
+
 /// Normalized proxy endpoint resolved for a single download URL.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedProxy {
@@ -37,8 +50,7 @@ pub(crate) struct ResolvedProxy {
 }
 
 impl ResolvedProxy {
-    pub(crate) fn new(raw_url: String, source: ProxySource) -> Self {
-        let redacted_url = redact_proxy_url(&raw_url);
+    pub(crate) fn from_parts(raw_url: String, redacted_url: String, source: ProxySource) -> Self {
         Self {
             raw_url,
             redacted_url,
@@ -181,10 +193,7 @@ where
 
     if let Some(raw_env_proxy) = select_env_proxy(env, &target.scheme) {
         let normalized = normalize_proxy_entry(raw_env_proxy, "http")?;
-        return Ok(Some(ResolvedProxy::new(
-            normalized,
-            ProxySource::Environment,
-        )));
+        return Ok(Some(normalized.into_resolved(ProxySource::Environment)));
     }
 
     windows_lookup(&target, target_url)
@@ -212,13 +221,12 @@ where
     }
 
     if let Some(raw_server) = non_empty_trimmed(snapshot.proxy_server.as_deref()) {
-        if let Some(bypass) = non_empty_trimmed(snapshot.proxy_bypass.as_deref())
-            && matches_windows_bypass_list(bypass, target)
-        {
-            return Ok(None);
-        }
-        return parse_windows_proxy_server(raw_server, &target.scheme)
-            .map(|opt| opt.map(|url| ResolvedProxy::new(url, ProxySource::WindowsManual)));
+        return resolve_windows_proxy_list(
+            target,
+            raw_server,
+            snapshot.proxy_bypass.as_deref(),
+            ProxySource::WindowsManual,
+        );
     }
 
     if snapshot.auto_detect
@@ -239,16 +247,28 @@ fn interpret_auto_proxy_result(
         WindowsAutoProxyResult::NamedProxy {
             proxy_list,
             proxy_bypass,
-        } => {
-            if let Some(bypass) = non_empty_trimmed(proxy_bypass.as_deref())
-                && matches_windows_bypass_list(bypass, target)
-            {
-                return Ok(None);
-            }
-            parse_windows_proxy_server(&proxy_list, &target.scheme)
-                .map(|opt| opt.map(|url| ResolvedProxy::new(url, ProxySource::WindowsAutoProxy)))
-        }
+        } => resolve_windows_proxy_list(
+            target,
+            &proxy_list,
+            proxy_bypass.as_deref(),
+            ProxySource::WindowsAutoProxy,
+        ),
     }
+}
+
+fn resolve_windows_proxy_list(
+    target: &ParsedTarget,
+    proxy_list: &str,
+    proxy_bypass: Option<&str>,
+    source: ProxySource,
+) -> Result<Option<ResolvedProxy>, ProxyConfigError> {
+    if let Some(bypass) = non_empty_trimmed(proxy_bypass)
+        && matches_windows_bypass_list(bypass, target)
+    {
+        return Ok(None);
+    }
+    parse_windows_proxy_server(proxy_list, &target.scheme)
+        .map(|opt| opt.map(|normalized| normalized.into_resolved(source)))
 }
 
 /// Parses a target URL into `(scheme, lowercase_host, effective_port)`.
@@ -279,30 +299,42 @@ pub(crate) fn parse_target_url(url: &str) -> Option<ParsedTarget> {
 
 fn split_host_and_port(host_port: &str, default_port: u16) -> Option<(String, u16)> {
     let trimmed = host_port.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || default_port == 0 {
         return None;
     }
 
     if let Some(rest) = trimmed.strip_prefix('[') {
         let close = rest.find(']')?;
         let host = rest[..close].to_ascii_lowercase();
-        if host.is_empty() {
+        if host.is_empty() || host.parse::<Ipv6Addr>().is_err() {
             return None;
         }
         let after = &rest[close + 1..];
         let port = if after.is_empty() {
             default_port
         } else {
-            after.strip_prefix(':')?.parse::<u16>().ok()?
+            let parsed = after.strip_prefix(':')?.parse::<u16>().ok()?;
+            if parsed == 0 {
+                return None;
+            }
+            parsed
         };
         return Some((host, port));
     }
 
-    if let Some((host_raw, port_raw)) = trimmed.rsplit_once(':')
-        && !host_raw.contains(':')
-    {
+    if trimmed.contains('[') || trimmed.contains(']') {
+        return None;
+    }
+
+    if let Some((host_raw, port_raw)) = trimmed.rsplit_once(':') {
+        if host_raw.contains(':') {
+            return None;
+        }
         let host = normalize_host(host_raw)?;
         let port = port_raw.parse::<u16>().ok()?;
+        if port == 0 {
+            return None;
+        }
         return Some((host, port));
     }
 
@@ -312,7 +344,16 @@ fn split_host_and_port(host_port: &str, default_port: u16) -> Option<(String, u1
 
 fn normalize_host(raw: &str) -> Option<String> {
     let cleaned = raw.trim().trim_end_matches('.').to_ascii_lowercase();
-    if cleaned.is_empty() {
+    if cleaned.is_empty()
+        || cleaned.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(
+                    b,
+                    b'/' | b'?' | b'#' | b'"' | b'\'' | b'@' | b':' | b'[' | b']' | b'\\'
+                )
+        })
+    {
         None
     } else {
         Some(cleaned)
@@ -332,62 +373,23 @@ fn select_env_proxy<'a>(env: &'a EnvProxyConfig, target_scheme: &str) -> Option<
 
 /// Evaluates standard `NO_PROXY` / `no_proxy` comma-separated rules against `target`.
 pub(crate) fn matches_env_no_proxy(no_proxy: &str, target: &ParsedTarget) -> bool {
-    for raw_entry in no_proxy.split([',', ';']) {
-        let entry = raw_entry.trim();
-        if entry.is_empty() {
-            continue;
-        }
-        if entry == "*" {
-            return true;
-        }
-        if matches_no_proxy_rule(entry, target) {
-            return true;
-        }
-    }
-    false
+    no_proxy
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .any(|entry| entry == "*" || matches_bypass_host_rule(entry, target, true))
 }
 
-fn matches_no_proxy_rule(entry: &str, target: &ParsedTarget) -> bool {
-    let (pattern_host, pattern_port) = split_rule_host_port(entry);
-    if let Some(required_port) = pattern_port
-        && target.port != required_port
-    {
-        return false;
-    }
-
-    let pattern = pattern_host.trim_end_matches('.').to_ascii_lowercase();
-    if pattern.is_empty() {
-        return false;
-    }
-    if pattern == "*" {
-        return true;
-    }
-
-    if let Some(suffix) = pattern.strip_prefix("*.") {
-        return host_matches_domain_suffix(&target.host, suffix, false);
-    }
-    if let Some(suffix) = pattern.strip_prefix('.') {
-        return host_matches_domain_suffix(&target.host, suffix, true);
-    }
-    if pattern.contains('*') {
-        return wildcard_match_ci(&pattern, &target.host);
-    }
-    if let Some(matched) = matches_ipv4_cidr(&pattern, &target.host) {
-        return matched;
-    }
-
-    target.host == pattern
-}
-
-/// Evaluates Windows `ProxyOverride` semicolon-delimited bypass patterns against `target`.
+/// Evaluates Windows `ProxyOverride` / `WinHTTP` bypass patterns against `target`.
 pub(crate) fn matches_windows_bypass_list(bypass_list: &str, target: &ParsedTarget) -> bool {
-    for raw_entry in bypass_list.split([';', ',']) {
+    for raw_entry in bypass_list.split(|c: char| matches!(c, ';' | ',') || c.is_ascii_whitespace())
+    {
         let entry = raw_entry.trim();
         if entry.is_empty() {
             continue;
         }
         if entry.eq_ignore_ascii_case("<local>") {
-            if !target.host.contains('.') || target.is_loopback() {
+            if (!target.host.contains('.') && !target.host.contains(':')) || target.is_loopback() {
                 return true;
             }
             continue;
@@ -406,56 +408,79 @@ pub(crate) fn matches_windows_bypass_list(bypass_list: &str, target: &ParsedTarg
             entry
         };
 
-        let (pattern_host, pattern_port) = split_rule_host_port(host_expr);
-        if let Some(required_port) = pattern_port
-            && target.port != required_port
-        {
-            continue;
-        }
-
-        let pattern = pattern_host.trim_end_matches('.').to_ascii_lowercase();
-        if pattern.is_empty() {
-            continue;
-        }
-        if let Some(suffix) = pattern.strip_prefix('.') {
-            if host_matches_domain_suffix(&target.host, suffix, true) {
-                return true;
-            }
-            continue;
-        }
-        if pattern.contains('*') {
-            if wildcard_match_ci(&pattern, &target.host) {
-                return true;
-            }
-            continue;
-        }
-        if target.host == pattern {
+        if matches_bypass_host_rule(host_expr, target, false) {
             return true;
         }
     }
     false
 }
 
-fn split_rule_host_port(rule: &str) -> (&str, Option<u16>) {
-    let trimmed = rule.trim();
-    if let Some(rest) = trimmed.strip_prefix('[')
-        && let Some(close) = rest.find(']')
+fn matches_bypass_host_rule(host_expr: &str, target: &ParsedTarget, allow_cidr: bool) -> bool {
+    let Some((pattern_host, pattern_port)) = split_rule_host_port(host_expr) else {
+        return false;
+    };
+    if let Some(required_port) = pattern_port
+        && target.port != required_port
     {
+        return false;
+    }
+
+    let pattern = pattern_host.trim_end_matches('.').to_ascii_lowercase();
+    if pattern.is_empty() {
+        return false;
+    }
+    if pattern == "*" {
+        return true;
+    }
+
+    if let Some(suffix) = pattern.strip_prefix("*.")
+        && !suffix.contains('*')
+    {
+        return host_matches_domain_suffix(&target.host, suffix, false);
+    }
+    if let Some(suffix) = pattern.strip_prefix('.') {
+        return host_matches_domain_suffix(&target.host, suffix, true);
+    }
+    if pattern.contains('*') {
+        return wildcard_match_ci(&pattern, &target.host);
+    }
+    if allow_cidr && let Some(matched) = matches_ipv4_cidr(&pattern, &target.host) {
+        return matched;
+    }
+
+    target.host == pattern
+}
+
+fn split_rule_host_port(rule: &str) -> Option<(&str, Option<u16>)> {
+    let trimmed = rule.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let close = rest.find(']')?;
         let host = &rest[..close];
-        let port = rest[close + 1..]
-            .strip_prefix(':')
-            .and_then(|p| p.parse::<u16>().ok());
-        return (host, port);
+        if host.is_empty() {
+            return None;
+        }
+        let after = &rest[close + 1..];
+        if after.is_empty() {
+            return Some((host, None));
+        }
+        let port = after.strip_prefix(':')?.parse::<u16>().ok()?;
+        if port == 0 {
+            return None;
+        }
+        return Some((host, Some(port)));
     }
 
     if let Some((host, port_str)) = trimmed.rsplit_once(':')
         && !host.contains(':')
-        && let Ok(port) = port_str.parse::<u16>()
     {
-        return (host, Some(port));
+        let port = port_str.parse::<u16>().ok()?;
+        if port == 0 {
+            return None;
+        }
+        return Some((host, Some(port)));
     }
 
-    (trimmed, None)
+    Some((trimmed, None))
 }
 
 fn host_matches_domain_suffix(host: &str, suffix: &str, allow_exact: bool) -> bool {
@@ -524,23 +549,24 @@ fn wildcard_match_ci(pattern: &str, text: &str) -> bool {
 ///
 /// Supports:
 /// - Single proxies: `"127.0.0.1:7890"`, `"http://proxy.corp:8080"`, `"socks5://127.0.0.1:1080"`
-/// - Per-protocol lists: `"http=proxy.corp:8080;https=secure.corp:8443;socks=127.0.0.1:1080"`
+/// - Per-protocol lists (semicolon- or whitespace-delimited):
+///   `"http=proxy.corp:8080;https=secure.corp:8443;socks=127.0.0.1:1080"`,
+///   `"http=proxy1:8080 https=proxy2:8443"`
+/// - Whitespace-delimited endpoint lists: `"proxy1:8080 proxy2:8080"`
 /// - PAC / `WinHTTP` lists: `"PROXY proxy1:8080; DIRECT"`, `"SOCKS 127.0.0.1:1080"`, `"DIRECT"`
 pub(crate) fn parse_windows_proxy_server(
     raw: &str,
     target_scheme: &str,
-) -> Result<Option<String>, ProxyConfigError> {
-    let tokens: Vec<&str> = raw
-        .split(';')
-        .map(str::trim)
-        .filter(|entry| !entry.is_empty())
-        .collect();
-
+) -> Result<Option<NormalizedProxy>, ProxyConfigError> {
+    let tokens = tokenize_windows_proxy_list(raw);
     if tokens.is_empty() {
         return Ok(None);
     }
 
-    if tokens.iter().any(|token| token.contains('=')) {
+    if tokens
+        .iter()
+        .any(|token| split_recognized_proxy_key(token).is_some())
+    {
         return parse_keyed_proxy_list(&tokens, target_scheme);
     }
 
@@ -556,10 +582,78 @@ pub(crate) fn parse_windows_proxy_server(
     Ok(None)
 }
 
+fn split_recognized_proxy_key(token: &str) -> Option<(&str, &str)> {
+    let (key_raw, val_raw) = token.split_once('=')?;
+    let key = key_raw.trim();
+    if key.contains("://") || key.contains('@') {
+        return None;
+    }
+    let is_known = key.eq_ignore_ascii_case("http")
+        || key.eq_ignore_ascii_case("https")
+        || key.eq_ignore_ascii_case("socks")
+        || key.eq_ignore_ascii_case("socks4")
+        || key.eq_ignore_ascii_case("socks4a")
+        || key.eq_ignore_ascii_case("socks5")
+        || key.eq_ignore_ascii_case("socks5h")
+        || key.eq_ignore_ascii_case("ftp");
+    if is_known {
+        Some((key, val_raw.trim()))
+    } else {
+        None
+    }
+}
+
+fn is_pac_directive_keyword(word: &str) -> bool {
+    word.eq_ignore_ascii_case("PROXY")
+        || word.eq_ignore_ascii_case("HTTP")
+        || word.eq_ignore_ascii_case("HTTPS")
+        || word.eq_ignore_ascii_case("SOCKS")
+        || word.eq_ignore_ascii_case("SOCKS4")
+        || word.eq_ignore_ascii_case("SOCKS4A")
+        || word.eq_ignore_ascii_case("SOCKS5")
+        || word.eq_ignore_ascii_case("SOCKS5H")
+}
+
+fn has_split_userinfo_token(parts: &[&str]) -> bool {
+    parts.iter().skip(1).any(|part| {
+        part.contains('@') && !part.contains("://") && split_recognized_proxy_key(part).is_none()
+    })
+}
+
+fn tokenize_windows_proxy_list(raw: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    for segment in raw.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        if !segment.bytes().any(|b| b.is_ascii_whitespace()) {
+            tokens.push(segment);
+            continue;
+        }
+        let parts: Vec<&str> = segment.split_whitespace().collect();
+        if parts.is_empty() {
+            continue;
+        }
+        if is_pac_directive_keyword(parts[0]) || has_split_userinfo_token(&parts) {
+            tokens.push(segment);
+            continue;
+        }
+        let is_keyed_list = parts
+            .iter()
+            .any(|part| split_recognized_proxy_key(part).is_some());
+        let is_endpoint_list = parts.iter().all(|part| {
+            part.eq_ignore_ascii_case("DIRECT") || part.contains(':') || part.contains('.')
+        });
+        if is_keyed_list || is_endpoint_list {
+            tokens.extend(parts);
+        } else {
+            tokens.push(segment);
+        }
+    }
+    tokens
+}
+
 fn parse_keyed_proxy_list(
     tokens: &[&str],
     target_scheme: &str,
-) -> Result<Option<String>, ProxyConfigError> {
+) -> Result<Option<NormalizedProxy>, ProxyConfigError> {
     let mut plain_http: Option<&str> = None;
     let mut secure_https: Option<&str> = None;
     let mut socks_entry: Option<(&str, &str)> = None;
@@ -569,17 +663,15 @@ fn parse_keyed_proxy_list(
         if token.eq_ignore_ascii_case("DIRECT") {
             continue;
         }
-        if let Some((key_raw, val_raw)) = token.split_once('=') {
-            let key = key_raw.trim().to_ascii_lowercase();
-            let val = val_raw.trim();
+        if let Some((key_raw, val)) = split_recognized_proxy_key(token) {
             if val.is_empty() {
                 continue;
             }
-            match key.as_str() {
+            match key_raw.to_ascii_lowercase().as_str() {
                 "http" if plain_http.is_none() => plain_http = Some(val),
                 "https" if secure_https.is_none() => secure_https = Some(val),
                 "socks" | "socks5" | "socks5h" | "socks4" | "socks4a" if socks_entry.is_none() => {
-                    socks_entry = Some((key_raw.trim(), val));
+                    socks_entry = Some((key_raw, val));
                 }
                 _ => {}
             }
@@ -590,19 +682,15 @@ fn parse_keyed_proxy_list(
 
     // In Windows `ProxyServer`, `https=proxy:8443` selects the HTTP CONNECT proxy for HTTPS
     // traffic unless the value itself specifies an explicit `https://` or `socks5://` scheme.
-    let selected = match target_scheme {
-        "https" => secure_https
-            .map(|val| (val, "http"))
-            .or_else(|| generic_entry.map(|val| (val, "http")))
-            .or_else(|| socks_entry.map(|(k, val)| (val, default_socks_scheme(k)))),
-        "http" => plain_http
-            .map(|val| (val, "http"))
-            .or_else(|| generic_entry.map(|val| (val, "http")))
-            .or_else(|| socks_entry.map(|(k, val)| (val, default_socks_scheme(k)))),
-        _ => generic_entry
-            .map(|val| (val, "http"))
-            .or_else(|| socks_entry.map(|(k, val)| (val, default_socks_scheme(k)))),
+    let scheme_specific = match target_scheme {
+        "https" => secure_https,
+        "http" => plain_http,
+        _ => None,
     };
+    let selected = scheme_specific
+        .or(generic_entry)
+        .map(|val| (val, "http"))
+        .or_else(|| socks_entry.map(|(k, val)| (val, default_socks_scheme(k))));
 
     selected
         .map(|(val, default_scheme)| normalize_proxy_entry(val, default_scheme))
@@ -614,14 +702,12 @@ fn default_socks_scheme(key: &str) -> &'static str {
         "socks4"
     } else if key.eq_ignore_ascii_case("socks4a") {
         "socks4a"
-    } else if key.eq_ignore_ascii_case("socks5") {
-        "socks5"
     } else {
         "socks5h"
     }
 }
 
-fn parse_winhttp_directive_entry(token: &str) -> Result<Option<String>, ProxyConfigError> {
+fn parse_winhttp_directive_entry(token: &str) -> Result<Option<NormalizedProxy>, ProxyConfigError> {
     let trimmed = token.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("DIRECT") {
         return Ok(None);
@@ -630,16 +716,25 @@ fn parse_winhttp_directive_entry(token: &str) -> Result<Option<String>, ProxyCon
     let mut parts = trimmed.split_whitespace();
     let first = parts.next().unwrap_or_default();
     if let Some(rest) = parts.next() {
+        if parts.next().is_some() {
+            return Err(ProxyConfigError {
+                message: format!(
+                    "Unsupported proxy entry '{}' in system proxy configuration.",
+                    sanitized_proxy_for_error(trimmed)
+                ),
+            });
+        }
         let default_scheme = match first.to_ascii_uppercase().as_str() {
             "PROXY" | "HTTP" => "http",
             "HTTPS" => "https",
-            "SOCKS" | "SOCKS5" => "socks5h",
+            "SOCKS" | "SOCKS5" | "SOCKS5H" => "socks5h",
             "SOCKS4" => "socks4",
+            "SOCKS4A" => "socks4a",
             _ => {
                 return Err(ProxyConfigError {
                     message: format!(
                         "Unsupported proxy entry '{}' in system proxy configuration.",
-                        redact_proxy_url(trimmed)
+                        sanitized_proxy_for_error(trimmed)
                     ),
                 });
             }
@@ -650,26 +745,29 @@ fn parse_winhttp_directive_entry(token: &str) -> Result<Option<String>, ProxyCon
     normalize_proxy_entry(first, "http").map(Some)
 }
 
-/// Normalizes a single proxy address or URI into a validated URI accepted by `ureq::Proxy::new`.
+/// Normalizes a single proxy address or URI into a validated URI accepted by `ureq::Proxy::new`,
+/// returning both the raw URI and its credential-free redacted URI.
 pub(crate) fn normalize_proxy_entry(
     raw: &str,
     default_scheme: &str,
-) -> Result<String, ProxyConfigError> {
+) -> Result<NormalizedProxy, ProxyConfigError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed
             .bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'"')
     {
         return Err(ProxyConfigError {
             message: format!(
                 "Invalid proxy URL '{}' (check HTTPS_PROXY/ALL_PROXY or Windows system proxy settings).",
-                redact_proxy_url(trimmed)
+                sanitized_proxy_for_error(trimmed)
             ),
         });
     }
 
-    let (scheme, remainder) = if let Some((scheme_raw, rest)) = trimmed.split_once("://") {
+    let (scheme, remainder) = if let Some((scheme_raw, rest)) = trimmed.split_once("://")
+        && is_scheme_like(scheme_raw)
+    {
         let lower = scheme_raw.to_ascii_lowercase();
         let canonical = match lower.as_str() {
             "http" => "http",
@@ -682,7 +780,7 @@ pub(crate) fn normalize_proxy_entry(
                 return Err(ProxyConfigError {
                     message: format!(
                         "Unsupported proxy scheme '{lower}' in '{}' (expected http, https, socks4, or socks5).",
-                        redact_proxy_url(trimmed)
+                        sanitized_proxy_for_error(trimmed)
                     ),
                 });
             }
@@ -692,40 +790,91 @@ pub(crate) fn normalize_proxy_entry(
         (default_scheme, trimmed)
     };
 
-    let authority_end = remainder.find(['/', '?', '#']).unwrap_or(remainder.len());
-    let authority = &remainder[..authority_end];
-    let host_port = match authority.rfind('@') {
-        Some(idx) => &authority[idx + 1..],
-        None => authority,
+    // Split userinfo from host:port BEFORE checking `/`, `?`, or `#` so passwords containing
+    // unencoded delimiters (e.g. `http://alice:1234#secret@proxy.corp:8080`) are rejected cleanly
+    // without misparsing or leaking credentials.
+    let (userinfo, after_at) = match remainder.rsplit_once('@') {
+        Some((user, host)) => (Some(user), host),
+        None => (None, remainder),
     };
 
-    if split_host_and_port(host_port, 80).is_none() {
+    if let Some(user) = userinfo
+        && has_forbidden_proxy_char(user)
+    {
         return Err(ProxyConfigError {
             message: format!(
-                "Invalid proxy address '{}' (missing or malformed host/port).",
-                redact_proxy_url(trimmed)
+                "Invalid proxy credentials in '{}' (percent-encode reserved characters in proxy username/password).",
+                sanitized_proxy_for_error(trimmed)
             ),
         });
     }
 
-    Ok(format!("{scheme}://{authority}"))
+    let host_port = after_at.strip_suffix('/').unwrap_or(after_at);
+    if has_forbidden_proxy_char(host_port) || split_host_and_port(host_port, 80).is_none() {
+        return Err(ProxyConfigError {
+            message: format!(
+                "Invalid proxy address '{}' (missing or malformed host/port).",
+                sanitized_proxy_for_error(trimmed)
+            ),
+        });
+    }
+
+    let redacted_url = format!("{scheme}://{host_port}");
+    let raw_url = match userinfo {
+        Some(user) if !user.is_empty() => format!("{scheme}://{user}@{host_port}"),
+        _ => redacted_url.clone(),
+    };
+    Ok(NormalizedProxy {
+        raw_url,
+        redacted_url,
+    })
+}
+
+fn has_forbidden_proxy_char(value: &str) -> bool {
+    value.bytes().any(|b| {
+        b.is_ascii_control()
+            || b.is_ascii_whitespace()
+            || matches!(b, b'/' | b'?' | b'#' | b'"' | b'\\')
+    })
+}
+
+fn is_scheme_like(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn sanitized_proxy_for_error(raw: &str) -> String {
+    let redacted = redact_proxy_url(raw);
+    if redacted.is_empty() || redacted.ends_with("://") {
+        "<redacted>".to_owned()
+    } else {
+        redacted
+    }
 }
 
 /// Strips any embedded `username:password@` or `username@` credentials from a single proxy URL
-/// or bare `user:pass@host:port` string.
+/// or bare `user:pass@host:port` string up to the last `@`, regardless of special characters
+/// inside the credentials.
 pub(crate) fn redact_proxy_url(raw: &str) -> String {
-    let redacted_schemes = redact_proxy_credentials(raw);
-    if redacted_schemes.contains("://") {
-        return redacted_schemes;
+    let trimmed = raw.trim();
+    if let Some((scheme, rest)) = trimmed.split_once("://")
+        && is_scheme_like(scheme)
+    {
+        return match rest.rfind('@') {
+            Some(at_idx) => format!("{scheme}://{}", &rest[at_idx + 1..]),
+            None => trimmed.to_owned(),
+        };
     }
 
-    let trimmed = redacted_schemes.trim();
-    let authority_end = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
-    let authority = &trimmed[..authority_end];
-    if let Some(at_idx) = authority.rfind('@') {
-        format!("{}{}", &authority[at_idx + 1..], &trimmed[authority_end..])
-    } else {
-        redacted_schemes
+    match trimmed.rfind('@') {
+        Some(at_idx) => trimmed[at_idx + 1..].to_owned(),
+        None => trimmed.to_owned(),
     }
 }
 
@@ -739,20 +888,18 @@ pub(crate) fn redact_proxy_credentials(text: &str) -> String {
         let sep_idx = cursor + rel_sep;
         let after_sep = sep_idx + 3;
 
-        let authority_end = text[after_sep..]
-            .find(|c: char| {
-                matches!(c, '/' | '?' | '#' | '\'' | '"' | ')' | ',') || c.is_whitespace()
-            })
+        let token_end = text[after_sep..]
+            .find(|c: char| c == '"' || c.is_whitespace())
             .map_or(text.len(), |offset| after_sep + offset);
-        let authority = &text[after_sep..authority_end];
+        let token = &text[after_sep..token_end];
 
         out.push_str(&text[cursor..after_sep]);
-        if let Some(at_idx) = authority.rfind('@') {
-            out.push_str(&authority[at_idx + 1..]);
+        if let Some(at_idx) = token.rfind('@') {
+            out.push_str(&token[at_idx + 1..]);
         } else {
-            out.push_str(authority);
+            out.push_str(token);
         }
-        cursor = authority_end;
+        cursor = token_end;
     }
 
     out.push_str(&text[cursor..]);
@@ -785,6 +932,7 @@ mod winhttp {
         WINHTTP_AUTOPROXY_AUTO_DETECT, WINHTTP_AUTOPROXY_CONFIG_URL, WINHTTP_AUTOPROXY_OPTIONS,
         WINHTTP_CURRENT_USER_IE_PROXY_CONFIG, WINHTTP_PROXY_INFO, WinHttpCloseHandle,
         WinHttpGetIEProxyConfigForCurrentUser, WinHttpGetProxyForUrl, WinHttpOpen,
+        WinHttpSetTimeouts,
     };
     use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
@@ -869,6 +1017,11 @@ mod winhttp {
             return None;
         }
         let session = WinHttpSessionGuard(raw_session);
+        // SAFETY: `session.0` is a valid live HINTERNET session handle returned by `WinHttpOpen`,
+        // and all four timeout arguments are positive millisecond durations.
+        if let Err(err) = unsafe { WinHttpSetTimeouts(session.0, 2_000, 3_000, 3_000, 5_000) } {
+            debug!(error = %err, "WinHttpSetTimeouts failed during auto-proxy discovery");
+        }
 
         let target_wide: Vec<u16> = target_url
             .encode_utf16()
@@ -877,8 +1030,9 @@ mod winhttp {
         let pac_wide: Option<Vec<u16>> =
             pac_url.map(|url| url.encode_utf16().chain(std::iter::once(0)).collect());
 
+        // Disable automatic NTLM/Negotiate logon (`BOOL(0)`) to prevent WPAD credential relay.
         let mut options = WINHTTP_AUTOPROXY_OPTIONS {
-            fAutoLogonIfChallenged: BOOL(1),
+            fAutoLogonIfChallenged: BOOL(0),
             ..WINHTTP_AUTOPROXY_OPTIONS::default()
         };
         if let Some(ref wide) = pac_wide {
@@ -1057,60 +1211,128 @@ mod tests {
 
     #[test]
     fn windows_proxy_server_parses_single_per_protocol_and_winhttp_lists() {
+        let raw_of = |res: Result<Option<NormalizedProxy>, ProxyConfigError>| {
+            res.expect("parse proxy").map(|p| p.raw_url)
+        };
+
         // Bare host:port
         assert_eq!(
-            parse_windows_proxy_server("127.0.0.1:7890", "https").expect("bare"),
+            raw_of(parse_windows_proxy_server("127.0.0.1:7890", "https")),
             Some("http://127.0.0.1:7890".to_owned())
         );
         // Explicit HTTP / SOCKS5 URI
         assert_eq!(
-            parse_windows_proxy_server("http://proxy.corp:8080", "https").expect("http uri"),
+            raw_of(parse_windows_proxy_server(
+                "http://proxy.corp:8080",
+                "https"
+            )),
             Some("http://proxy.corp:8080".to_owned())
         );
         assert_eq!(
-            parse_windows_proxy_server("socks5://127.0.0.1:1080", "https").expect("socks5 uri"),
+            raw_of(parse_windows_proxy_server(
+                "socks5://127.0.0.1:1080",
+                "https"
+            )),
             Some("socks5://127.0.0.1:1080".to_owned())
         );
+        // Credentials containing `=` must NOT be misclassified as a keyed list
+        let cred_eq = parse_windows_proxy_server("http://user:abc=def@proxy.corp:8080", "https")
+            .expect("cred with =")
+            .expect("expected proxy");
+        assert_eq!(cred_eq.raw_url, "http://user:abc=def@proxy.corp:8080");
+        assert_eq!(cred_eq.redacted_url, "http://proxy.corp:8080");
+
         // Per-protocol semicolon-delimited list
         let per_proto = "http=proxy.corp:8080;https=secure.corp:8443;socks=127.0.0.1:1080";
         assert_eq!(
-            parse_windows_proxy_server(per_proto, "https").expect("per-proto https"),
+            raw_of(parse_windows_proxy_server(per_proto, "https")),
             Some("http://secure.corp:8443".to_owned())
         );
         assert_eq!(
-            parse_windows_proxy_server(per_proto, "http").expect("per-proto http"),
+            raw_of(parse_windows_proxy_server(per_proto, "http")),
             Some("http://proxy.corp:8080".to_owned())
         );
-        // Fallback to socks when https= is absent
+        // Whitespace-delimited WinHTTP keyed and bare lists
         assert_eq!(
-            parse_windows_proxy_server("http=proxy.corp:8080;socks=127.0.0.1:1080", "https")
-                .expect("socks fallback"),
+            raw_of(parse_windows_proxy_server(
+                "http=proxy1:8080 https=proxy2:8443",
+                "https"
+            )),
+            Some("http://proxy2:8443".to_owned())
+        );
+        assert_eq!(
+            raw_of(parse_windows_proxy_server(
+                "http=proxy1:8080 https=proxy2:8443",
+                "http"
+            )),
+            Some("http://proxy1:8080".to_owned())
+        );
+        assert_eq!(
+            raw_of(parse_windows_proxy_server(
+                "proxy1:8080 proxy2:8080",
+                "https"
+            )),
+            Some("http://proxy1:8080".to_owned())
+        );
+        // Fallback to socks / socks5= maps consistently to socks5h://
+        assert_eq!(
+            raw_of(parse_windows_proxy_server(
+                "http=proxy.corp:8080;socks=127.0.0.1:1080",
+                "https"
+            )),
             Some("socks5h://127.0.0.1:1080".to_owned())
         );
-        // WinHTTP / PAC directives
         assert_eq!(
-            parse_windows_proxy_server("PROXY proxy1.corp:8080; DIRECT", "https")
-                .expect("pac proxy"),
+            raw_of(parse_windows_proxy_server("socks5=127.0.0.1:1080", "https")),
+            Some("socks5h://127.0.0.1:1080".to_owned())
+        );
+        // WinHTTP / PAC directives including SOCKS4A and SOCKS5H
+        assert_eq!(
+            raw_of(parse_windows_proxy_server(
+                "PROXY proxy1.corp:8080; DIRECT",
+                "https"
+            )),
             Some("http://proxy1.corp:8080".to_owned())
         );
         assert_eq!(
-            parse_windows_proxy_server("HTTPS tls-proxy.corp:8443; DIRECT", "https")
-                .expect("pac https"),
+            raw_of(parse_windows_proxy_server(
+                "HTTPS tls-proxy.corp:8443; DIRECT",
+                "https"
+            )),
             Some("https://tls-proxy.corp:8443".to_owned())
         );
         assert_eq!(
-            parse_windows_proxy_server("SOCKS 127.0.0.1:1080", "https").expect("pac socks"),
+            raw_of(parse_windows_proxy_server("SOCKS 127.0.0.1:1080", "https")),
             Some("socks5h://127.0.0.1:1080".to_owned())
         );
         assert_eq!(
-            parse_windows_proxy_server("DIRECT; PROXY fallback:8080", "https").expect("pac direct"),
+            raw_of(parse_windows_proxy_server(
+                "SOCKS4A 127.0.0.1:1080",
+                "https"
+            )),
+            Some("socks4a://127.0.0.1:1080".to_owned())
+        );
+        assert_eq!(
+            raw_of(parse_windows_proxy_server(
+                "SOCKS5H 127.0.0.1:1080",
+                "https"
+            )),
+            Some("socks5h://127.0.0.1:1080".to_owned())
+        );
+        assert_eq!(
+            raw_of(parse_windows_proxy_server(
+                "DIRECT; PROXY fallback:8080",
+                "https"
+            )),
             None
         );
+        // Unexpected 3rd trailing token in PAC directive must be rejected
+        assert!(parse_windows_proxy_server("PROXY proxy1.corp:8080 unexpected", "https").is_err());
     }
 
     #[test]
     fn windows_proxy_override_matches_exact_wildcards_loopback_and_local() {
-        let bypass = "localhost;127.*;*.corp.local;exact.internal;<local>";
+        let bypass = "localhost;127.* *.corp.local\texact.internal,<local>";
 
         for bypassed_url in [
             "http://localhost:8080/a",
@@ -1134,6 +1356,8 @@ mod tests {
             "https://github.com/snakers4/silero-vad",
             "https://evilcorp.local/a",
             "https://sub.exact.internal/a",
+            // Global IPv6 literals must never match `<local>`
+            "https://[2001:db8::1]:443/a",
         ] {
             let target = parse_target_url(proxied_url).expect("parse target");
             assert!(
@@ -1141,14 +1365,39 @@ mod tests {
                 "expected proxy to apply for {proxied_url}"
             );
         }
+
+        // Malformed bracketed IPv6 ports in bypass rules must fail closed (never match)
+        let v6_loopback = parse_target_url("https://[::1]:443/a").expect("parse v6");
+        assert!(!matches_env_no_proxy(
+            "[::1]:bad,[::1]:99999,[::1]:0",
+            &v6_loopback
+        ));
+        assert!(!matches_windows_bypass_list(
+            "[::1]:bad [::1]:99999",
+            &v6_loopback
+        ));
+        assert!(matches_env_no_proxy("[::1]:443", &v6_loopback));
+    }
+
+    #[test]
+    fn split_host_and_port_rejects_port_zero_and_unbracketed_ipv6() {
+        assert!(split_host_and_port("proxy.corp:0", 80).is_none());
+        assert!(split_host_and_port("[::1]:0", 80).is_none());
+        assert!(split_host_and_port("::1", 80).is_none());
+        assert!(split_host_and_port("2001:db8::1", 80).is_none());
+        assert!(normalize_proxy_entry("http://proxy.corp:0", "http").is_err());
+        assert!(normalize_proxy_entry("http://::1", "http").is_err());
+        assert_eq!(
+            split_host_and_port("[::1]:8080", 80),
+            Some(("::1".to_owned(), 8080))
+        );
     }
 
     #[test]
     fn credential_redaction_strips_usernames_and_passwords_everywhere() {
-        let proxy = ResolvedProxy::new(
-            "http://alice:s3cr3t@proxy.corp:8080".to_owned(),
-            ProxySource::Environment,
-        );
+        let proxy = normalize_proxy_entry("http://alice:s3cr3t@proxy.corp:8080", "http")
+            .expect("valid proxy")
+            .into_resolved(ProxySource::Environment);
         assert_eq!(proxy.redacted_url(), "http://proxy.corp:8080");
         assert!(!proxy.redacted_url().contains("alice"));
         assert!(!proxy.redacted_url().contains("s3cr3t"));
@@ -1156,6 +1405,56 @@ mod tests {
         let debug_repr = format!("{proxy:?}");
         assert!(!debug_repr.contains("alice"));
         assert!(!debug_repr.contains("s3cr3t"));
+
+        // RFC 3986 userinfo sub-delims (`,`, `'`, `)`) are accepted in proxy credentials and
+        // stripped cleanly both in `ResolvedProxy` and in arbitrary error strings.
+        let subdelim_raw = "http://alice:p,a's)s@proxy.corp:8080";
+        let subdelim_proxy = normalize_proxy_entry(subdelim_raw, "http")
+            .expect("RFC 3986 sub-delims in password should be accepted")
+            .into_resolved(ProxySource::Environment);
+        assert_eq!(subdelim_proxy.raw_url(), subdelim_raw);
+        assert_eq!(subdelim_proxy.redacted_url(), "http://proxy.corp:8080");
+
+        let subdelim_err = format!("CONNECT failed via ({subdelim_raw}), retrying");
+        let redacted_subdelim = redact_proxy_credentials(&subdelim_err);
+        assert_eq!(
+            redacted_subdelim,
+            "CONNECT failed via (http://proxy.corp:8080), retrying"
+        );
+        assert!(!redacted_subdelim.contains("alice"));
+        assert!(!redacted_subdelim.contains("p,a's)s"));
+
+        // Unencoded `/`, `?`, `#`, `"`, and spaces in userinfo must be rejected cleanly with zero
+        // credential leakage in ProxyConfigError or redact_proxy_url.
+        let rejected_cases = [
+            ("http://alice:1234#secret@proxy.corp:8080", "1234#secret"),
+            ("http://alice:p/ss@proxy.corp:8080", "p/ss"),
+            ("http://alice:p?ss@proxy.corp:8080", "p?ss"),
+            ("http://alice:p\"ss@proxy.corp:8080", "p\"ss"),
+            ("http://alice:p ss@proxy.corp:8080", "p ss"),
+        ];
+        for (raw, secret) in rejected_cases {
+            let err = normalize_proxy_entry(raw, "http")
+                .expect_err(&format!("must reject unencoded delimiter in {raw}"));
+            assert!(
+                !err.message.contains("alice"),
+                "username leaked in error for {raw}: {}",
+                err.message
+            );
+            assert!(
+                !err.message.contains(secret),
+                "password leaked in error for {raw}: {}",
+                err.message
+            );
+            assert_eq!(redact_proxy_url(raw), "http://proxy.corp:8080");
+        }
+
+        // Also ensure malformed Windows proxy string with space in password never leaks credentials.
+        let win_space_err =
+            parse_windows_proxy_server("http://alice:p ss@proxy.corp:8080", "https")
+                .expect_err("space in password must fail");
+        assert!(!win_space_err.message.contains("alice"));
+        assert!(!win_space_err.message.contains("p ss"));
 
         let err_text = "CONNECT failed via http://alice:s3cr3t@proxy.corp:8080 and socks5://bob:p@ss@10.0.0.1:1080";
         let redacted = redact_proxy_credentials(err_text);
@@ -1175,6 +1474,10 @@ mod tests {
         assert_eq!(
             redact_proxy_credentials("via http://alice:p]ss@[::1]:8080/path"),
             "via http://[::1]:8080/path"
+        );
+        assert_eq!(
+            redact_proxy_credentials("via http://alice:1234#secret@proxy.corp:8080"),
+            "via http://proxy.corp:8080"
         );
     }
 
