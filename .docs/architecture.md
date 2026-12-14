@@ -84,7 +84,7 @@ No separate backend service, database server, cache, or message queue exists.
   - **Per-profile EP routing**: Dynamic INT8 models (`Zipformer`, `Moonshine`, `SenseVoice`, `Whisper int8`, `Parakeet int8`) and lightweight models (`Silero VAD v6.3` with 1 thread and spin-wait disabled, `pyannote-segmentation-3-0` int8, `3dspeaker_eres2net_base`) run on `CPUExecutionProvider` (`0 MB` VRAM, avoiding DirectML INT8 corruption/crashes and CUDA Memcpy slowdowns). Standard FP32/FP16 graphs (`Conv-TasNet`) run on DirectML or opt-in CUDA with CPU fallback; FP32 `Whisper` runs on opt-in CUDA with CPU fallback.
   - **Pinned model catalog & two-stage overlap handling**: Seven pinned ONNX ASR profiles across Ultra-light, Balanced, and High-accuracy tiers (Streaming Zipformer EN, Streaming Zipformer EN/ZH, Moonshine Base EN, SenseVoice CJK+EN, Whisper Base int8 99-lang, Parakeet-TDT 0.6B v3 int8, Whisper Base FP32 / optional Large-v3-Turbo); Silero VAD v6.3 (MIT) for auto-listen; CPU `pyannote-segmentation-3-0` (MIT) + `3dspeaker_eres2net_base` (Apache-2.0) for remote diarization (`Remote 1` / `Remote 2`) and overlap detection, gating optional on-demand 2-speaker `convtasnet-libri2mix-16k-onnx` (CC-BY-SA-4.0, user-downloaded with attribution in UI) during detected overlaps and degrading cleanly to `[Overlap]` when uninstalled or >2 remote speakers overlap.
   - **Filename summarization**: Pure-Rust zero-VRAM extractive keyphrase summarizer in `audex-core` (Unicode + CJK bigram scoring, Windows filename sanitization, `"Transcript"` fallback; zero neural summarizer overhead).
-  - **Explicit model acquisition**: Isolated `audex-inference::downloader` module using synchronous `ureq` with streaming progress, cancellation, and SHA-256 verification into `%LOCALAPPDATA%\Audex\models\`, plus zero-network offline local directory import. Audio capture and transcription paths never open network connections.
+  - **Explicit model acquisition**: Isolated `audex-inference::downloader` module using synchronous `ureq` with `rustls` (`ring` crypto provider, zero CMake/NASM build requirement on Windows), `rustls-platform-verifier` (Windows OS root certificate store verification, including corporate root CAs), `socks-proxy`, and Windows system/environment proxy discovery (`Win32_Networking_WinHttp` + `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY`), with streaming progress, cancellation, and SHA-256 verification into `%LOCALAPPDATA%\Audex\models\`, plus zero-network offline local directory import. Audio capture and transcription paths never open network connections.
 - **Concurrency & Runtime Model**: Pure OS threads + `crossbeam-channel` bounded pipelines (no async runtime such as `tokio`). Dedicated threads isolate real-time WASAPI capture callbacks, CPU Silero VAD, parent↔worker stdio IPC, user-triggered model downloads, and the Win32 UI message loop.
 - **Build & Toolchain**: Cargo workspace with an exact pinned Rust toolchain in `rust-toolchain.toml` and committed `Cargo.lock`.
 - **Packaging**: Portable `.zip` archive and WiX Toolset `.msi` Windows installer bundling `audex.exe` plus `onnxruntime.dll` and `DirectML.dll` (`onnxruntime-directml 1.24.4`), built cleanly via CI and release workflows (large ASR model weights are never bundled).
@@ -110,7 +110,8 @@ Generated with `cargo init` / Cargo workspace manifests. Direct runtime and test
 - `ort` — ONNX Runtime Rust bindings (`load-dynamic`) with DirectML, opt-in CUDA, and CPU execution providers in `audex-inference` — MIT OR Apache-2.0
 - `rustfft` — Pure-Rust FFT for Mel filterbank and spectrogram feature extraction in `audex-inference` — MIT OR Apache-2.0
 - `serde_json` — JSON parsing and serialization for model tokenizers, catalog manifests, and worker IPC messages — MIT OR Apache-2.0
-- `ureq` — Synchronous HTTPS client isolated in `audex-inference::downloader` for explicit user-initiated model downloads only — MIT OR Apache-2.0
+- `ureq` — Synchronous HTTPS client (`rustls-no-provider`, `platform-verifier`, `socks-proxy`, `gzip`) isolated in `audex-inference::downloader` for explicit user-initiated model downloads only — MIT OR Apache-2.0
+- `rustls` — Modern TLS 1.2/1.3 client with `ring` crypto provider paired with `ureq` and `rustls-platform-verifier` in `audex-inference::downloader` — Apache-2.0 OR ISC OR MIT
 - `jiff` — Local wall-clock date/time formatting for `<date> <time> <summary>.txt` filenames and `[HH:MM]` utterance timestamps — MIT OR Unlicense
 - `rstest` (dev) — Parameterized tests and fixtures — MIT OR Apache-2.0
 - `mockall` (dev) — Trait mock generation for unit tests — MIT OR Apache-2.0
@@ -205,7 +206,7 @@ Git hooks are managed via native Git `core.hooksPath` pointing to `.githooks/` (
 | Code security scan (SAST) | `Clippy` security/correctness lints + `#![deny(unsafe_code)]` in `audex-core` + GitHub `CodeQL` (Rust) | CodeQL is free on public GitHub repositories. |
 | Dependency vulnerabilities (SCA) | `cargo-deny advisories` | Checks RustSec advisory database. |
 | Secret leaks | `gitleaks` + GitHub native secret scanning & push protection | Runs locally on staged files and in CI. |
-| Licenses | `cargo-deny licenses` | Enforces permissive OSI license allowlist (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `MPL-2.0`, `Zlib`, `Unicode-3.0`, `CC0-1.0`). |
+| Licenses | `cargo-deny licenses` | Enforces permissive OSI license allowlist (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `MPL-2.0`, `Zlib`, `Unicode-3.0`, `CC0-1.0`, `OpenSSL`). |
 | Container & deployment config | Skipped for containers/IaC (no Docker/cloud infra); `actionlint` + `zizmor` for `.github/workflows/*.yml` | Validates GitHub Actions syntax, shell scripts, and workflow security. |
 | Commit message format | `scripts/check-commit-msg.ps1` (Conventional Commits + `#N` issue reference + commit type matches branch) | Enforced in `commit-msg` hook and PR CI (`pr-title` / commit check). |
 | Step check | `scripts/check-step.ps1` (`Step: <step>` trailer validated against changed file paths) | Enforced in `commit-msg` hook and PR CI (`step-check`). |
@@ -303,4 +304,4 @@ No staging environment exists, so six timings are active. Public GitHub reposito
 - **Custom secrets**: None required (no CI AI reviewer API key, no cloud deployment credentials, no external test accounts). Built-in `GITHUB_TOKEN` with least-privilege job permissions handles PR risk labeling, `risk-gate`, CodeQL SARIF upload, and GitHub Releases asset publishing.
 - **External test accounts**: None.
 
-Last changed: #4 (2026-12-14)
+Last changed: #7 (2026-12-14)

@@ -13,6 +13,7 @@ pub mod diarization;
 pub mod downloader;
 pub mod features;
 pub mod ipc;
+mod proxy;
 pub mod runtime;
 pub mod vad;
 pub mod worker_client;

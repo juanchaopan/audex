@@ -47,8 +47,9 @@ pub use settings::{
     dbfs_to_meter_percent, open_folder_in_explorer, pick_folder_dialog, progress_percent,
 };
 pub use tray::{
-    ALL_TRAY_STATES, Win32TrayHost, create_tray_hicon, format_toggle_listening_label,
-    format_tray_menu_status_header, render_tray_icon_rgba, render_tray_states_strip_png,
+    ALL_TRAY_STATES, Win32TrayHost, create_tray_hicon, create_tray_hicon_sized,
+    format_toggle_listening_label, format_tray_menu_status_header, render_tray_icon_rgba,
+    render_tray_states_strip_png,
 };
 pub use win_util::{
     MAX_DPI, MAX_SURFACE_DIMENSION, MIN_DPI, OwnedIcon, PNG_MAGIC, UiError, decode_png_rgba,
@@ -81,6 +82,9 @@ pub enum UiCommand {
     },
     /// Synchronizes Settings form fields after an external or confirmed configuration save.
     UpdateConfig(AppConfig),
+    /// Updates only the active ASR profile in `Settings -> Models` without overwriting unsaved
+    /// draft edits on other Settings tabs.
+    UpdateActiveModelProfile(String),
     /// Shows and focuses the native 3-tab Settings window.
     ShowSettingsWindow,
     /// Cleanly exits the Win32 UI message loop.
@@ -92,6 +96,8 @@ pub enum UiCommand {
 pub enum UiEvent {
     /// User clicked `Save` in Settings with a validated `V2` [`AppConfig`].
     SaveConfig(AppConfig),
+    /// User clicked `Set Active` for an installed non-active ASR profile in `Settings -> Models`.
+    SetActiveModel(String),
     /// User clicked `Download` / `Retry` for a catalog profile ID in `Settings -> Models`.
     DownloadModel(String),
     /// User clicked `Cancel` for an in-progress model download.
@@ -380,6 +386,15 @@ impl UiHandle {
         })
     }
 
+    /// Updates only the active ASR profile in `Settings -> Models` without overwriting unsaved
+    /// draft edits on other Settings tabs.
+    pub fn update_active_model_profile(
+        &self,
+        profile_id: impl Into<String>,
+    ) -> Result<(), UiError> {
+        self.send(UiCommand::UpdateActiveModelProfile(profile_id.into()))
+    }
+
     /// Shows and focuses the Settings window.
     pub fn show_settings(&self) -> Result<(), UiError> {
         self.send(UiCommand::ShowSettingsWindow)
@@ -562,6 +577,9 @@ fn drain_ui_commands(
                 tray_host.set_mode(cfg.listening_mode);
                 settings.update_config(&cfg);
             }
+            Ok(UiCommand::UpdateActiveModelProfile(profile_id)) => {
+                settings.update_active_model_profile(&profile_id);
+            }
             Ok(UiCommand::ShowSettingsWindow) => {
                 settings.show_and_focus();
             }
@@ -742,5 +760,19 @@ mod tests {
             disconnected,
             "dropping the last UiHandle must wake GetMessageW and disconnect UiLoopReceiver"
         );
+    }
+
+    #[test]
+    fn ui_handle_enqueues_update_active_model_profile_command() {
+        let (handle, loop_rx, _event_tx, _event_rx) = UiHandle::create_channels(8);
+
+        handle
+            .update_active_model_profile("parakeet-tdt-0.6b-v3-int8")
+            .expect("enqueue active model profile update");
+
+        assert!(matches!(
+            loop_rx.try_recv_command(),
+            Ok(UiCommand::UpdateActiveModelProfile(ref id)) if id == "parakeet-tdt-0.6b-v3-int8"
+        ));
     }
 }

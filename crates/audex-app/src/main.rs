@@ -1,5 +1,7 @@
 //! Thin composition root and CLI entrypoint for `audex.exe`.
 
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 mod autostart;
 mod runtime;
 
@@ -371,8 +373,83 @@ fn run_smoke(config_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn should_attach_parent_console(
+    action: Option<CliAction>,
+    has_stdout: bool,
+    has_stderr: bool,
+) -> bool {
+    match action {
+        Some(CliAction::Run | CliAction::InferenceWorker) => false,
+        Some(
+            CliAction::Version | CliAction::Migrate | CliAction::RebuildCache | CliAction::Smoke,
+        )
+        | None => !(has_stdout && has_stderr),
+    }
+}
+
+#[cfg(all(windows, not(test)))]
+fn has_valid_std_handle(handle: windows::Win32::Foundation::HANDLE) -> bool {
+    use windows::Win32::Foundation::{GetLastError, NO_ERROR, SetLastError};
+    use windows::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
+
+    if handle.is_invalid() {
+        return false;
+    }
+    // SAFETY: `SetLastError(NO_ERROR)` clears the thread-local error slot before calling
+    // `GetFileType` on a non-null, non-`INVALID_HANDLE_VALUE` handle so valid unknown-type
+    // handles (`FILE_TYPE_UNKNOWN` with `NO_ERROR`) are distinguished from invalid handles.
+    // `GetFileType` only queries the kernel object type and does not close or mutate `handle`.
+    unsafe {
+        SetLastError(NO_ERROR);
+        let file_type = GetFileType(handle);
+        file_type != FILE_TYPE_UNKNOWN || GetLastError() == NO_ERROR
+    }
+}
+
+#[cfg(all(windows, not(test)))]
+fn maybe_attach_parent_console(action: Option<CliAction>) {
+    use windows::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+        SetStdHandle,
+    };
+
+    // SAFETY: `GetStdHandle` queries process-owned standard handle slots without taking
+    // ownership or altering handle lifetimes.
+    let saved_out = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) }.ok();
+    // SAFETY: `GetStdHandle` queries process-owned standard handle slots without taking
+    // ownership or altering handle lifetimes.
+    let saved_err = unsafe { GetStdHandle(STD_ERROR_HANDLE) }.ok();
+    let has_stdout = saved_out.is_some_and(has_valid_std_handle);
+    let has_stderr = saved_err.is_some_and(has_valid_std_handle);
+
+    if !should_attach_parent_console(action, has_stdout, has_stderr) {
+        return;
+    }
+
+    // SAFETY: `ATTACH_PARENT_PROCESS` attaches this GUI-subsystem process to its parent console
+    // when invoked interactively with an explicit CLI action (or invalid CLI arguments). Any
+    // previously valid redirected stdout/stderr handle is immediately restored via `SetStdHandle`
+    // so asymmetric redirection (`> out.log` or `2> err.log`) stays intact.
+    unsafe {
+        if AttachConsole(ATTACH_PARENT_PROCESS).is_ok() {
+            if let Some(handle) = saved_out.filter(|_| has_stdout) {
+                let _ = SetStdHandle(STD_OUTPUT_HANDLE, handle);
+            }
+            if let Some(handle) = saved_err.filter(|_| has_stderr) {
+                let _ = SetStdHandle(STD_ERROR_HANDLE, handle);
+            }
+        }
+    }
+}
+
+#[cfg(not(all(windows, not(test))))]
+fn maybe_attach_parent_console(_action: Option<CliAction>) {}
+
 fn main() -> Result<()> {
-    let opts = parse_args(std::env::args())?;
+    let raw_args: Vec<String> = std::env::args().collect();
+    let parsed = parse_args(raw_args);
+    maybe_attach_parent_console(parsed.as_ref().ok().map(|opts| opts.action));
+    let opts = parsed?;
 
     if opts.action == CliAction::Version {
         println!("audex {}", env!("CARGO_PKG_VERSION"));
@@ -519,5 +596,84 @@ mod tests {
                 .and_then(|n| n.to_str()),
             Some("Audex")
         );
+    }
+
+    fn assert_never_attaches_for_all_stdio_states(action: CliAction) {
+        for (has_stdout, has_stderr) in [(false, false), (true, false), (false, true), (true, true)]
+        {
+            assert!(
+                !should_attach_parent_console(Some(action), has_stdout, has_stderr),
+                "action {action:?} must never attach console for stdio=({has_stdout}, {has_stderr})"
+            );
+        }
+    }
+
+    #[test]
+    fn should_attach_parent_console_is_false_for_resident_tray_launches() {
+        for raw_args in [
+            to_args(&["audex.exe"]),
+            to_args(&["audex.exe", "--config-dir", r"D:\Portable\Config"]),
+            to_args(&[
+                "audex.exe",
+                "--config-dir",
+                r"D:\Portable\Config",
+                "--cache-dir",
+                r"D:\Portable\Models",
+            ]),
+        ] {
+            let action = parse_args(raw_args).expect("resident launch args").action;
+            assert_eq!(action, CliAction::Run);
+            assert_never_attaches_for_all_stdio_states(action);
+        }
+    }
+
+    #[test]
+    fn should_attach_parent_console_is_false_for_inference_worker() {
+        for raw_args in [
+            to_args(&["audex.exe", "--inference-worker"]),
+            to_args(&[
+                "audex.exe",
+                "--config-dir",
+                r"C:\Audex",
+                "--inference-worker",
+            ]),
+        ] {
+            let action = parse_args(raw_args).expect("worker args").action;
+            assert_eq!(action, CliAction::InferenceWorker);
+            assert_never_attaches_for_all_stdio_states(action);
+        }
+    }
+
+    #[test]
+    fn should_attach_parent_console_handles_explicit_cli_actions_and_parse_errors() {
+        let actions = [
+            Some(CliAction::Version),
+            Some(CliAction::Migrate),
+            Some(CliAction::RebuildCache),
+            Some(CliAction::Smoke),
+            None, // Invalid CLI arguments / parse error
+        ];
+        assert!(parse_args(to_args(&["audex.exe", "--unknown-flag"])).is_err());
+
+        for action in actions {
+            // Neither or only one stream redirected -> attach (preserving any redirected stream).
+            assert!(
+                should_attach_parent_console(action, false, false),
+                "expected attach for {action:?} with no redirected stdio"
+            );
+            assert!(
+                should_attach_parent_console(action, true, false),
+                "expected attach for {action:?} with stdout-only redirection"
+            );
+            assert!(
+                should_attach_parent_console(action, false, true),
+                "expected attach for {action:?} with stderr-only redirection"
+            );
+            // Both stdout and stderr already redirected -> do not touch console attachment.
+            assert!(
+                !should_attach_parent_console(action, true, true),
+                "expected no attach for {action:?} when both stdout and stderr are redirected"
+            );
+        }
     }
 }

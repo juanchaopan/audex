@@ -168,6 +168,78 @@ fn smoke_flag_runs_full_headless_desktop_smoke_check() {
 }
 
 #[test]
+fn smoke_binary_uses_windows_gui_subsystem() {
+    const IMAGE_SUBSYSTEM_WINDOWS_GUI: u16 = 2;
+    const PE32_MAGIC: u16 = 0x010B;
+    const PE32_PLUS_MAGIC: u16 = 0x020B;
+    const DOS_E_LFANEW_OFFSET: usize = 0x3C;
+    const PE_SIGNATURE_LEN: usize = 4;
+    const COFF_HEADER_LEN: usize = 20;
+    const OPTIONAL_HEADER_SUBSYSTEM_OFFSET: usize = 68;
+
+    let bin_path =
+        resolve_audex_bin_path().unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_audex")));
+    let bytes = fs::read(&bin_path)
+        .unwrap_or_else(|err| panic!("failed to read {}: {err}", bin_path.display()));
+
+    assert!(
+        bytes.len() >= DOS_E_LFANEW_OFFSET + 4 && &bytes[0..2] == b"MZ",
+        "{} is not a valid PE binary (missing MZ DOS header)",
+        bin_path.display()
+    );
+
+    let e_lfanew = u32::from_le_bytes(
+        bytes[DOS_E_LFANEW_OFFSET..DOS_E_LFANEW_OFFSET + 4]
+            .try_into()
+            .expect("DOS e_lfanew slice"),
+    );
+    let pe_offset = usize::try_from(e_lfanew).expect("e_lfanew fits in usize");
+    let opt_offset = pe_offset
+        .checked_add(PE_SIGNATURE_LEN + COFF_HEADER_LEN)
+        .expect("PE optional header offset overflow");
+    let subsystem_offset = opt_offset
+        .checked_add(OPTIONAL_HEADER_SUBSYSTEM_OFFSET)
+        .expect("PE subsystem offset overflow");
+
+    assert!(
+        subsystem_offset
+            .checked_add(2)
+            .is_some_and(|end| end <= bytes.len()),
+        "{} is truncated before PE Optional Header Subsystem field",
+        bin_path.display()
+    );
+    assert_eq!(
+        &bytes[pe_offset..pe_offset + PE_SIGNATURE_LEN],
+        b"PE\0\0",
+        "{} is missing PE\\0\\0 signature at offset {pe_offset:#x}",
+        bin_path.display()
+    );
+
+    let opt_magic = u16::from_le_bytes(
+        bytes[opt_offset..opt_offset + 2]
+            .try_into()
+            .expect("PE optional header magic slice"),
+    );
+    assert!(
+        matches!(opt_magic, PE32_MAGIC | PE32_PLUS_MAGIC),
+        "unexpected PE optional header magic {opt_magic:#06x} in {}",
+        bin_path.display()
+    );
+
+    let subsystem = u16::from_le_bytes(
+        bytes[subsystem_offset..subsystem_offset + 2]
+            .try_into()
+            .expect("PE subsystem slice"),
+    );
+    assert_eq!(
+        subsystem,
+        IMAGE_SUBSYSTEM_WINDOWS_GUI,
+        "expected {} to use Windows GUI subsystem ({IMAGE_SUBSYSTEM_WINDOWS_GUI}, IMAGE_SUBSYSTEM_WINDOWS_GUI), got subsystem {subsystem}",
+        bin_path.display()
+    );
+}
+
+#[test]
 fn inference_worker_flag_round_trips_binary_ipc_and_exits_cleanly() {
     let mut child = audex_std_cmd()
         .arg("--inference-worker")

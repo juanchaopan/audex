@@ -15,7 +15,7 @@ use anyhow::{Context, Result};
 use audex_audio::{DualWasapiCapture, LiveAudioLevels};
 use audex_core::cache::rebuild_model_cache;
 use audex_core::catalog::{
-    ModelProfileSpec, OVERLAP_SEPARATION_PROFILE_ID, REMOTE_DIARIZATION_PROFILE_ID,
+    ModelKind, ModelProfileSpec, OVERLAP_SEPARATION_PROFILE_ID, REMOTE_DIARIZATION_PROFILE_ID,
     SILERO_VAD_PROFILE_ID, default_catalog, find_profile, required_profiles_for_mode,
 };
 use audex_core::config::{AppConfig, CONFIG_FILE_NAME, ListeningMode};
@@ -28,7 +28,7 @@ use audex_core::ports::{
 use audex_inference::vad::RuntimeVad;
 use audex_inference::{
     ChildWorkerBackend, DownloadError, ModelDownloader, WorkerLaunchSpec, delete_installed_profile,
-    import_offline_profile, is_profile_installed,
+    import_offline_profile, is_profile_installed, is_profile_spec_installed,
 };
 use audex_ui::{
     AudioLevelsSnapshot, DesktopUiConfig, ModelInstallStatus, UiCommand, UiEvent, UiHandle,
@@ -515,7 +515,15 @@ fn handle_ui_event(
             updated.listening_mode = mode;
             apply_and_persist_config(updated, false, ctx, coordinator, capture);
         }
-        UiEvent::SaveConfig(new_cfg) => {
+        UiEvent::SaveConfig(mut new_cfg) => {
+            // `Set Active` is the sole UI action that changes the active ASR profile; preserve
+            // the live profile/tier so a Save queued before the UI drains
+            // `UpdateActiveModelProfile` can never revert a just-activated model.
+            let current = coordinator.config();
+            current
+                .active_model_profile
+                .clone_into(&mut new_cfg.active_model_profile);
+            new_cfg.model_tier = current.model_tier;
             apply_and_persist_config(new_cfg, true, ctx, coordinator, capture);
         }
         UiEvent::DownloadModel(profile_id) => {
@@ -544,6 +552,9 @@ fn handle_ui_event(
             if let Some(cap) = capture.as_ref() {
                 cap.notify_power_event(false);
             }
+        }
+        UiEvent::SetActiveModel(profile_id) => {
+            handle_set_active_model(profile_id, ctx, coordinator, capture);
         }
         UiEvent::ExitRequested => {}
     }
@@ -633,24 +644,18 @@ fn check_models_ready(ctx: &RuntimeContext, config: &AppConfig) -> bool {
     true
 }
 
-fn apply_and_persist_config(
-    new_cfg: AppConfig,
-    sync_autostart: bool,
-    ctx: &mut RuntimeContext,
-    coordinator: &mut DesktopCoordinator,
-    capture: &mut Option<DualWasapiCapture>,
-) {
-    if let Err(err) = new_cfg.validate() {
+fn validate_and_persist_config(config: &AppConfig, ctx: &RuntimeContext) -> bool {
+    if let Err(err) = config.validate() {
         send_notification(
             &ctx.ui_handle,
             NotificationLevel::Error,
             "Invalid Settings",
             err.to_string(),
         );
-        return;
+        return false;
     }
 
-    if let Err(err) = new_cfg.save_to_file(&ctx.config_path) {
+    if let Err(err) = config.save_to_file(&ctx.config_path) {
         warn!(error = %err, path = %ctx.config_path.display(), "failed to persist config.toml");
         send_notification(
             &ctx.ui_handle,
@@ -658,33 +663,20 @@ fn apply_and_persist_config(
             "Failed to Save Settings",
             format!("Could not save configuration: {err}"),
         );
-        return;
+        return false;
     }
 
-    if sync_autostart {
-        if let Some(mgr) = ctx.autostart.as_mut() {
-            if let Err(err) = mgr.set_enabled(new_cfg.launch_at_signin) {
-                warn!(error = %err, "failed to update HKCU Run autostart setting");
-                send_notification(
-                    &ctx.ui_handle,
-                    NotificationLevel::Error,
-                    "Sign-In Startup Error",
-                    format!("Failed to update Windows sign-in startup setting: {err}"),
-                );
-            }
-        } else if new_cfg.launch_at_signin {
-            warn!("launch_at_signin requested, but HKCU autostart manager is unavailable");
-            send_notification(
-                &ctx.ui_handle,
-                NotificationLevel::Error,
-                "Sign-In Startup Error",
-                "Failed to update Windows sign-in startup setting.".to_owned(),
-            );
-        }
-    }
+    true
+}
 
+fn apply_live_config_to_coordinator(
+    new_cfg: &AppConfig,
+    ctx: &mut RuntimeContext,
+    coordinator: &mut DesktopCoordinator,
+    capture: &mut Option<DualWasapiCapture>,
+) {
     let was_active = coordinator.state().is_active();
-    if was_active && !check_models_ready(ctx, &new_cfg) {
+    if was_active && !check_models_ready(ctx, new_cfg) {
         // Stop the running session/worker cleanly BEFORE updating the active profile so we never
         // spawn a doomed worker for an uninstalled model or missing Silero VAD.
         stop_listening_and_notify(ctx, coordinator, capture);
@@ -714,10 +706,130 @@ fn apply_and_persist_config(
             stop_capture(capture, &mut ctx.recovery_status);
         }
     }
+}
+
+fn apply_and_persist_config(
+    new_cfg: AppConfig,
+    sync_autostart: bool,
+    ctx: &mut RuntimeContext,
+    coordinator: &mut DesktopCoordinator,
+    capture: &mut Option<DualWasapiCapture>,
+) {
+    if !validate_and_persist_config(&new_cfg, ctx) {
+        return;
+    }
+
+    if sync_autostart {
+        if let Some(mgr) = ctx.autostart.as_mut() {
+            if let Err(err) = mgr.set_enabled(new_cfg.launch_at_signin) {
+                warn!(error = %err, "failed to update HKCU Run autostart setting");
+                send_notification(
+                    &ctx.ui_handle,
+                    NotificationLevel::Error,
+                    "Sign-In Startup Error",
+                    format!("Failed to update Windows sign-in startup setting: {err}"),
+                );
+            }
+        } else if new_cfg.launch_at_signin {
+            warn!("launch_at_signin requested, but HKCU autostart manager is unavailable");
+            send_notification(
+                &ctx.ui_handle,
+                NotificationLevel::Error,
+                "Sign-In Startup Error",
+                "Failed to update Windows sign-in startup setting.".to_owned(),
+            );
+        }
+    }
+
+    apply_live_config_to_coordinator(&new_cfg, ctx, coordinator, capture);
 
     if let Err(err) = ctx.ui_handle.send(UiCommand::UpdateConfig(new_cfg)) {
         warn!(error = %err, "failed to sync updated configuration to Settings UI");
     }
+    sync_tray_mode(&ctx.ui_handle, coordinator);
+}
+
+fn handle_set_active_model(
+    profile_id: String,
+    ctx: &mut RuntimeContext,
+    coordinator: &mut DesktopCoordinator,
+    capture: &mut Option<DualWasapiCapture>,
+) {
+    let spec = match find_profile(&profile_id) {
+        Some(spec) if spec.kind == ModelKind::Asr => spec,
+        Some(spec) => {
+            send_notification(
+                &ctx.ui_handle,
+                NotificationLevel::Error,
+                "Cannot Set Active Model",
+                format!(
+                    "{} cannot be selected as the active speech recognition model.",
+                    spec.display_name
+                ),
+            );
+            return;
+        }
+        None => {
+            send_notification(
+                &ctx.ui_handle,
+                NotificationLevel::Error,
+                "Cannot Set Active Model",
+                format!("Unknown speech recognition model profile '{profile_id}'."),
+            );
+            return;
+        }
+    };
+
+    let is_downloading = ctx.active_downloads.contains_key(spec.id);
+    if is_downloading || !is_profile_spec_installed(&ctx.cache_dir, spec) {
+        let (title, body) = if is_downloading {
+            (
+                "Model Download In Progress",
+                format!(
+                    "{} is currently downloading. Wait for it to finish before setting it active.",
+                    spec.display_name
+                ),
+            )
+        } else {
+            (
+                "Model Not Installed",
+                format!(
+                    "{} is not installed on disk. Download or import it in Settings -> Models first.",
+                    spec.display_name
+                ),
+            )
+        };
+        send_notification(&ctx.ui_handle, NotificationLevel::Error, title, body);
+        push_model_statuses(ctx);
+        return;
+    }
+
+    let mut updated = coordinator.config().clone();
+    if let Err(err) = updated.set_active_model_profile(profile_id) {
+        send_notification(
+            &ctx.ui_handle,
+            NotificationLevel::Error,
+            "Cannot Set Active Model",
+            err.to_string(),
+        );
+        return;
+    }
+
+    if !validate_and_persist_config(&updated, ctx) {
+        push_model_statuses(ctx);
+        return;
+    }
+
+    // Notify Settings UI immediately after persistence succeeds (before potentially blocking on
+    // worker reload) so the active profile state stays synchronized.
+    if let Err(err) = ctx
+        .ui_handle
+        .update_active_model_profile(&updated.active_model_profile)
+    {
+        warn!(error = %err, "failed to sync active model profile to Settings UI");
+    }
+
+    apply_live_config_to_coordinator(&updated, ctx, coordinator, capture);
     sync_tray_mode(&ctx.ui_handle, coordinator);
 }
 
@@ -1331,7 +1443,354 @@ fn resolve_user_documents_dir(fallback_root: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use audex_core::catalog::{
+        DEFAULT_ASR_PROFILE_ID, InstalledModelManifest, MANIFEST_FILE_NAME, ModelArtifactSpec,
+    };
+    use audex_core::config::ModelTier;
+
     use super::*;
+
+    struct TestRuntimeHarness {
+        temp: tempfile::TempDir,
+        ctx: RuntimeContext,
+        coordinator: DesktopCoordinator,
+        capture: Option<DualWasapiCapture>,
+        loop_rx: audex_ui::UiLoopReceiver,
+        _dl_rx: Receiver<DownloadFinished>,
+        _import_rx: Receiver<OfflineImportFinished>,
+    }
+
+    impl TestRuntimeHarness {
+        fn new(initial_config: AppConfig) -> Self {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let config_dir = temp.path().join("config");
+            let cache_dir = temp.path().join("cache");
+            let user_documents_dir = temp.path().join("Documents");
+            fs::create_dir_all(&config_dir).expect("create config dir");
+            fs::create_dir_all(&cache_dir).expect("create cache dir");
+
+            let config_path = config_dir.join(CONFIG_FILE_NAME);
+            initial_config
+                .save_to_file(&config_path)
+                .expect("write initial config.toml");
+
+            let (ui_handle, loop_rx, _event_tx, _event_rx) = UiHandle::create_channels(32);
+            let (dl_tx, dl_rx) = bounded(4);
+            let (import_tx, import_rx) = bounded(4);
+            let vad = RuntimeVad::new(cache_dir.clone());
+            let vad_handle = vad.clone();
+            let worker_spec = WorkerLaunchSpec::current_exe(&cache_dir).expect("worker spec");
+            let backend = ChildWorkerBackend::new(worker_spec);
+            let session_paths =
+                SessionPaths::from_app_dirs(user_documents_dir.clone(), &config_dir);
+            let coordinator = SessionCoordinator::new(
+                initial_config,
+                session_paths,
+                vad,
+                backend,
+                ui_handle.clone(),
+                ui_handle.clone(),
+            );
+
+            let ctx = RuntimeContext {
+                config_path,
+                cache_dir,
+                user_documents_dir,
+                ui_handle,
+                vad_handle,
+                autostart: None,
+                downloader: ModelDownloader::default(),
+                next_job_id: 0,
+                active_downloads: HashMap::new(),
+                download_errors: HashMap::new(),
+                dl_tx,
+                active_import: None,
+                import_tx,
+                start_instant: Instant::now(),
+                recovery_status: IDLE_RECOVERY_STATUS.to_owned(),
+                last_audio_levels: None,
+            };
+
+            Self {
+                temp,
+                ctx,
+                coordinator,
+                capture: None,
+                loop_rx,
+                _dl_rx: dl_rx,
+                _import_rx: import_rx,
+            }
+        }
+
+        fn drain_commands(&self) -> Vec<UiCommand> {
+            let mut commands = Vec::new();
+            while let Ok(cmd) = self.loop_rx.try_recv_command() {
+                commands.push(cmd);
+            }
+            commands
+        }
+
+        fn send_set_active(&mut self, profile_id: &str) -> Vec<UiCommand> {
+            handle_ui_event(
+                UiEvent::SetActiveModel(profile_id.to_owned()),
+                &mut self.ctx,
+                &mut self.coordinator,
+                &mut self.capture,
+            );
+            self.drain_commands()
+        }
+
+        fn assert_persisted_and_live_profile(&self, expected_id: &str, expected_tier: ModelTier) {
+            let persisted =
+                AppConfig::load_from_file(&self.ctx.config_path).expect("reload config.toml");
+            assert_eq!(persisted.active_model_profile, expected_id);
+            assert_eq!(persisted.model_tier, expected_tier);
+            assert_eq!(self.coordinator.config().active_model_profile, expected_id);
+            assert_eq!(self.coordinator.config().model_tier, expected_tier);
+        }
+    }
+
+    fn assert_rejected_set_active(
+        commands: &[UiCommand],
+        expect_status_refresh: bool,
+        context: &str,
+    ) {
+        assert!(
+            commands.iter().any(|cmd| matches!(
+                cmd,
+                UiCommand::ShowNotification(note) if note.level == NotificationLevel::Error
+            )),
+            "expected error notification for {context}, got: {commands:?}"
+        );
+        if expect_status_refresh {
+            assert!(
+                commands
+                    .iter()
+                    .any(|cmd| matches!(cmd, UiCommand::UpdateModelStatuses(_))),
+                "expected UpdateModelStatuses refresh for {context}, got: {commands:?}"
+            );
+        }
+        assert!(
+            !commands.iter().any(|cmd| matches!(
+                cmd,
+                UiCommand::UpdateActiveModelProfile(_) | UiCommand::UpdateConfig(_)
+            )),
+            "rejected SetActiveModel ({context}) must not update UI profile/config: {commands:?}"
+        );
+    }
+
+    fn install_stub_profile(cache_dir: &Path, profile_id: &str) {
+        let spec = find_profile(profile_id).expect("catalog profile exists");
+        let profile_dir = cache_dir.join(spec.id);
+        fs::create_dir_all(&profile_dir).expect("create profile dir");
+        let mut files = Vec::with_capacity(spec.files.len());
+        for file in spec.files {
+            fs::write(profile_dir.join(file.relative_path), b"stub-model-bytes")
+                .expect("write stub model file");
+            files.push(ModelArtifactSpec {
+                relative_path: file.relative_path.to_owned(),
+                sha256: file.sha256.to_owned(),
+                size_bytes: file.size_bytes,
+            });
+        }
+        let manifest = InstalledModelManifest {
+            profile_id: spec.id.to_owned(),
+            hf_revision: spec.hf_revision.to_owned(),
+            files,
+        };
+        manifest
+            .save_to_file(&profile_dir.join(MANIFEST_FILE_NAME))
+            .expect("write manifest.json");
+        assert!(
+            is_profile_installed(cache_dir, profile_id),
+            "stub profile {profile_id} must be recognized as installed"
+        );
+    }
+
+    #[test]
+    fn set_active_model_persists_and_applies_installed_asr_profile_immediately() {
+        let mut harness = TestRuntimeHarness::new(AppConfig::default());
+        install_stub_profile(&harness.ctx.cache_dir, "streaming-en");
+
+        let commands = harness.send_set_active("streaming-en");
+        harness.assert_persisted_and_live_profile("streaming-en", ModelTier::UltraLight);
+
+        assert!(
+            commands.iter().any(
+                |cmd| matches!(cmd, UiCommand::UpdateActiveModelProfile(id) if id == "streaming-en")
+            ),
+            "expected UiCommand::UpdateActiveModelProfile(\"streaming-en\"), got: {commands:?}"
+        );
+        assert!(
+            !commands
+                .iter()
+                .any(|cmd| matches!(cmd, UiCommand::UpdateConfig(_))),
+            "SetActiveModel must not emit UiCommand::UpdateConfig and clobber unsaved edits"
+        );
+        assert!(
+            commands.iter().any(|cmd| matches!(
+                cmd,
+                UiCommand::UpdateTrayState { tooltip, .. } if tooltip.contains("Streaming English")
+            )),
+            "expected tray tooltip update containing 'Streaming English', got: {commands:?}"
+        );
+    }
+
+    #[test]
+    fn set_active_model_updates_model_tier_and_preserves_other_persisted_fields() {
+        let initial = AppConfig {
+            subtitle_font_size: 24,
+            session_silence_timeout_secs: 45,
+            ..AppConfig::default()
+        };
+        let mut harness = TestRuntimeHarness::new(initial);
+        install_stub_profile(&harness.ctx.cache_dir, "parakeet-tdt-0.6b-v3-int8");
+
+        let commands = harness.send_set_active("parakeet-tdt-0.6b-v3-int8");
+        harness.assert_persisted_and_live_profile("parakeet-tdt-0.6b-v3-int8", ModelTier::Balanced);
+
+        let persisted =
+            AppConfig::load_from_file(&harness.ctx.config_path).expect("reload config.toml");
+        assert_eq!(persisted.subtitle_font_size, 24);
+        assert_eq!(persisted.session_silence_timeout_secs, 45);
+
+        assert!(commands.iter().any(|cmd| matches!(
+            cmd,
+            UiCommand::UpdateActiveModelProfile(id) if id == "parakeet-tdt-0.6b-v3-int8"
+        )));
+        assert!(
+            !commands
+                .iter()
+                .any(|cmd| matches!(cmd, UiCommand::UpdateConfig(_)))
+        );
+        assert!(commands.iter().any(|cmd| matches!(
+            cmd,
+            UiCommand::UpdateTrayState { tooltip, .. } if tooltip.contains("EU + EN High-Precision")
+        )));
+    }
+
+    #[test]
+    fn set_active_model_rejects_uninstalled_asr_profile_and_refreshes_statuses() {
+        let mut harness = TestRuntimeHarness::new(AppConfig::default());
+
+        let commands = harness.send_set_active("streaming-en");
+        harness.assert_persisted_and_live_profile(DEFAULT_ASR_PROFILE_ID, ModelTier::UltraLight);
+        assert_rejected_set_active(&commands, true, "uninstalled ASR profile");
+    }
+
+    #[test]
+    fn set_active_model_rejects_downloading_asr_profile() {
+        let mut harness = TestRuntimeHarness::new(AppConfig::default());
+        let spec = find_profile("streaming-en").expect("streaming-en in catalog");
+        install_stub_profile(&harness.ctx.cache_dir, spec.id);
+        harness.ctx.active_downloads.insert(
+            spec.id.to_owned(),
+            ActiveDownload {
+                id: 1,
+                cancel: Arc::new(AtomicBool::new(false)),
+                handle: None,
+                bytes_downloaded: Arc::new(AtomicU64::new(1024)),
+                total_bytes: Arc::new(AtomicU64::new(spec.total_size_bytes())),
+            },
+        );
+
+        let commands = harness.send_set_active(spec.id);
+        harness.assert_persisted_and_live_profile(DEFAULT_ASR_PROFILE_ID, ModelTier::UltraLight);
+        assert_rejected_set_active(&commands, true, "downloading ASR profile");
+    }
+
+    #[test]
+    fn set_active_model_rejects_non_asr_and_unknown_profiles() {
+        let mut harness = TestRuntimeHarness::new(AppConfig::default());
+        install_stub_profile(&harness.ctx.cache_dir, SILERO_VAD_PROFILE_ID);
+
+        for invalid_id in [SILERO_VAD_PROFILE_ID, "non-existent-profile"] {
+            let commands = harness.send_set_active(invalid_id);
+            harness
+                .assert_persisted_and_live_profile(DEFAULT_ASR_PROFILE_ID, ModelTier::UltraLight);
+            assert_rejected_set_active(&commands, false, invalid_id);
+        }
+    }
+
+    #[test]
+    fn set_active_model_leaves_live_state_unchanged_when_config_file_is_unwritable() {
+        let mut harness = TestRuntimeHarness::new(AppConfig::default());
+        install_stub_profile(&harness.ctx.cache_dir, "parakeet-tdt-0.6b-v3-int8");
+
+        // Replace config_path with an existing directory so atomic write fails deterministically.
+        let unwritable_path = harness.temp.path().join("config_dir_blocker");
+        fs::create_dir_all(&unwritable_path).expect("create blocker dir");
+        harness.ctx.config_path = unwritable_path;
+
+        let commands = harness.send_set_active("parakeet-tdt-0.6b-v3-int8");
+        assert_eq!(
+            harness.coordinator.config().active_model_profile,
+            DEFAULT_ASR_PROFILE_ID
+        );
+        assert_eq!(
+            harness.coordinator.config().model_tier,
+            ModelTier::UltraLight
+        );
+        assert_rejected_set_active(&commands, true, "unwritable config.toml");
+    }
+
+    #[test]
+    fn save_config_with_stale_profile_preserves_just_activated_model_and_saves_other_fields() {
+        let mut harness = TestRuntimeHarness::new(AppConfig::default());
+        install_stub_profile(&harness.ctx.cache_dir, "streaming-en");
+        install_stub_profile(&harness.ctx.cache_dir, "parakeet-tdt-0.6b-v3-int8");
+
+        // 1. User clicks Set Active for `streaming-en`.
+        let _ = harness.send_set_active("streaming-en");
+        harness.assert_persisted_and_live_profile("streaming-en", ModelTier::UltraLight);
+
+        // 2. Before UI drains `UpdateActiveModelProfile`, user clicks Save carrying stale
+        //    `active_model_profile = "streaming-bilingual-zh-en"` and an updated `subtitle_font_size`.
+        let stale_save = AppConfig {
+            active_model_profile: DEFAULT_ASR_PROFILE_ID.to_owned(),
+            model_tier: ModelTier::UltraLight,
+            subtitle_font_size: 26,
+            ..AppConfig::default()
+        };
+        handle_ui_event(
+            UiEvent::SaveConfig(stale_save),
+            &mut harness.ctx,
+            &mut harness.coordinator,
+            &mut harness.capture,
+        );
+        let commands = harness.drain_commands();
+
+        harness.assert_persisted_and_live_profile("streaming-en", ModelTier::UltraLight);
+        let persisted =
+            AppConfig::load_from_file(&harness.ctx.config_path).expect("reload config.toml");
+        assert_eq!(persisted.subtitle_font_size, 26);
+        assert_eq!(harness.coordinator.config().subtitle_font_size, 26);
+        assert!(commands.iter().any(|cmd| matches!(
+            cmd,
+            UiCommand::UpdateConfig(cfg)
+                if cfg.active_model_profile == "streaming-en" && cfg.subtitle_font_size == 26
+        )));
+
+        // 3. Also verify a cross-tier switch (`Balanced`) preserves both profile and `model_tier`.
+        let _ = harness.send_set_active("parakeet-tdt-0.6b-v3-int8");
+        let stale_tier_save = AppConfig {
+            active_model_profile: DEFAULT_ASR_PROFILE_ID.to_owned(),
+            model_tier: ModelTier::UltraLight,
+            subtitle_font_size: 28,
+            ..AppConfig::default()
+        };
+        handle_ui_event(
+            UiEvent::SaveConfig(stale_tier_save),
+            &mut harness.ctx,
+            &mut harness.coordinator,
+            &mut harness.capture,
+        );
+        let _ = harness.drain_commands();
+        harness.assert_persisted_and_live_profile("parakeet-tdt-0.6b-v3-int8", ModelTier::Balanced);
+        let persisted =
+            AppConfig::load_from_file(&harness.ctx.config_path).expect("reload config.toml");
+        assert_eq!(persisted.subtitle_font_size, 28);
+    }
 
     #[test]
     fn build_model_statuses_preserves_live_download_progress_across_refreshes() {
@@ -1382,44 +1841,25 @@ mod tests {
 
     #[test]
     fn push_live_audio_levels_skips_duplicate_snapshots_while_idle() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let (ui_handle, loop_rx, _event_tx, _event_rx) = UiHandle::create_channels(16);
-        let (dl_tx, _dl_rx) = bounded(4);
-        let (import_tx, _import_rx) = bounded(4);
-        let mut ctx = RuntimeContext {
-            config_path: temp.path().join(CONFIG_FILE_NAME),
-            cache_dir: temp.path().to_path_buf(),
-            user_documents_dir: temp.path().join("Documents"),
-            ui_handle,
-            vad_handle: RuntimeVad::new(temp.path().to_path_buf()),
-            autostart: None,
-            downloader: ModelDownloader::default(),
-            next_job_id: 0,
-            active_downloads: HashMap::new(),
-            download_errors: HashMap::new(),
-            dl_tx,
-            active_import: None,
-            import_tx,
-            start_instant: Instant::now(),
-            recovery_status: IDLE_RECOVERY_STATUS.to_owned(),
-            last_audio_levels: None,
-        };
+        let mut harness = TestRuntimeHarness::new(AppConfig::default());
 
         // First call pushes the initial Idle snapshot.
-        push_live_audio_levels(&mut ctx, None);
-        let first = loop_rx
+        push_live_audio_levels(&mut harness.ctx, None);
+        let first = harness
+            .loop_rx
             .take_latest_audio_levels()
             .expect("initial idle snapshot sent");
         assert_eq!(first.recovery_status, IDLE_RECOVERY_STATUS);
 
         // Identical subsequent call must be deduplicated (zero UI wakeups).
-        push_live_audio_levels(&mut ctx, None);
-        assert!(loop_rx.take_latest_audio_levels().is_none());
+        push_live_audio_levels(&mut harness.ctx, None);
+        assert!(harness.loop_rx.take_latest_audio_levels().is_none());
 
         // Changing recovery status pushes a new snapshot.
-        ctx.recovery_status = "Audio unavailable: no device".to_owned();
-        push_live_audio_levels(&mut ctx, None);
-        let updated = loop_rx
+        harness.ctx.recovery_status = "Audio unavailable: no device".to_owned();
+        push_live_audio_levels(&mut harness.ctx, None);
+        let updated = harness
+            .loop_rx
             .take_latest_audio_levels()
             .expect("changed snapshot sent");
         assert_eq!(updated.recovery_status, "Audio unavailable: no device");
