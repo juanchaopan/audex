@@ -23,6 +23,7 @@ use audex_core::ports::{
 use audex_inference::{
     ChildWorkerBackend, DownloadError, ENV_SYNTHETIC_WORKER, EnergyVad, WorkerLaunchSpec,
     delete_installed_profile, import_offline_profile, is_profile_installed,
+    is_profile_spec_installed, verify_installed_profile,
 };
 use audex_ui::{PNG_MAGIC, WarpOverlayPresenter};
 use jiff::ZonedDateTime;
@@ -419,14 +420,17 @@ fn offline_model_import_installs_verifies_and_deletes_with_zero_network() {
         files: SYNTHETIC_FILES,
         ..*pinned_profile
     };
-    assert!(!is_profile_installed(&cache_dir, profile.id));
+    assert!(!is_profile_spec_installed(&cache_dir, &profile));
 
     let manifest =
         import_offline_profile(&profile, &source_dir, &cache_dir).expect("import offline profile");
     assert_eq!(manifest.profile_id, profile.id);
     assert_eq!(manifest.files.len(), profile.files.len());
-    assert!(is_profile_installed(&cache_dir, profile.id));
+    assert!(is_profile_spec_installed(&cache_dir, &profile));
+    verify_installed_profile(&cache_dir, &profile).expect("verified on-disk sha256");
+    // Pinned catalog check rejects synthetic digests that don't match the real catalog pins.
+    assert!(!is_profile_installed(&cache_dir, profile.id));
 
     delete_installed_profile(&cache_dir, profile.id).expect("delete installed profile");
-    assert!(!is_profile_installed(&cache_dir, profile.id));
+    assert!(!is_profile_spec_installed(&cache_dir, &profile));
 }

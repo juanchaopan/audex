@@ -4,21 +4,25 @@
 //! from `stdin` and writes [`WorkerResponse`] (`0x01`) frames to `stdout`.
 //!
 //! Supports:
-//! - [`ProductionWorkerFactory`]: loads real ONNX Runtime sessions via [`ProfileAsrEngine`]
-//!   and [`RemoteDiarizer`].
+//! - [`ProductionWorkerFactory`]: verifies installed model SHA-256 manifests and loads real
+//!   ONNX Runtime sessions via [`ProfileAsrEngine`] and [`RemoteDiarizer`].
 //! - [`SyntheticWorkerFactory`]: deterministic zero-download test double activated when
 //!   `AUDEX_SYNTHETIC_WORKER=1` or directly in unit/integration/E2E tests.
 
 use std::env;
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use audex_core::catalog::{ExecutionProvider, ModelKind, find_profile};
+use audex_core::catalog::{
+    ExecutionProvider, MANIFEST_FILE_NAME, ModelKind, OVERLAP_SEPARATION_PROFILE_ID,
+    REMOTE_DIARIZATION_PROFILE_ID, find_profile,
+};
 use audex_core::ports::{AudioSource, SpeakerLabel};
 use tracing::{debug, info, warn};
 
 use crate::asr::ProfileAsrEngine;
 use crate::diarization::RemoteDiarizer;
+use crate::downloader::verify_installed_profile_dir;
 use crate::ipc::{
     IpcAudioChunk, ParentMessage, WorkerRequest, WorkerResponse, read_parent_message,
     write_response,
@@ -26,21 +30,11 @@ use crate::ipc::{
 use crate::runtime::{InferenceError, ensure_ort_initialized, resolve_execution_provider};
 use crate::vad::compute_rms;
 
+pub use crate::ipc::WorkerInitConfig;
+
 /// Environment variable that switches [`run_stdio_worker_from_env`] to [`SyntheticWorkerFactory`]
 /// for headless integration and E2E tests without multi-hundred-MB model downloads.
 pub const ENV_SYNTHETIC_WORKER: &str = "AUDEX_SYNTHETIC_WORKER";
-
-/// Unpacked worker initialization parameters received in [`WorkerRequest::Init`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkerInitConfig {
-    pub profile_id: String,
-    pub model_dir: PathBuf,
-    pub execution_provider: ExecutionProvider,
-    pub enable_remote_diarization: bool,
-    pub enable_overlap_separation: bool,
-    pub diarization_dir: Option<PathBuf>,
-    pub separation_dir: Option<PathBuf>,
-}
 
 /// Active ASR session running inside the `--inference-worker` process.
 pub trait WorkerSession: Send {
@@ -52,6 +46,11 @@ pub trait WorkerSession: Send {
 
     /// Returns `true` when 2-speaker overlap separation (`Conv-TasNet`) is active.
     fn separation_active(&self) -> bool;
+
+    /// Returns an optional English explanation when a GPU execution provider fell back to CPU.
+    fn fallback_reason(&self) -> Option<&str> {
+        None
+    }
 
     /// Processes a single tagged 16 kHz mono audio chunk and returns zero or more events.
     fn process_audio(
@@ -85,6 +84,10 @@ impl WorkerSession for ProfileAsrEngine {
         Self::separation_active(self)
     }
 
+    fn fallback_reason(&self) -> Option<&str> {
+        Self::fallback_reason(self)
+    }
+
     fn process_audio(
         &mut self,
         chunk: &IpcAudioChunk,
@@ -111,11 +114,40 @@ impl ProductionWorkerFactory {
     }
 }
 
+fn verify_dir_if_manifest_present(dir: &Path, profile_id: &str) -> Result<(), InferenceError> {
+    let manifest_path = dir.join(MANIFEST_FILE_NAME);
+    if !manifest_path.exists() {
+        return Ok(());
+    }
+    let Some(profile) = find_profile(profile_id) else {
+        return Err(InferenceError::UnknownProfile {
+            profile_id: profile_id.to_owned(),
+        });
+    };
+    verify_installed_profile_dir(dir, profile).map_err(|err| InferenceError::IntegrityCheck {
+        path: dir.to_path_buf(),
+        reason: err.to_string(),
+    })?;
+    Ok(())
+}
+
 impl WorkerEngineFactory for ProductionWorkerFactory {
     fn create_session(
         &mut self,
         init: &WorkerInitConfig,
     ) -> Result<Box<dyn WorkerSession>, InferenceError> {
+        verify_dir_if_manifest_present(&init.model_dir, &init.profile_id)?;
+        if init.enable_remote_diarization
+            && let Some(dir) = init.diarization_dir.as_deref()
+        {
+            verify_dir_if_manifest_present(dir, REMOTE_DIARIZATION_PROFILE_ID)?;
+        }
+        if init.enable_overlap_separation
+            && let Some(dir) = init.separation_dir.as_deref()
+        {
+            verify_dir_if_manifest_present(dir, OVERLAP_SEPARATION_PROFILE_ID)?;
+        }
+
         let _ = ensure_ort_initialized(&self.dll_search_dirs)?;
         let diarizer = RemoteDiarizer::from_dirs(
             init.enable_remote_diarization,
@@ -314,38 +346,22 @@ pub fn run_worker_stdio_loop(
 
     while let Some(message) = read_parent_message(reader)? {
         match message {
-            ParentMessage::Request(WorkerRequest::Init {
-                profile_id,
-                model_dir,
-                execution_provider,
-                enable_remote_diarization,
-                enable_overlap_separation,
-                diarization_dir,
-                separation_dir,
-            }) => {
-                let init = WorkerInitConfig {
-                    profile_id: profile_id.clone(),
-                    model_dir,
-                    execution_provider,
-                    enable_remote_diarization,
-                    enable_overlap_separation,
-                    diarization_dir,
-                    separation_dir,
-                };
+            ParentMessage::Request(WorkerRequest::Init(init)) => {
                 match factory.create_session(&init) {
                     Ok(session) => {
                         let ready = WorkerResponse::Ready {
-                            profile_id,
+                            profile_id: init.profile_id,
                             active_ep: session.active_ep(),
                             diarization_active: session.diarization_active(),
                             separation_active: session.separation_active(),
+                            fallback_reason: session.fallback_reason().map(str::to_owned),
                         };
                         active_session = Some(session);
                         write_response(writer, &ready)?;
                     }
                     Err(err) => {
                         warn!(error = %err, "worker Init failed");
-                        let error_resp = error_response_for_init(&err, execution_provider);
+                        let error_resp = error_response_for_init(&err, init.execution_provider);
                         write_response(writer, &error_resp)?;
                     }
                 }
@@ -387,11 +403,30 @@ pub fn run_worker_stdio_loop(
             }
             ParentMessage::Request(WorkerRequest::FlushSession) => {
                 if let Some(session) = active_session.as_mut() {
-                    let events = session.flush()?;
-                    for resp in &events {
-                        write_response(writer, resp)?;
+                    match session.flush() {
+                        Ok(events) => {
+                            for resp in &events {
+                                write_response(writer, resp)?;
+                            }
+                        }
+                        Err(err) => {
+                            warn!(error = %err, "worker flush error");
+                            let ep = session.active_ep();
+                            let fallback_ep =
+                                (ep != ExecutionProvider::Cpu).then_some(ExecutionProvider::Cpu);
+                            write_response(
+                                writer,
+                                &WorkerResponse::Error {
+                                    code: "flush_error".to_owned(),
+                                    message: err.to_string(),
+                                    recoverable: true,
+                                    fallback_ep,
+                                },
+                            )?;
+                        }
                     }
                 }
+                write_response(writer, &WorkerResponse::FlushAck)?;
             }
             ParentMessage::Request(WorkerRequest::Shutdown) => {
                 if let Some(mut session) = active_session.take() {
@@ -413,14 +448,9 @@ pub fn run_worker_stdio_loop(
         }
     }
 
-    // Parent closed stdin pipe (EOF): flush best-effort and exit cleanly.
-    if let Some(mut session) = active_session.take()
-        && let Ok(events) = session.flush()
-    {
-        for resp in &events {
-            let _ = write_response(writer, resp);
-        }
-    }
+    // Parent closed stdin pipe (EOF): exit promptly without running slow ONNX flush
+    // into a potentially broken stdout pipe.
+    debug!("parent closed stdin pipe; inference worker exiting cleanly");
     Ok(())
 }
 
@@ -449,6 +479,7 @@ fn error_response_for_init(
     let (code, recoverable) = match err {
         InferenceError::UnknownProfile { .. } => ("unknown_profile", false),
         InferenceError::ModelFileMissing { .. } => ("model_file_missing", false),
+        InferenceError::IntegrityCheck { .. } => ("integrity_check_failed", false),
         InferenceError::OrtRuntimeMissing { .. } => ("ort_runtime_missing", false),
         InferenceError::SessionBuild { ep, .. } if *ep != ExecutionProvider::Cpu => {
             ("ep_init_failed", true)
@@ -473,7 +504,10 @@ fn error_response_for_init(
 #[cfg(test)]
 mod tests {
     use std::f32::consts::PI;
+    use std::fs;
     use std::io::Cursor;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use crate::ipc::{read_worker_response, write_audio_chunk, write_request};
 
@@ -503,12 +537,56 @@ mod tests {
         out
     }
 
+    struct FailingFlushSession {
+        flush_called: Arc<AtomicBool>,
+    }
+
+    impl WorkerSession for FailingFlushSession {
+        fn active_ep(&self) -> ExecutionProvider {
+            ExecutionProvider::Cpu
+        }
+        fn diarization_active(&self) -> bool {
+            false
+        }
+        fn separation_active(&self) -> bool {
+            false
+        }
+        fn process_audio(
+            &mut self,
+            _chunk: &IpcAudioChunk,
+        ) -> Result<Vec<WorkerResponse>, InferenceError> {
+            Ok(Vec::new())
+        }
+        fn flush(&mut self) -> Result<Vec<WorkerResponse>, InferenceError> {
+            self.flush_called.store(true, Ordering::Release);
+            Err(InferenceError::SessionRun {
+                stage: "test_flush",
+                reason: "simulated flush failure".to_owned(),
+            })
+        }
+    }
+
+    struct FailingFlushFactory {
+        flush_called: Arc<AtomicBool>,
+    }
+
+    impl WorkerEngineFactory for FailingFlushFactory {
+        fn create_session(
+            &mut self,
+            _init: &WorkerInitConfig,
+        ) -> Result<Box<dyn WorkerSession>, InferenceError> {
+            Ok(Box::new(FailingFlushSession {
+                flush_called: Arc::clone(&self.flush_called),
+            }))
+        }
+    }
+
     #[test]
-    fn stdio_loop_round_trips_init_me_remote_flush_and_shutdown() {
+    fn stdio_loop_round_trips_init_me_remote_flush_ack_and_shutdown() {
         let mut stdin_wire = Vec::new();
         write_request(
             &mut stdin_wire,
-            &WorkerRequest::Init {
+            &WorkerRequest::Init(WorkerInitConfig {
                 profile_id: "streaming-bilingual-zh-en".to_owned(),
                 model_dir: PathBuf::from("C:/Models/streaming-bilingual-zh-en"),
                 execution_provider: ExecutionProvider::Auto,
@@ -516,7 +594,7 @@ mod tests {
                 enable_overlap_separation: false,
                 diarization_dir: Some(PathBuf::from("C:/Models/remote-diarization-pack")),
                 separation_dir: None,
-            },
+            }),
         )
         .expect("write init");
 
@@ -539,66 +617,153 @@ mod tests {
                 active_ep: ExecutionProvider::Cpu,
                 diarization_active: true,
                 separation_active: false,
+                fallback_reason: None,
             } if profile_id == "streaming-bilingual-zh-en"
         ));
 
-        let has_me_partial = responses.iter().any(|r| {
-            matches!(
-                r,
-                WorkerResponse::Partial {
-                    source: AudioSource::Me,
-                    speaker_label: SpeakerLabel::Me,
-                    ..
-                }
-            )
-        });
-        let has_remote_partial = responses.iter().any(|r| {
-            matches!(
-                r,
-                WorkerResponse::Partial {
-                    source: AudioSource::Remote,
-                    speaker_label: SpeakerLabel::RemoteSpeaker(1),
-                    ..
-                }
-            )
-        });
-        let has_me_final = responses.iter().any(|r| {
-            matches!(
-                r,
-                WorkerResponse::Final {
-                    source: AudioSource::Me,
-                    speaker_label: SpeakerLabel::Me,
-                    ..
-                }
-            )
-        });
-        let has_remote_final = responses.iter().any(|r| {
-            matches!(
-                r,
-                WorkerResponse::Final {
-                    source: AudioSource::Remote,
-                    speaker_label: SpeakerLabel::RemoteSpeaker(1),
-                    ..
-                }
-            )
-        });
-
-        assert!(has_me_partial, "expected Me partial: {responses:?}");
-        assert!(has_remote_partial, "expected Remote partial: {responses:?}");
-        assert!(has_me_final, "expected Me final: {responses:?}");
-        assert!(has_remote_final, "expected Remote final: {responses:?}");
+        assert!(responses.iter().any(|r| matches!(
+            r,
+            WorkerResponse::Partial {
+                source: AudioSource::Me,
+                speaker_label: SpeakerLabel::Me,
+                ..
+            }
+        )));
+        assert!(responses.iter().any(|r| matches!(
+            r,
+            WorkerResponse::Partial {
+                source: AudioSource::Remote,
+                speaker_label: SpeakerLabel::RemoteSpeaker(1),
+                ..
+            }
+        )));
+        assert!(responses.iter().any(|r| matches!(
+            r,
+            WorkerResponse::Final {
+                source: AudioSource::Me,
+                speaker_label: SpeakerLabel::Me,
+                ..
+            }
+        )));
+        assert!(responses.iter().any(|r| matches!(
+            r,
+            WorkerResponse::Final {
+                source: AudioSource::Remote,
+                speaker_label: SpeakerLabel::RemoteSpeaker(1),
+                ..
+            }
+        )));
+        assert!(
+            responses.contains(&WorkerResponse::FlushAck),
+            "expected FlushAck after FlushSession: {responses:?}"
+        );
         assert_eq!(responses.last(), Some(&WorkerResponse::ShutdownAck));
+    }
+
+    #[test]
+    fn flush_error_emits_recoverable_error_and_flush_ack_without_killing_worker() {
+        let flush_called = Arc::new(AtomicBool::new(false));
+        let mut stdin_wire = Vec::new();
+        write_request(
+            &mut stdin_wire,
+            &WorkerRequest::Init(WorkerInitConfig {
+                profile_id: "streaming-en".to_owned(),
+                model_dir: PathBuf::from("C:/Models/streaming-en"),
+                execution_provider: ExecutionProvider::Cpu,
+                enable_remote_diarization: false,
+                enable_overlap_separation: false,
+                diarization_dir: None,
+                separation_dir: None,
+            }),
+        )
+        .expect("init");
+        write_request(&mut stdin_wire, &WorkerRequest::FlushSession).expect("flush");
+        write_request(&mut stdin_wire, &WorkerRequest::Shutdown).expect("shutdown");
+
+        let mut stdout_wire = Vec::new();
+        let mut factory = FailingFlushFactory {
+            flush_called: Arc::clone(&flush_called),
+        };
+        run_worker_stdio_loop(&mut Cursor::new(stdin_wire), &mut stdout_wire, &mut factory)
+            .expect("worker survives flush error");
+
+        let responses = drain_responses(&stdout_wire);
+        assert!(flush_called.load(Ordering::Acquire));
+        assert!(matches!(&responses[0], WorkerResponse::Ready { .. }));
+        assert!(matches!(
+            &responses[1],
+            WorkerResponse::Error {
+                code,
+                recoverable: true,
+                ..
+            } if code == "flush_error"
+        ));
+        assert_eq!(responses[2], WorkerResponse::FlushAck);
+        assert_eq!(responses[3], WorkerResponse::ShutdownAck);
+    }
+
+    #[test]
+    fn stdin_eof_exits_cleanly_without_running_flush() {
+        let flush_called = Arc::new(AtomicBool::new(false));
+        let mut stdin_wire = Vec::new();
+        write_request(
+            &mut stdin_wire,
+            &WorkerRequest::Init(WorkerInitConfig {
+                profile_id: "streaming-en".to_owned(),
+                model_dir: PathBuf::from("C:/Models/streaming-en"),
+                execution_provider: ExecutionProvider::Cpu,
+                enable_remote_diarization: false,
+                enable_overlap_separation: false,
+                diarization_dir: None,
+                separation_dir: None,
+            }),
+        )
+        .expect("init");
+
+        let mut stdout_wire = Vec::new();
+        let mut factory = FailingFlushFactory {
+            flush_called: Arc::clone(&flush_called),
+        };
+        run_worker_stdio_loop(&mut Cursor::new(stdin_wire), &mut stdout_wire, &mut factory)
+            .expect("clean EOF exit");
+
+        assert!(
+            !flush_called.load(Ordering::Acquire),
+            "parent EOF must not trigger slow session.flush()"
+        );
+    }
+
+    #[test]
+    fn production_factory_rejects_tampered_manifest_directory_before_loading_onnx() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let model_dir = temp.path().join("sense-voice-cjk-en");
+        fs::create_dir_all(&model_dir).expect("create dir");
+        fs::write(model_dir.join(MANIFEST_FILE_NAME), "{ invalid json")
+            .expect("write bad manifest");
+
+        let mut factory = ProductionWorkerFactory::default();
+        let err = factory
+            .create_session(&WorkerInitConfig {
+                profile_id: "sense-voice-cjk-en".to_owned(),
+                model_dir,
+                execution_provider: ExecutionProvider::Cpu,
+                enable_remote_diarization: false,
+                enable_overlap_separation: false,
+                diarization_dir: None,
+                separation_dir: None,
+            })
+            .err()
+            .expect("corrupt manifest must fail integrity check");
+        assert!(matches!(err, InferenceError::IntegrityCheck { .. }));
     }
 
     #[test]
     fn stdio_loop_reports_structured_error_on_invalid_init_and_audio_before_init() {
         let mut stdin_wire = Vec::new();
-        // Audio before Init.
         write_audio_chunk(&mut stdin_wire, &tone_chunk(AudioSource::Me, 10)).expect("audio");
-        // Invalid profile Init.
         write_request(
             &mut stdin_wire,
-            &WorkerRequest::Init {
+            &WorkerRequest::Init(WorkerInitConfig {
                 profile_id: "does-not-exist".to_owned(),
                 model_dir: PathBuf::from("C:/Models/none"),
                 execution_provider: ExecutionProvider::Auto,
@@ -606,7 +771,7 @@ mod tests {
                 enable_overlap_separation: false,
                 diarization_dir: None,
                 separation_dir: None,
-            },
+            }),
         )
         .expect("invalid init");
         write_request(&mut stdin_wire, &WorkerRequest::Shutdown).expect("shutdown");

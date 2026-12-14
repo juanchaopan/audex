@@ -123,6 +123,7 @@ dependencies = [
  "thiserror",
  "tracing",
  "ureq",
+ "windows",
 ]
 
 [[package]]

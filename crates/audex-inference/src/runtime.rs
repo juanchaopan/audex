@@ -64,6 +64,9 @@ pub enum InferenceError {
     /// Expected model artifact file was not found on disk.
     #[error("Required model file not found: '{}'.", path.display())]
     ModelFileMissing { path: PathBuf },
+    /// Installed model file failed SHA-256 or manifest integrity verification before loading.
+    #[error("Model integrity check failed at '{}': {reason}", path.display())]
+    IntegrityCheck { path: PathBuf, reason: String },
     /// Requested catalog profile identifier is unknown or unsupported for ASR.
     #[error("Unknown or unsupported model profile '{profile_id}'.")]
     UnknownProfile { profile_id: String },
@@ -91,6 +94,14 @@ impl From<InferenceError> for PortError {
     }
 }
 
+/// Builds a concise closure converting an [`ort::Error`] into [`InferenceError::SessionRun`].
+pub(crate) fn session_run_err(stage: &'static str) -> impl FnOnce(ort::Error) -> InferenceError {
+    move |err| InferenceError::SessionRun {
+        stage,
+        reason: err.to_string(),
+    }
+}
+
 /// Concrete ONNX Runtime session configuration resolved for a catalog profile and EP preference.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,7 +126,7 @@ pub struct ResolvedEpPlan {
 }
 
 impl ResolvedEpPlan {
-    fn cpu_default(profile_id: &str) -> Self {
+    pub(crate) fn cpu_default(profile_id: &str) -> Self {
         Self {
             profile_id: profile_id.to_owned(),
             primary_ep: ExecutionProvider::Cpu,
@@ -168,6 +179,17 @@ impl ResolvedEpPlan {
     }
 }
 
+/// Result of creating an ONNX Runtime [`Session`], including any GPU->CPU fallback explanation.
+#[derive(Debug)]
+pub struct SessionBuildResult {
+    /// Initialized ONNX Runtime session.
+    pub session: Session,
+    /// Execution provider actually bound to `session`.
+    pub active_ep: ExecutionProvider,
+    /// Human-readable English explanation when GPU initialization failed and fell back to CPU.
+    pub fallback_reason: Option<String>,
+}
+
 /// Resolves the per-profile ONNX Runtime execution provider and session options per
 /// `.docs/design/rules.md` Section 4.
 pub fn resolve_execution_provider(
@@ -217,26 +239,18 @@ struct InitializedOrtRuntime {
 static ORT_RUNTIME: OnceLock<InitializedOrtRuntime> = OnceLock::new();
 static ORT_INIT_LOCK: Mutex<()> = Mutex::new(());
 
-/// Idempotently initializes the dynamic ONNX Runtime library (`onnxruntime.dll`).
-///
-/// Search order:
-/// 1. `AUDEX_ORT_DYLIB_PATH`
-/// 2. `ORT_DYLIB_PATH`
-/// 3. Sibling `onnxruntime.dll` next to `std::env::current_exe()`
-/// 4. Caller-supplied `dll_search_dirs`
-/// 5. Directories on the system `PATH`
-///
-/// Returns the resolved `onnxruntime.dll` path once initialized.
-pub fn ensure_ort_initialized(dll_search_dirs: &[PathBuf]) -> Result<PathBuf, InferenceError> {
+fn ensure_ort_runtime(
+    dll_search_dirs: &[PathBuf],
+) -> Result<&'static InitializedOrtRuntime, InferenceError> {
     if let Some(rt) = ORT_RUNTIME.get() {
-        return Ok(rt.dll_path.clone());
+        return Ok(rt);
     }
 
     let _guard = ORT_INIT_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(rt) = ORT_RUNTIME.get() {
-        return Ok(rt.dll_path.clone());
+        return Ok(rt);
     }
 
     let candidates = collect_ort_dylib_candidates(dll_search_dirs);
@@ -273,34 +287,42 @@ pub fn ensure_ort_initialized(dll_search_dirs: &[PathBuf]) -> Result<PathBuf, In
         })?;
 
     info!(dll_path = %dll_path.display(), "ONNX Runtime dynamically initialized");
-    let _ = ORT_RUNTIME.set(InitializedOrtRuntime {
-        env,
-        dll_path: dll_path.clone(),
-    });
-    Ok(dll_path)
+    let _ = ORT_RUNTIME.set(InitializedOrtRuntime { env, dll_path });
+    ORT_RUNTIME.get().ok_or_else(|| InferenceError::OrtInit {
+        path: PathBuf::from(ORT_DLL_NAME),
+        reason: "ONNX Runtime environment was not stored after initialization".to_owned(),
+    })
+}
+
+/// Idempotently initializes the dynamic ONNX Runtime library (`onnxruntime.dll`).
+///
+/// Search order:
+/// 1. `AUDEX_ORT_DYLIB_PATH`
+/// 2. `ORT_DYLIB_PATH`
+/// 3. Sibling `onnxruntime.dll` next to `std::env::current_exe()`
+/// 4. Caller-supplied `dll_search_dirs`
+/// 5. Directories on the system `PATH`
+///
+/// Returns the resolved `onnxruntime.dll` path once initialized.
+pub fn ensure_ort_initialized(dll_search_dirs: &[PathBuf]) -> Result<PathBuf, InferenceError> {
+    Ok(ensure_ort_runtime(dll_search_dirs)?.dll_path.clone())
 }
 
 /// Returns the initialized shared ONNX Runtime [`Environment`], initializing on demand.
 pub(crate) fn ort_environment(dll_search_dirs: &[PathBuf]) -> Result<Environment, InferenceError> {
-    let _ = ensure_ort_initialized(dll_search_dirs)?;
-    ORT_RUNTIME
-        .get()
-        .map(|rt| rt.env.clone())
-        .ok_or_else(|| InferenceError::OrtInit {
-            path: PathBuf::from(ORT_DLL_NAME),
-            reason: "ONNX Runtime environment was not stored after initialization".to_owned(),
-        })
+    Ok(ensure_ort_runtime(dll_search_dirs)?.env.clone())
 }
 
 /// Builds an ONNX Runtime [`Session`] for `model_path` using `plan`.
 ///
 /// Attempts `plan.primary_ep` first; if GPU EP initialization fails and `plan.fallback_to_cpu`
 /// is enabled, logs a warning and retries on `CPUExecutionProvider`, returning the actually
-/// active [`ExecutionProvider`].
+/// active [`ExecutionProvider`] and a non-empty `fallback_reason` so GPU->CPU fallbacks are
+/// never silently swallowed.
 pub fn build_session(
     model_path: &Path,
     plan: &ResolvedEpPlan,
-) -> Result<(Session, ExecutionProvider), InferenceError> {
+) -> Result<SessionBuildResult, InferenceError> {
     if !model_path.is_file() {
         return Err(InferenceError::ModelFileMissing {
             path: model_path.to_path_buf(),
@@ -309,8 +331,17 @@ pub fn build_session(
 
     let env = ort_environment(&[])?;
     match build_session_with_ep(&env, model_path, plan, plan.primary_ep) {
-        Ok(session) => Ok((session, plan.primary_ep)),
+        Ok(session) => Ok(SessionBuildResult {
+            session,
+            active_ep: plan.primary_ep,
+            fallback_reason: None,
+        }),
         Err(primary_err) if plan.primary_ep != ExecutionProvider::Cpu && plan.fallback_to_cpu => {
+            let reason = format!(
+                "{} initialization failed for '{}' ({primary_err}); fell back to CPU",
+                plan.primary_ep.display_name(),
+                plan.profile_id
+            );
             warn!(
                 profile_id = %plan.profile_id,
                 requested_ep = %plan.primary_ep,
@@ -319,9 +350,27 @@ pub fn build_session(
             );
             let cpu_session =
                 build_session_with_ep(&env, model_path, plan, ExecutionProvider::Cpu)?;
-            Ok((cpu_session, ExecutionProvider::Cpu))
+            Ok(SessionBuildResult {
+                session: cpu_session,
+                active_ep: ExecutionProvider::Cpu,
+                fallback_reason: Some(reason),
+            })
         }
         Err(err) => Err(err),
+    }
+}
+
+/// Computes `(force_sequential, disable_mem_pattern)` for a concrete target EP so DirectML-only
+/// restrictions never leak onto CPU fallback sessions.
+const fn effective_session_flags(plan: &ResolvedEpPlan, ep: ExecutionProvider) -> (bool, bool) {
+    if matches!(ep, ExecutionProvider::DirectMl) {
+        (true, true)
+    } else if matches!(ep, ExecutionProvider::Cpu)
+        && matches!(plan.primary_ep, ExecutionProvider::Cpu)
+    {
+        (plan.sequential_execution, plan.disable_mem_pattern)
+    } else {
+        (false, false)
     }
 }
 
@@ -359,13 +408,12 @@ fn build_session_with_ep(
             .map_err(builder_err)?;
     }
 
-    let force_sequential = plan.sequential_execution || ep == ExecutionProvider::DirectMl;
+    let (force_sequential, disable_mem_pattern) = effective_session_flags(plan, ep);
     if force_sequential {
         builder = builder
             .with_parallel_execution(false)
             .map_err(builder_err)?;
     }
-    let disable_mem_pattern = plan.disable_mem_pattern || ep == ExecutionProvider::DirectMl;
     if disable_mem_pattern {
         builder = builder.with_memory_pattern(false).map_err(builder_err)?;
     }
@@ -398,6 +446,10 @@ fn collect_ort_dylib_candidates(dll_search_dirs: &[PathBuf]) -> Vec<PathBuf> {
     )
 }
 
+fn is_blank_path(path: &Path) -> bool {
+    path.as_os_str().is_empty() || path.to_str().is_some_and(|raw| raw.trim().is_empty())
+}
+
 fn collect_ort_dylib_candidates_from(
     audex_env: Option<PathBuf>,
     ort_env: Option<PathBuf>,
@@ -413,16 +465,22 @@ fn collect_ort_dylib_candidates_from(
     };
 
     for env_path in [audex_env, ort_env].into_iter().flatten() {
-        push_unique(normalize_dll_candidate(&env_path));
+        if !is_blank_path(&env_path) {
+            push_unique(normalize_dll_candidate(&env_path));
+        }
     }
-    if let Some(dir) = exe_dir {
+    if let Some(dir) = exe_dir
+        && !is_blank_path(&dir)
+    {
         push_unique(dir.join(ORT_DLL_NAME));
     }
     for dir in explicit_dirs {
-        push_unique(normalize_dll_candidate(dir));
+        if !is_blank_path(dir) {
+            push_unique(normalize_dll_candidate(dir));
+        }
     }
     for dir in path_dirs {
-        if !dir.as_os_str().is_empty() {
+        if !is_blank_path(dir) {
             push_unique(dir.join(ORT_DLL_NAME));
         }
     }
@@ -608,6 +666,49 @@ mod tests {
                 PathBuf::from("C:/extra/runtime/onnxruntime.dll"),
                 PathBuf::from("C:/Windows/System32/onnxruntime.dll"),
             ]
+        );
+    }
+
+    #[test]
+    fn empty_or_whitespace_ort_env_vars_are_ignored_to_prevent_cwd_hijacking() {
+        let candidates = collect_ort_dylib_candidates_from(
+            Some(PathBuf::from("")),
+            Some(PathBuf::from("   \t  ")),
+            Some(PathBuf::from("C:/Program Files/Audex")),
+            &[PathBuf::from(""), PathBuf::from("   ")],
+            &[PathBuf::from(""), PathBuf::from("C:/Windows/System32")],
+        );
+
+        assert_eq!(
+            candidates,
+            vec![
+                PathBuf::from("C:/Program Files/Audex/onnxruntime.dll"),
+                PathBuf::from("C:/Windows/System32/onnxruntime.dll"),
+            ]
+        );
+        assert!(
+            !candidates.contains(&PathBuf::from(ORT_DLL_NAME)),
+            "must never generate a bare CWD onnxruntime.dll candidate"
+        );
+    }
+
+    #[test]
+    fn directml_session_flags_do_not_leak_onto_cpu_fallback_sessions() {
+        let dml_plan =
+            resolve_execution_provider("overlap-convtasnet", ExecutionProvider::DirectMl);
+        assert_eq!(
+            effective_session_flags(&dml_plan, ExecutionProvider::DirectMl),
+            (true, true)
+        );
+        assert_eq!(
+            effective_session_flags(&dml_plan, ExecutionProvider::Cpu),
+            (false, false)
+        );
+
+        let vad_plan = resolve_execution_provider(SILERO_VAD_PROFILE_ID, ExecutionProvider::Auto);
+        assert_eq!(
+            effective_session_flags(&vad_plan, ExecutionProvider::Cpu),
+            (true, false)
         );
     }
 

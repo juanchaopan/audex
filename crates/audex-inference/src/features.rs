@@ -1,8 +1,9 @@
 //! Pure-Rust DSP feature extractors (`rustfft`) and model text tokenizers.
 //!
 //! Provides:
-//! - Kaldi-compatible 80-bin log-Mel filterbanks (`extract_kaldi_fbank`) with pre-emphasis,
-//!   POVEY/Hann windowing, 512-point FFT, optional `SenseVoice` LFR frame stacking, and CMVN.
+//! - Kaldi-compatible 80-bin log-Mel filterbanks (`extract_kaldi_fbank` / `extract_kaldi_fbank_flat`)
+//!   with pre-emphasis, POVEY/Hamming/Hann windowing, cached 512-point FFT + sparse Mel filterbanks,
+//!   optional `SenseVoice` LFR frame stacking, and CMVN.
 //! - Whisper 30 s / 3000-frame log-Mel spectrogram extraction (`extract_whisper_log_mel`).
 //! - Unified [`TextTokenizer`] supporting both `tokens.txt` / `vocab.txt` (Zipformer,
 //!   `SenseVoice`, Parakeet) and Hugging Face `tokenizer.json` (Moonshine, Whisper).
@@ -11,9 +12,10 @@ use std::collections::{HashMap, HashSet};
 use std::f32::consts::PI;
 use std::fs;
 use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use rustfft::FftPlanner;
 use rustfft::num_complex::Complex;
+use rustfft::{Fft, FftPlanner};
 use serde_json::Value;
 
 use crate::runtime::InferenceError;
@@ -32,6 +34,19 @@ pub const WHISPER_CHUNK_SAMPLES: usize = WHISPER_N_FRAMES * WHISPER_HOP_LENGTH;
 
 const KALDI_LOG_FLOOR: f32 = 1.192_092_9e-7;
 const WHISPER_LOG_FLOOR: f32 = 1e-10;
+const GPT2_BYTE_TABLE_LEN: usize = 324;
+
+/// Analysis window function used in Kaldi-compatible log-Mel filterbank extraction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum WindowKind {
+    /// Kaldi POVEY window (`hann^0.85`).
+    #[default]
+    Povey,
+    /// Hamming window (`0.54 - 0.46 * cos(...)`, used by `SenseVoice` / `FunASR`).
+    Hamming,
+    /// Symmetric Hann window (`0.5 - 0.5 * cos(...)`).
+    Hann,
+}
 
 /// Configuration for Kaldi-compatible log-Mel filterbank extraction.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -50,8 +65,11 @@ pub struct FbankConfig {
     pub low_freq_hz: f32,
     /// Upper Mel filterbank cutoff frequency in Hz (default `7_600.0`).
     pub high_freq_hz: f32,
-    /// Uses Kaldi POVEY window (`hann^0.85`) when `true`, or Hann window when `false`.
-    pub use_povey_window: bool,
+    /// Analysis window function (`Povey` default; `Hamming` for `SenseVoice`).
+    pub window_kind: WindowKind,
+    /// Scalar multiplier applied to PCM samples before windowing (`1.0` default; `32768.0` for
+    /// `SenseVoice` when `normalize_samples = 0`).
+    pub sample_scale: f32,
     /// When `true`, only extracts complete frames without zero-padding short tails.
     pub snip_edges: bool,
     /// Low-frame-rate (LFR) stacking window size (`1` = disabled; `7` for `SenseVoice`).
@@ -70,7 +88,8 @@ impl Default for FbankConfig {
             preemphasis: 0.97,
             low_freq_hz: 20.0,
             high_freq_hz: 7_600.0,
-            use_povey_window: true,
+            window_kind: WindowKind::Povey,
+            sample_scale: 1.0,
             snip_edges: true,
             lfr_m: 1,
             lfr_n: 1,
@@ -79,12 +98,15 @@ impl Default for FbankConfig {
 }
 
 impl FbankConfig {
-    /// Returns the `SenseVoice` 80-bin fbank configuration with LFR stacking (`m = 7`, `n = 6`,
-    /// yielding 560-dimensional stacked frames).
+    /// Returns the `SenseVoice` 80-bin fbank configuration matching `sherpa-onnx`
+    /// (`Hamming` window, `32768.0` PCM scale for `normalize_samples = 0`, `snip_edges = true`,
+    /// LFR stacking `m = 7`, `n = 6` yielding 560-dimensional stacked frames).
     pub fn sense_voice() -> Self {
         Self {
             high_freq_hz: 8_000.0,
-            snip_edges: false,
+            window_kind: WindowKind::Hamming,
+            sample_scale: 32_768.0,
+            snip_edges: true,
             lfr_m: 7,
             lfr_n: 6,
             ..Self::default()
@@ -92,17 +114,129 @@ impl FbankConfig {
     }
 }
 
-/// Extracts Kaldi-compatible log-Mel filterbank frames from 16 kHz mono PCM samples.
-///
-/// Each returned inner vector has length `cfg.num_mel_bins * cfg.lfr_m.max(1)`.
+struct SparseMelFilter {
+    start_bin: usize,
+    weights: Vec<f32>,
+}
+
+impl SparseMelFilter {
+    fn from_dense(dense: &[f32]) -> Self {
+        let Some(first) = dense.iter().position(|&w| w > 0.0) else {
+            return Self {
+                start_bin: 0,
+                weights: Vec::new(),
+            };
+        };
+        let last = dense.iter().rposition(|&w| w > 0.0).unwrap_or(first);
+        Self {
+            start_bin: first,
+            weights: dense[first..=last].to_vec(),
+        }
+    }
+
+    #[inline]
+    fn dot(&self, power: &[f32]) -> f32 {
+        let end = (self.start_bin + self.weights.len()).min(power.len());
+        if self.start_bin >= end {
+            return 0.0;
+        }
+        self.weights
+            .iter()
+            .zip(power[self.start_bin..end].iter())
+            .map(|(&w, &p)| w * p)
+            .sum()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct KaldiPlanKey {
+    win_len: usize,
+    fft_len: usize,
+    num_mel_bins: usize,
+    sample_rate: u32,
+    low_freq_bits: u32,
+    high_freq_bits: u32,
+    window_kind: WindowKind,
+}
+
+struct KaldiPlan {
+    fft: Arc<dyn Fft<f32>>,
+    window: Vec<f32>,
+    mel_filters: Vec<SparseMelFilter>,
+}
+
+struct WhisperPlan {
+    fft: Arc<dyn Fft<f32>>,
+    window: Vec<f32>,
+    mel_filters: Vec<SparseMelFilter>,
+}
+
+fn get_or_build_kaldi_plan(key: KaldiPlanKey) -> Arc<KaldiPlan> {
+    static CACHE: OnceLock<Mutex<HashMap<KaldiPlanKey, Arc<KaldiPlan>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(plan) = guard.get(&key) {
+        return Arc::clone(plan);
+    }
+
+    let mut planner = FftPlanner::<f32>::new();
+    let fft = planner.plan_fft_forward(key.fft_len);
+    let window = build_kaldi_window(key.win_len, key.window_kind);
+    #[allow(clippy::cast_precision_loss)]
+    let mel_filters = build_kaldi_mel_filterbank(
+        key.num_mel_bins,
+        key.fft_len,
+        key.sample_rate as f32,
+        f32::from_bits(key.low_freq_bits),
+        f32::from_bits(key.high_freq_bits),
+    );
+    let plan = Arc::new(KaldiPlan {
+        fft,
+        window,
+        mel_filters,
+    });
+    guard.insert(key, Arc::clone(&plan));
+    plan
+}
+
+fn get_or_build_whisper_plan(n_mels: usize) -> Arc<WhisperPlan> {
+    static CACHE: OnceLock<Mutex<HashMap<usize, Arc<WhisperPlan>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(plan) = guard.get(&n_mels) {
+        return Arc::clone(plan);
+    }
+
+    let mut planner = FftPlanner::<f32>::new();
+    let fft = planner.plan_fft_forward(WHISPER_N_FFT);
+    let window = build_periodic_hann_window(WHISPER_N_FFT);
+    let mel_filters = build_slaney_mel_filterbank(n_mels, WHISPER_N_FFT, 16_000.0);
+    let plan = Arc::new(WhisperPlan {
+        fft,
+        window,
+        mel_filters,
+    });
+    guard.insert(n_mels, Arc::clone(&plan));
+    plan
+}
+
+/// Extracts Kaldi-compatible log-Mel filterbank features in a single contiguous row-major buffer
+/// `(flat_data, num_frames, feat_dim)` with zero intermediate per-frame `Vec` allocations.
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-pub fn extract_kaldi_fbank(samples_16k: &[f32], cfg: &FbankConfig) -> Vec<Vec<f32>> {
+pub fn extract_kaldi_fbank_flat(
+    samples_16k: &[f32],
+    cfg: &FbankConfig,
+) -> (Vec<f32>, usize, usize) {
     if samples_16k.is_empty() || cfg.num_mel_bins == 0 || cfg.sample_rate == 0 {
-        return Vec::new();
+        return (Vec::new(), 0, 0);
     }
 
     let sample_rate = cfg.sample_rate as f32;
@@ -117,58 +251,97 @@ pub fn extract_kaldi_fbank(samples_16k: &[f32], cfg: &FbankConfig) -> Vec<Vec<f3
 
     let frame_count = if cfg.snip_edges {
         if samples_16k.len() < win_len {
-            return Vec::new();
+            return (Vec::new(), 0, 0);
         }
         1 + (samples_16k.len() - win_len) / hop_len
     } else {
         samples_16k.len().div_ceil(hop_len)
     };
 
-    let window = build_kaldi_window(win_len, cfg.use_povey_window);
-    let mel_filters = build_kaldi_mel_filterbank(
-        cfg.num_mel_bins,
+    let high_freq = cfg.high_freq_hz.min(sample_rate * 0.5);
+    let plan = get_or_build_kaldi_plan(KaldiPlanKey {
+        win_len,
         fft_len,
-        sample_rate,
-        cfg.low_freq_hz,
-        cfg.high_freq_hz.min(sample_rate * 0.5),
-    );
+        num_mel_bins: cfg.num_mel_bins,
+        sample_rate: cfg.sample_rate,
+        low_freq_bits: cfg.low_freq_hz.to_bits(),
+        high_freq_bits: high_freq.to_bits(),
+        window_kind: cfg.window_kind,
+    });
 
-    let mut planner = FftPlanner::<f32>::new();
-    let fft = planner.plan_fft_forward(fft_len);
+    let sample_scale = if cfg.sample_scale.is_finite() {
+        cfg.sample_scale
+    } else {
+        1.0
+    };
+
     let mut fft_buf = vec![Complex::new(0.0_f32, 0.0_f32); fft_len];
-    let mut scratch = vec![Complex::new(0.0_f32, 0.0_f32); fft.get_inplace_scratch_len()];
+    let mut scratch = vec![Complex::new(0.0_f32, 0.0_f32); plan.fft.get_inplace_scratch_len()];
     let mut power = vec![0.0_f32; num_fft_bins];
     let mut frame_buf = vec![0.0_f32; win_len];
 
-    let mut frames = Vec::with_capacity(frame_count);
+    let mut base_flat = Vec::with_capacity(frame_count * cfg.num_mel_bins);
     for frame_idx in 0..frame_count {
         let start = frame_idx * hop_len;
-        extract_padded_slice(samples_16k, start, &mut frame_buf);
-        prepare_kaldi_frame(&mut frame_buf, cfg.preemphasis, &window);
+        extract_sanitized_slice(samples_16k, start, sample_scale, &mut frame_buf);
+        prepare_kaldi_frame(&mut frame_buf, cfg.preemphasis, &plan.window);
 
         for (i, slot) in fft_buf.iter_mut().enumerate() {
             let re = if i < win_len { frame_buf[i] } else { 0.0 };
             *slot = Complex::new(re, 0.0);
         }
-        fft.process_with_scratch(&mut fft_buf, &mut scratch);
+        plan.fft.process_with_scratch(&mut fft_buf, &mut scratch);
 
         for (bin, p) in power.iter_mut().enumerate() {
             let c = fft_buf[bin];
             *p = c.re.mul_add(c.re, c.im * c.im);
         }
 
-        let mut mel_frame = Vec::with_capacity(cfg.num_mel_bins);
-        for filter in &mel_filters {
-            let energy: f32 = filter.iter().zip(power.iter()).map(|(&w, &p)| w * p).sum();
-            mel_frame.push(energy.max(KALDI_LOG_FLOOR).ln());
+        for filter in &plan.mel_filters {
+            let energy = filter.dot(&power);
+            base_flat.push(energy.max(KALDI_LOG_FLOOR).ln());
         }
-        frames.push(mel_frame);
     }
 
     if cfg.lfr_m > 1 {
-        apply_lfr(&frames, cfg.lfr_m, cfg.lfr_n.max(1))
+        apply_lfr_flat(
+            &base_flat,
+            frame_count,
+            cfg.num_mel_bins,
+            cfg.lfr_m,
+            cfg.lfr_n.max(1),
+        )
     } else {
-        frames
+        (base_flat, frame_count, cfg.num_mel_bins)
+    }
+}
+
+/// Extracts Kaldi-compatible log-Mel filterbank frames from 16 kHz mono PCM samples.
+///
+/// Each returned inner vector has length `cfg.num_mel_bins * cfg.lfr_m.max(1)`.
+pub fn extract_kaldi_fbank(samples_16k: &[f32], cfg: &FbankConfig) -> Vec<Vec<f32>> {
+    let (flat, num_frames, feat_dim) = extract_kaldi_fbank_flat(samples_16k, cfg);
+    if num_frames == 0 || feat_dim == 0 {
+        return Vec::new();
+    }
+    flat.chunks_exact(feat_dim).map(<[f32]>::to_vec).collect()
+}
+
+/// Applies per-dimension Cepstral Mean and Variance Normalization in place on a flat
+/// `[num_frames, feat_dim]` buffer: `x[d] = (x[d] + neg_mean[d]) * inv_stddev[d]`.
+pub fn apply_cmvn_flat(flat: &mut [f32], feat_dim: usize, neg_mean: &[f32], inv_stddev: &[f32]) {
+    if feat_dim == 0 {
+        return;
+    }
+    let dims = feat_dim.min(neg_mean.len()).min(inv_stddev.len());
+    for frame in flat.chunks_exact_mut(feat_dim) {
+        for (val, (&mean_shift, &scale)) in frame
+            .iter_mut()
+            .zip(neg_mean.iter().zip(inv_stddev.iter()))
+            .take(dims)
+        {
+            *val = (*val + mean_shift) * scale;
+        }
     }
 }
 
@@ -189,27 +362,35 @@ pub fn apply_cmvn(frames: &mut [Vec<f32>], neg_mean: &[f32], inv_stddev: &[f32])
 
 /// Extracts a Whisper-compatible 30-second log-Mel spectrogram in flat row-major layout
 /// `[1, n_mels, 3000]` (length `n_mels * 3000`).
-#[allow(clippy::cast_precision_loss)]
 pub fn extract_whisper_log_mel(samples_16k: &[f32], n_mels: usize) -> Vec<f32> {
     if n_mels == 0 {
         return Vec::new();
     }
 
-    let mut padded_audio = vec![0.0_f32; WHISPER_CHUNK_SAMPLES];
-    let copy_len = samples_16k.len().min(WHISPER_CHUNK_SAMPLES);
-    padded_audio[..copy_len].copy_from_slice(&samples_16k[..copy_len]);
-
     let pad = WHISPER_N_FFT / 2;
-    let reflected = reflect_pad(&padded_audio, pad);
+    let mut reflected = vec![0.0_f32; WHISPER_CHUNK_SAMPLES + 2 * pad];
+    let copy_len = samples_16k.len().min(WHISPER_CHUNK_SAMPLES);
+    for (dst, &src) in reflected[pad..pad + copy_len]
+        .iter_mut()
+        .zip(samples_16k.iter())
+    {
+        *dst = if src.is_finite() { src } else { 0.0 };
+    }
+    // In-place reflect padding at left and right edges without a second 1.92 MB buffer.
+    for i in 0..pad {
+        let src_offset = (pad - i).min(WHISPER_CHUNK_SAMPLES - 1);
+        reflected[i] = reflected[pad + src_offset];
+    }
+    let right_start = pad + WHISPER_CHUNK_SAMPLES;
+    for i in 0..pad {
+        let src_offset = WHISPER_CHUNK_SAMPLES.saturating_sub(2 + i);
+        reflected[right_start + i] = reflected[pad + src_offset];
+    }
 
-    let window = build_periodic_hann_window(WHISPER_N_FFT);
+    let plan = get_or_build_whisper_plan(n_mels);
     let num_fft_bins = WHISPER_N_FFT / 2 + 1;
-    let mel_filters = build_slaney_mel_filterbank(n_mels, WHISPER_N_FFT, 16_000.0);
-
-    let mut planner = FftPlanner::<f32>::new();
-    let fft = planner.plan_fft_forward(WHISPER_N_FFT);
     let mut fft_buf = vec![Complex::new(0.0_f32, 0.0_f32); WHISPER_N_FFT];
-    let mut scratch = vec![Complex::new(0.0_f32, 0.0_f32); fft.get_inplace_scratch_len()];
+    let mut scratch = vec![Complex::new(0.0_f32, 0.0_f32); plan.fft.get_inplace_scratch_len()];
     let mut magnitudes = vec![0.0_f32; num_fft_bins];
 
     let mut log_mel = vec![0.0_f32; n_mels * WHISPER_N_FRAMES];
@@ -218,21 +399,17 @@ pub fn extract_whisper_log_mel(samples_16k: &[f32], n_mels: usize) -> Vec<f32> {
     for frame_idx in 0..WHISPER_N_FRAMES {
         let start = frame_idx * WHISPER_HOP_LENGTH;
         for i in 0..WHISPER_N_FFT {
-            fft_buf[i] = Complex::new(reflected[start + i] * window[i], 0.0);
+            fft_buf[i] = Complex::new(reflected[start + i] * plan.window[i], 0.0);
         }
-        fft.process_with_scratch(&mut fft_buf, &mut scratch);
+        plan.fft.process_with_scratch(&mut fft_buf, &mut scratch);
 
         for (bin, mag) in magnitudes.iter_mut().enumerate() {
             let c = fft_buf[bin];
             *mag = c.re.mul_add(c.re, c.im * c.im);
         }
 
-        for (mel_idx, filter) in mel_filters.iter().enumerate() {
-            let energy: f32 = filter
-                .iter()
-                .zip(magnitudes.iter())
-                .map(|(&w, &m)| w * m)
-                .sum();
+        for (mel_idx, filter) in plan.mel_filters.iter().enumerate() {
+            let energy = filter.dot(&magnitudes);
             let val = energy.max(WHISPER_LOG_FLOOR).log10();
             if val > max_val {
                 max_val = val;
@@ -249,9 +426,10 @@ pub fn extract_whisper_log_mel(samples_16k: &[f32], n_mels: usize) -> Vec<f32> {
     log_mel
 }
 
-fn extract_padded_slice(samples: &[f32], start: usize, out: &mut [f32]) {
+fn extract_sanitized_slice(samples: &[f32], start: usize, scale: f32, out: &mut [f32]) {
     for (i, slot) in out.iter_mut().enumerate() {
-        *slot = samples.get(start + i).copied().unwrap_or(0.0);
+        let raw = samples.get(start + i).copied().unwrap_or(0.0);
+        *slot = if raw.is_finite() { raw * scale } else { 0.0 };
     }
 }
 
@@ -277,18 +455,18 @@ fn prepare_kaldi_frame(frame: &mut [f32], preemphasis: f32, window: &[f32]) {
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn build_kaldi_window(len: usize, povey: bool) -> Vec<f32> {
+fn build_kaldi_window(len: usize, kind: WindowKind) -> Vec<f32> {
     if len <= 1 {
         return vec![1.0; len];
     }
     let denom = (len - 1) as f32;
     (0..len)
         .map(|i| {
-            let hann = 0.5 - 0.5 * (2.0 * PI * i as f32 / denom).cos();
-            if povey {
-                hann.max(0.0).powf(0.85)
-            } else {
-                hann
+            let cos_val = (2.0 * PI * i as f32 / denom).cos();
+            match kind {
+                WindowKind::Povey => (0.5 - 0.5 * cos_val).max(0.0).powf(0.85),
+                WindowKind::Hamming => 0.54 - 0.46 * cos_val,
+                WindowKind::Hann => 0.5 - 0.5 * cos_val,
             }
         })
         .collect()
@@ -302,21 +480,6 @@ fn build_periodic_hann_window(len: usize) -> Vec<f32> {
         .collect()
 }
 
-fn reflect_pad(samples: &[f32], pad: usize) -> Vec<f32> {
-    let len = samples.len();
-    let mut out = Vec::with_capacity(len + 2 * pad);
-    for i in (1..=pad).rev() {
-        let idx = i.min(len.saturating_sub(1));
-        out.push(samples[idx]);
-    }
-    out.extend_from_slice(samples);
-    for i in 1..=pad {
-        let idx = len.saturating_sub(1 + i);
-        out.push(samples[idx]);
-    }
-    out
-}
-
 fn hz_to_kaldi_mel(hz: f32) -> f32 {
     1127.0 * (1.0 + hz / 700.0).ln()
 }
@@ -328,20 +491,22 @@ fn build_kaldi_mel_filterbank(
     sample_rate: f32,
     low_freq_hz: f32,
     high_freq_hz: f32,
-) -> Vec<Vec<f32>> {
+) -> Vec<SparseMelFilter> {
     let num_fft_bins = fft_len / 2 + 1;
     let low_mel = hz_to_kaldi_mel(low_freq_hz.max(0.0));
     let high_mel = hz_to_kaldi_mel(high_freq_hz.max(low_freq_hz + 1.0));
     let mel_step = (high_mel - low_mel) / (num_mel_bins + 1) as f32;
     let fft_bin_width = sample_rate / fft_len as f32;
 
-    let mut filters = vec![vec![0.0_f32; num_fft_bins]; num_mel_bins];
-    for (bin_idx, filter) in filters.iter_mut().enumerate() {
+    let mut dense = vec![0.0_f32; num_fft_bins];
+    let mut filters = Vec::with_capacity(num_mel_bins);
+    for bin_idx in 0..num_mel_bins {
+        dense.fill(0.0);
         let left_mel = low_mel + mel_step * bin_idx as f32;
         let center_mel = low_mel + mel_step * (bin_idx + 1) as f32;
         let right_mel = low_mel + mel_step * (bin_idx + 2) as f32;
 
-        for (fft_bin, weight) in filter.iter_mut().enumerate() {
+        for (fft_bin, weight) in dense.iter_mut().enumerate() {
             let mel = hz_to_kaldi_mel(fft_bin as f32 * fft_bin_width);
             if mel > left_mel && mel < right_mel {
                 let slope = if mel <= center_mel {
@@ -352,6 +517,7 @@ fn build_kaldi_mel_filterbank(
                 *weight = slope.max(0.0);
             }
         }
+        filters.push(SparseMelFilter::from_dense(&dense));
     }
     filters
 }
@@ -381,7 +547,11 @@ fn slaney_mel_to_hz(mel: f32) -> f32 {
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn build_slaney_mel_filterbank(n_mels: usize, n_fft: usize, sample_rate: f32) -> Vec<Vec<f32>> {
+fn build_slaney_mel_filterbank(
+    n_mels: usize,
+    n_fft: usize,
+    sample_rate: f32,
+) -> Vec<SparseMelFilter> {
     let num_fft_bins = n_fft / 2 + 1;
     let min_mel = hz_to_slaney_mel(0.0);
     let max_mel = hz_to_slaney_mel(sample_rate * 0.5);
@@ -397,8 +567,10 @@ fn build_slaney_mel_filterbank(n_mels: usize, n_fft: usize, sample_rate: f32) ->
         .map(|i| i as f32 * (sample_rate * 0.5) / (num_fft_bins - 1) as f32)
         .collect();
 
-    let mut filters = vec![vec![0.0_f32; num_fft_bins]; n_mels];
+    let mut dense = vec![0.0_f32; num_fft_bins];
+    let mut filters = Vec::with_capacity(n_mels);
     for m in 0..n_mels {
+        dense.fill(0.0);
         let f_left = mel_pts[m];
         let f_center = mel_pts[m + 1];
         let f_right = mel_pts[m + 2];
@@ -407,38 +579,39 @@ fn build_slaney_mel_filterbank(n_mels: usize, n_fft: usize, sample_rate: f32) ->
         for (k, &freq) in fft_freqs.iter().enumerate() {
             let lower = (freq - f_left) / (f_center - f_left).max(1e-6);
             let upper = (f_right - freq) / (f_right - f_center).max(1e-6);
-            filters[m][k] = lower.min(upper).max(0.0) * enorm;
+            dense[k] = lower.min(upper).max(0.0) * enorm;
         }
+        filters.push(SparseMelFilter::from_dense(&dense));
     }
     filters
 }
 
-fn apply_lfr(frames: &[Vec<f32>], lfr_m: usize, lfr_n: usize) -> Vec<Vec<f32>> {
-    if frames.is_empty() {
-        return Vec::new();
+/// Zero-clone flat LFR frame stacking with boundary clamping on left and right edges.
+fn apply_lfr_flat(
+    base_flat: &[f32],
+    num_frames: usize,
+    feat_dim: usize,
+    lfr_m: usize,
+    lfr_n: usize,
+) -> (Vec<f32>, usize, usize) {
+    if num_frames == 0 || feat_dim == 0 {
+        return (Vec::new(), 0, 0);
     }
-    let feat_dim = frames[0].len();
     let pad_left = (lfr_m - 1) / 2;
-    let mut padded = Vec::with_capacity(frames.len() + pad_left);
-    for _ in 0..pad_left {
-        padded.push(frames[0].clone());
-    }
-    padded.extend_from_slice(frames);
-
-    let out_frames = frames.len().div_ceil(lfr_n);
-    let mut stacked = Vec::with_capacity(out_frames);
-    let last_frame = &padded[padded.len() - 1];
+    let out_frames = num_frames.div_ceil(lfr_n);
+    let out_dim = feat_dim * lfr_m;
+    let mut stacked = Vec::with_capacity(out_frames * out_dim);
 
     for i in 0..out_frames {
         let base = i * lfr_n;
-        let mut row = Vec::with_capacity(feat_dim * lfr_m);
         for offset in 0..lfr_m {
-            let src = padded.get(base + offset).unwrap_or(last_frame);
-            row.extend_from_slice(src);
+            let src_idx = (base + offset).saturating_sub(pad_left).min(num_frames - 1);
+            let start = src_idx * feat_dim;
+            stacked.extend_from_slice(&base_flat[start..start + feat_dim]);
         }
-        stacked.push(row);
     }
-    stacked
+
+    (stacked, out_frames, out_dim)
 }
 
 /// Unified text tokenizer supporting both Sherpa/Kaldi `tokens.txt` (`vocab.txt`)
@@ -477,13 +650,14 @@ impl TextTokenizer {
         })
     }
 
-    /// Parses a `tokens.txt` / `vocab.txt` string (`<piece> <id>` per line).
+    /// Parses a `tokens.txt` / `vocab.txt` string (`<piece> <id>` per line), stripping any UTF-8 BOM.
     pub fn from_tokens_str(contents: &str) -> Result<Self, String> {
         let mut id_to_piece = HashMap::new();
         let mut piece_to_id = HashMap::new();
         let mut special_ids = HashSet::new();
 
-        for (line_no, raw_line) in contents.lines().enumerate() {
+        let cleaned = contents.strip_prefix('\u{FEFF}').unwrap_or(contents);
+        for (line_no, raw_line) in cleaned.lines().enumerate() {
             let line = raw_line.trim_end_matches('\r');
             if line.trim().is_empty() {
                 continue;
@@ -530,7 +704,8 @@ impl TextTokenizer {
 
     /// Parses a Hugging Face `tokenizer.json` document from a JSON string.
     pub fn from_hf_json_str(contents: &str) -> Result<Self, String> {
-        let root: Value = serde_json::from_str(contents)
+        let cleaned = contents.strip_prefix('\u{FEFF}').unwrap_or(contents);
+        let root: Value = serde_json::from_str(cleaned)
             .map_err(|err| format!("invalid tokenizer JSON: {err}"))?;
 
         let mut id_to_piece = HashMap::new();
@@ -611,9 +786,34 @@ impl TextTokenizer {
     }
 
     /// Decodes a sequence of token IDs into normalized UTF-8 text, filtering special tokens
-    /// and normalizing `SentencePiece` `▁` or GPT-2 byte-level BPE pieces.
+    /// and normalizing `SentencePiece` `▁` / `<0xXX>` byte-fallback tokens or GPT-2 byte-level BPE.
     pub fn decode_ids(&self, ids: &[i64]) -> String {
-        let mut raw = String::new();
+        if self.byte_level_bpe {
+            let mut raw = String::new();
+            for &id in ids {
+                if self.special_ids.contains(&id) {
+                    continue;
+                }
+                let Some(piece) = self.id_to_piece.get(&id) else {
+                    continue;
+                };
+                if is_special_piece(piece) {
+                    continue;
+                }
+                raw.push_str(piece);
+            }
+            return normalize_whitespace(&decode_gpt2_byte_level(&raw));
+        }
+
+        let mut out = String::new();
+        let mut byte_buf: Vec<u8> = Vec::new();
+        let flush_bytes = |buf: &mut Vec<u8>, dst: &mut String| {
+            if !buf.is_empty() {
+                dst.push_str(&String::from_utf8_lossy(buf));
+                buf.clear();
+            }
+        };
+
         for &id in ids {
             if self.special_ids.contains(&id) {
                 continue;
@@ -624,17 +824,30 @@ impl TextTokenizer {
             if is_special_piece(piece) {
                 continue;
             }
-            raw.push_str(piece);
+            if let Some(byte) = parse_sentencepiece_byte_token(piece) {
+                byte_buf.push(byte);
+            } else {
+                flush_bytes(&mut byte_buf, &mut out);
+                for ch in piece.chars() {
+                    if ch == '\u{2581}' {
+                        out.push(' ');
+                    } else {
+                        out.push(ch);
+                    }
+                }
+            }
         }
-
-        let decoded = if self.byte_level_bpe {
-            decode_gpt2_byte_level(&raw)
-        } else {
-            raw.replace('\u{2581}', " ")
-        };
-
-        normalize_whitespace(&decoded)
+        flush_bytes(&mut byte_buf, &mut out);
+        normalize_whitespace(&out)
     }
+}
+
+fn parse_sentencepiece_byte_token(piece: &str) -> Option<u8> {
+    let hex = piece.strip_prefix("<0x")?.strip_suffix('>')?;
+    if hex.len() != 2 {
+        return None;
+    }
+    u8::from_str_radix(hex, 16).ok()
 }
 
 fn split_token_line(line: &str) -> Option<(&str, &str)> {
@@ -670,22 +883,48 @@ fn is_special_piece(piece: &str) -> bool {
         )
 }
 
+fn node_contains_type(node: &Value, target: &str) -> bool {
+    if node
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case(target))
+    {
+        return true;
+    }
+    for key in ["decoders", "pretokenizers"] {
+        if let Some(items) = node.get(key).and_then(Value::as_array)
+            && items.iter().any(|child| node_contains_type(child, target))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn detect_byte_level_bpe(root: &Value, id_to_piece: &HashMap<i64, String>) -> bool {
-    let decoder_is_byte_level = root
-        .pointer("/decoder/type")
-        .and_then(Value::as_str)
-        .is_some_and(|t| t.eq_ignore_ascii_case("ByteLevel"));
-    let pre_is_byte_level = root
-        .pointer("/pre_tokenizer/type")
-        .and_then(Value::as_str)
-        .is_some_and(|t| t.eq_ignore_ascii_case("ByteLevel"));
-    decoder_is_byte_level
-        || pre_is_byte_level
-        || id_to_piece.values().any(|p| p.contains('\u{0120}'))
+    if let Some(decoder) = root.get("decoder") {
+        if node_contains_type(decoder, "ByteLevel") {
+            return true;
+        }
+        if node_contains_type(decoder, "Metaspace") || node_contains_type(decoder, "ByteFallback") {
+            return false;
+        }
+    }
+    if let Some(pre) = root.get("pre_tokenizer") {
+        if node_contains_type(pre, "ByteLevel") {
+            return true;
+        }
+        if node_contains_type(pre, "Metaspace") {
+            return false;
+        }
+    }
+    let has_gpt2_space = id_to_piece.values().any(|p| p.contains('\u{0120}'));
+    let has_sp_space = id_to_piece.values().any(|p| p.contains('\u{2581}'));
+    has_gpt2_space && !has_sp_space
 }
 
 fn decode_gpt2_byte_level(input: &str) -> String {
-    let char_to_byte = gpt2_unicode_to_byte();
+    let table = gpt2_unicode_to_byte_table();
     let mut bytes = Vec::with_capacity(input.len());
     let mut out = String::with_capacity(input.len());
 
@@ -697,8 +936,9 @@ fn decode_gpt2_byte_level(input: &str) -> String {
     };
 
     for ch in input.chars() {
-        if let Some(&b) = char_to_byte.get(&ch) {
-            bytes.push(b);
+        let code = ch as usize;
+        if let Some(Some(b)) = table.get(code) {
+            bytes.push(*b);
         } else {
             flush_bytes(&mut bytes, &mut out);
             if ch == '\u{2581}' {
@@ -712,27 +952,29 @@ fn decode_gpt2_byte_level(input: &str) -> String {
     out
 }
 
-fn gpt2_unicode_to_byte() -> HashMap<char, u8> {
-    let mut direct: Vec<u8> = Vec::with_capacity(256);
-    direct.extend(b'!'..=b'~');
-    direct.extend(0xA1_u8..=0xAC_u8);
-    direct.extend(0xAE_u8..=0xFF_u8);
+fn gpt2_unicode_to_byte_table() -> &'static [Option<u8>; GPT2_BYTE_TABLE_LEN] {
+    static TABLE: OnceLock<[Option<u8>; GPT2_BYTE_TABLE_LEN]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut direct_flags = [false; 256];
+        let mut table = [None; GPT2_BYTE_TABLE_LEN];
 
-    let mut map = HashMap::with_capacity(256);
-    for &b in &direct {
-        map.insert(char::from(b), b);
-    }
-
-    let mut extra = 0_u32;
-    for b in 0_u8..=u8::MAX {
-        if !direct.contains(&b) {
-            if let Some(ch) = char::from_u32(256 + extra) {
-                map.insert(ch, b);
-            }
-            extra += 1;
+        for b in (b'!'..=b'~')
+            .chain(0xA1_u8..=0xAC_u8)
+            .chain(0xAE_u8..=0xFF_u8)
+        {
+            direct_flags[usize::from(b)] = true;
+            table[usize::from(b)] = Some(b);
         }
-    }
-    map
+
+        let mut extra = 0_usize;
+        for b in 0_u8..=u8::MAX {
+            if !direct_flags[usize::from(b)] {
+                table[256 + extra] = Some(b);
+                extra += 1;
+            }
+        }
+        table
+    })
 }
 
 fn normalize_whitespace(text: &str) -> String {
@@ -760,7 +1002,7 @@ pub(crate) fn argmax_f32(values: &[f32]) -> usize {
     let mut best_idx = 0_usize;
     let mut best_val = f32::NEG_INFINITY;
     for (idx, &v) in values.iter().enumerate() {
-        if v > best_val {
+        if v.is_finite() && v > best_val {
             best_val = v;
             best_idx = idx;
         }
@@ -791,7 +1033,6 @@ mod tests {
         let silent_feats = extract_kaldi_fbank(&silence, &cfg);
         let tone_feats = extract_kaldi_fbank(&tone, &cfg);
 
-        // (16000 - 400) / 160 + 1 = 98 frames.
         assert_eq!(silent_feats.len(), 98);
         assert_eq!(tone_feats.len(), 98);
         for frame in &tone_feats {
@@ -818,15 +1059,62 @@ mod tests {
     }
 
     #[test]
-    fn sense_voice_lfr_fbank_stacks_seven_frames_to_560_dims() {
+    fn sense_voice_fbank_uses_hamming_32768_scale_snip_edges_and_lfr_560() {
         let cfg = FbankConfig::sense_voice();
-        let audio = sine_wave(600.0, 0.25, 16_000);
-        let feats = extract_kaldi_fbank(&audio, &cfg);
+        assert_eq!(cfg.window_kind, WindowKind::Hamming);
+        assert!((cfg.sample_scale - 32_768.0).abs() < f32::EPSILON);
+        assert!(cfg.snip_edges);
 
-        // 100 base frames with stride 6 -> 17 LFR frames of 80 * 7 = 560 dims.
-        assert_eq!(feats.len(), 17);
-        assert!(feats.iter().all(|row| row.len() == 560));
-        assert!(feats.iter().flatten().all(|v| v.is_finite()));
+        let audio = sine_wave(600.0, 0.25, 16_000);
+        let (flat, num_frames, feat_dim) = extract_kaldi_fbank_flat(&audio, &cfg);
+        // 98 base frames (snip_edges = true) with stride 6 -> 17 LFR frames of 80 * 7 = 560 dims.
+        assert_eq!(num_frames, 17);
+        assert_eq!(feat_dim, 560);
+        assert_eq!(flat.len(), 17 * 560);
+        assert!(flat.iter().all(|v| v.is_finite()));
+
+        // Scaling by 32768 increases power by 32768^2 -> ln(power) shifts by ~2 * ln(32768) ~= 20.79.
+        let unscaled_cfg = FbankConfig {
+            sample_scale: 1.0,
+            ..cfg
+        };
+        let (unscaled_flat, _, _) = extract_kaldi_fbank_flat(&audio, &unscaled_cfg);
+        let scaled_max = flat.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let unscaled_max = unscaled_flat
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (scaled_max - unscaled_max - 2.0 * 32_768.0_f32.ln()).abs() < 0.25,
+            "expected ~20.79 log-energy delta from 32768x scale, got {}",
+            scaled_max - unscaled_max
+        );
+
+        let mut nested = extract_kaldi_fbank(&audio, &cfg);
+        let neg_mean = vec![-1.0_f32; 560];
+        let inv_std = vec![0.5_f32; 560];
+        let mut flat_cmvn = flat;
+        apply_cmvn_flat(&mut flat_cmvn, feat_dim, &neg_mean, &inv_std);
+        apply_cmvn(&mut nested, &neg_mean, &inv_std);
+        let nested_flat: Vec<f32> = nested.into_iter().flatten().collect();
+        assert_eq!(flat_cmvn, nested_flat);
+    }
+
+    #[test]
+    fn fbank_and_whisper_log_mel_sanitize_non_finite_samples() {
+        let mut dirty = sine_wave(440.0, 0.2, 16_000);
+        dirty[0] = f32::NAN;
+        dirty[123] = f32::INFINITY;
+        dirty[9_999] = f32::NEG_INFINITY;
+
+        let (flat, frames, dim) = extract_kaldi_fbank_flat(&dirty, &FbankConfig::default());
+        assert_eq!(frames, 98);
+        assert_eq!(dim, 80);
+        assert!(flat.iter().all(|v| v.is_finite()));
+
+        let mel = extract_whisper_log_mel(&dirty, 80);
+        assert_eq!(mel.len(), 80 * WHISPER_N_FRAMES);
+        assert!(mel.iter().all(|v| v.is_finite()));
     }
 
     #[test]
@@ -838,7 +1126,6 @@ mod tests {
 
         let max_v = mel.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let min_v = mel.iter().copied().fold(f32::INFINITY, f32::min);
-        // After dynamic range clamp of 8.0 and division by 4.0, spread must be <= 2.0.
         assert!(
             (max_v - min_v) <= 2.001,
             "expected normalized spread <= 2.0, got min={min_v}, max={max_v}"
@@ -847,35 +1134,40 @@ mod tests {
     }
 
     #[test]
-    fn tokenizer_decodes_tokens_txt_sentencepiece_and_cjk() {
-        let raw = "\
-<blk> 0
+    fn tokenizer_strips_bom_and_decodes_sentencepiece_byte_fallback_and_cjk() {
+        let raw = "\u{FEFF}<blk> 0
 <sos/eos> 1
 ▁Hello 2
 ▁world 3
 你 4
 好 5
 <|en|> 6
+<0xE4> 7
+<0xBD> 8
+<0xA0> 9
 ";
-        let tok = TextTokenizer::from_tokens_str(raw).expect("parse tokens.txt");
-        assert_eq!(tok.vocab_size(), 7);
+        let tok = TextTokenizer::from_tokens_str(raw).expect("parse tokens.txt with BOM");
+        assert_eq!(tok.vocab_size(), 10);
+        assert_eq!(tok.token_id("<blk>"), Some(0));
         assert_eq!(tok.token_id("▁Hello"), Some(2));
         assert_eq!(tok.decode_ids(&[0, 6, 2, 3, 1]), "Hello world");
         assert_eq!(tok.decode_ids(&[2, 4, 5]), "Hello你好");
+        // UTF-8 byte-fallback sequence <0xE4><0xBD><0xA0> decodes to "你".
+        assert_eq!(tok.decode_ids(&[2, 7, 8, 9]), "Hello你");
     }
 
     #[test]
-    fn tokenizer_decodes_hf_json_byte_level_bpe_including_utf8_cjk() {
-        // UTF-8 bytes for "你好": [0xE4, 0xBD, 0xA0, 0xE5, 0xA5, 0xBD]
-        // In GPT-2 byte-to-unicode, 0xE4='ä', 0xBD='½', 0xA0=U+0120('Ġ' is 0x20; 0xA0 is mapped!).
-        // Build byte-level string programmatically to verify round-trip decoding.
-        let byte_to_char: HashMap<u8, char> = gpt2_unicode_to_byte()
-            .into_iter()
-            .map(|(ch, b)| (b, ch))
-            .collect();
+    fn tokenizer_detects_sequence_byte_level_without_misclassifying_sentencepiece() {
+        let table = gpt2_unicode_to_byte_table();
+        let mut byte_to_char = HashMap::new();
+        for (code, slot) in table.iter().enumerate() {
+            if let Some(b) = *slot {
+                byte_to_char.insert(b, char::from_u32(u32::try_from(code).unwrap()).unwrap());
+            }
+        }
         let encoded_cjk: String = "你好".as_bytes().iter().map(|b| byte_to_char[b]).collect();
 
-        let json = serde_json::json!({
+        let byte_level_seq = serde_json::json!({
             "model": {
                 "vocab": {
                     "<|startoftranscript|>": 50258,
@@ -889,14 +1181,45 @@ mod tests {
                 { "id": 50258, "content": "<|startoftranscript|>", "special": true },
                 { "id": 50257, "content": "<|endoftext|>", "special": true }
             ],
-            "decoder": { "type": "ByteLevel" }
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    { "type": "ByteLevel" }
+                ]
+            }
         })
         .to_string();
 
-        let tok = TextTokenizer::from_hf_json_str(&json).expect("parse tokenizer.json");
+        let bpe_tok =
+            TextTokenizer::from_hf_json_str(&byte_level_seq).expect("parse Sequence ByteLevel");
         assert_eq!(
-            tok.decode_ids(&[50258, 10, 11, 12, 13, 50257]),
+            bpe_tok.decode_ids(&[50258, 10, 11, 12, 13, 50257]),
             "Hello Audex 你好"
         );
+
+        let sp_seq = serde_json::json!({
+            "model": {
+                "vocab": {
+                    "▁Hello": 1,
+                    "▁world": 2,
+                    "<0xE4>": 3,
+                    "<0xBD>": 4,
+                    "<0xA0>": 5
+                }
+            },
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    { "type": "Replace", "pattern": { "String": "▁" }, "content": " " },
+                    { "type": "ByteFallback" },
+                    { "type": "Metaspace" }
+                ]
+            }
+        })
+        .to_string();
+        let sp_tok =
+            TextTokenizer::from_hf_json_str(&sp_seq).expect("parse SentencePiece Sequence");
+        assert!(!sp_tok.byte_level_bpe);
+        assert_eq!(sp_tok.decode_ids(&[1, 2, 3, 4, 5]), "Hello world你");
     }
 }

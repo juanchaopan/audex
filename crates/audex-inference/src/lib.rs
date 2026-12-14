@@ -27,31 +27,33 @@ use serde::{Deserialize, Serialize};
 
 pub use asr::ProfileAsrEngine;
 pub use diarization::{
-    CONVTASNET_CHUNK_SAMPLES, DEFAULT_SPEAKER_SIMILARITY_THRESHOLD, OverlapSeparator, OverlapState,
-    RemoteDiarizer, RemoteSegment, SpeakerClusterer, SpeakerEmbedder, SpeakerSegmenter,
-    cosine_similarity,
+    CONVTASNET_CHUNK_SAMPLES, CONVTASNET_OVERLAP_SAMPLES, DEFAULT_SPEAKER_SIMILARITY_THRESHOLD,
+    OverlapSeparator, OverlapState, PYANNOTE_WINDOW_SAMPLES, RemoteDiarizer, RemoteSegment,
+    SpeakerClusterer, SpeakerEmbedder, SpeakerSegmenter, cosine_similarity,
 };
 pub use downloader::{
     DownloadError, DownloadProgress, ModelDownloader, delete_installed_profile,
-    import_offline_profile, is_profile_installed, list_installed_profiles,
+    import_offline_profile, is_profile_installed, is_profile_spec_installed,
+    list_installed_profiles, verify_installed_profile, verify_installed_profile_dir,
 };
 pub use features::{
     FbankConfig, TextTokenizer, WHISPER_CHUNK_SAMPLES, WHISPER_HOP_LENGTH, WHISPER_N_FFT,
-    WHISPER_N_FRAMES, apply_cmvn, extract_kaldi_fbank, extract_whisper_log_mel,
+    WHISPER_N_FRAMES, WindowKind, apply_cmvn, apply_cmvn_flat, extract_kaldi_fbank,
+    extract_kaldi_fbank_flat, extract_whisper_log_mel,
 };
 pub use ipc::{
     FRAME_KIND_JSON, FRAME_KIND_PCM_AUDIO, IpcAudioChunk, IpcError, MAX_IPC_FRAME_BYTES,
-    ParentMessage, WorkerRequest, WorkerResponse,
+    ParentMessage, WorkerInitConfig, WorkerRequest, WorkerResponse, write_audio_samples,
 };
 pub use runtime::{
-    ENV_AUDEX_ORT_DYLIB_PATH, ENV_ORT_DYLIB_PATH, InferenceError, ResolvedEpPlan, build_session,
-    ensure_ort_initialized, resolve_execution_provider,
+    ENV_AUDEX_ORT_DYLIB_PATH, ENV_ORT_DYLIB_PATH, InferenceError, ResolvedEpPlan,
+    SessionBuildResult, build_session, ensure_ort_initialized, resolve_execution_provider,
 };
-pub use vad::{EnergyVad, SILERO_CONTEXT_SAMPLES, SILERO_FRAME_SAMPLES, SileroVad};
+pub use vad::{EnergyVad, RuntimeVad, SILERO_CONTEXT_SAMPLES, SILERO_FRAME_SAMPLES, SileroVad};
 pub use worker_client::{ActiveWorkerInfo, ChildWorkerBackend, WorkerLaunchSpec};
 pub use worker_server::{
     ENV_SYNTHETIC_WORKER, ProductionWorkerFactory, SyntheticWorkerFactory, WorkerEngineFactory,
-    WorkerInitConfig, WorkerSession, run_stdio_worker_from_env, run_worker_stdio_loop,
+    WorkerSession, run_stdio_worker_from_env, run_worker_stdio_loop,
 };
 
 /// Execution provider preference for ONNX Runtime sessions.

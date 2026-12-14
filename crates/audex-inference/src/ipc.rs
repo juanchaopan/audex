@@ -70,20 +70,31 @@ pub struct IpcAudioChunk {
     pub samples: Vec<f32>,
 }
 
+/// Worker initialization payload carried by [`WorkerRequest::Init`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerInitConfig {
+    /// Active catalog ASR profile identifier.
+    pub profile_id: String,
+    /// Installed directory for the active ASR profile.
+    pub model_dir: PathBuf,
+    /// Requested execution provider preference.
+    pub execution_provider: ExecutionProvider,
+    /// Whether remote multi-speaker diarization is enabled.
+    pub enable_remote_diarization: bool,
+    /// Whether 2-speaker overlap separation (`Conv-TasNet`) is enabled.
+    pub enable_overlap_separation: bool,
+    /// Optional installed directory for `remote-diarization-pack`.
+    pub diarization_dir: Option<PathBuf>,
+    /// Optional installed directory for `overlap-convtasnet`.
+    pub separation_dir: Option<PathBuf>,
+}
+
 /// JSON control messages (`0x01`) sent from parent to `--inference-worker`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorkerRequest {
     /// Initialize the worker with the active ASR profile and optional diarization/separation packs.
-    Init {
-        profile_id: String,
-        model_dir: PathBuf,
-        execution_provider: ExecutionProvider,
-        enable_remote_diarization: bool,
-        enable_overlap_separation: bool,
-        diarization_dir: Option<PathBuf>,
-        separation_dir: Option<PathBuf>,
-    },
+    Init(WorkerInitConfig),
     /// Finalize any buffered partial utterances and reset streaming decoder state.
     FlushSession,
     /// Flush and terminate the worker process cleanly so GPU VRAM returns to `0 MB`.
@@ -100,6 +111,9 @@ pub enum WorkerResponse {
         active_ep: ExecutionProvider,
         diarization_active: bool,
         separation_active: bool,
+        /// Optional English explanation if a GPU execution provider fell back to CPU during init.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback_reason: Option<String>,
     },
     /// Live partial hypothesis update.
     Partial {
@@ -124,6 +138,8 @@ pub enum WorkerResponse {
         recoverable: bool,
         fallback_ep: Option<ExecutionProvider>,
     },
+    /// Worker finished processing `FlushSession` and emitted all resulting events.
+    FlushAck,
     /// Worker acknowledged `Shutdown` and is exiting.
     ShutdownAck,
 }
@@ -160,7 +176,7 @@ impl WorkerResponse {
                 overlap,
                 timestamp_ms,
             }),
-            Self::Ready { .. } | Self::Error { .. } | Self::ShutdownAck => None,
+            Self::Ready { .. } | Self::Error { .. } | Self::FlushAck | Self::ShutdownAck => None,
         }
     }
 }
@@ -183,13 +199,15 @@ pub fn write_request<W: Write + ?Sized>(
     write_frame(writer, FRAME_KIND_JSON, &payload)
 }
 
-/// Encodes and writes a binary [`IpcAudioChunk`] frame (`0x02`) and flushes `writer`.
-pub fn write_audio_chunk<W: Write + ?Sized>(
+/// Encodes and writes a binary PCM audio frame (`0x02`) directly from a borrowed sample slice
+/// in a single contiguous pipe write (zero extra `Vec<f32>` clone).
+pub fn write_audio_samples<W: Write + ?Sized>(
     writer: &mut W,
-    chunk: &IpcAudioChunk,
+    source: AudioSource,
+    timestamp_ms: u64,
+    samples: &[f32],
 ) -> Result<(), IpcError> {
-    let sample_bytes = chunk
-        .samples
+    let sample_bytes = samples
         .len()
         .checked_mul(4)
         .ok_or(IpcError::FrameTooLarge {
@@ -213,24 +231,39 @@ pub fn write_audio_chunk<W: Write + ?Sized>(
             max: MAX_IPC_FRAME_BYTES,
         });
     }
-    let sample_count = u32::try_from(chunk.samples.len()).map_err(|_| IpcError::FrameTooLarge {
+    let len_u32 = u32::try_from(frame_len).map_err(|_| IpcError::FrameTooLarge {
+        length: frame_len,
+        max: MAX_IPC_FRAME_BYTES,
+    })?;
+    let sample_count = u32::try_from(samples.len()).map_err(|_| IpcError::FrameTooLarge {
         length: frame_len,
         max: MAX_IPC_FRAME_BYTES,
     })?;
 
-    let mut body = Vec::with_capacity(body_len);
-    let source_tag = match chunk.source {
+    let mut frame = Vec::with_capacity(4 + frame_len);
+    frame.extend_from_slice(&len_u32.to_le_bytes());
+    frame.push(FRAME_KIND_PCM_AUDIO);
+    frame.push(match source {
         AudioSource::Me => AUDIO_SOURCE_ME,
         AudioSource::Remote => AUDIO_SOURCE_REMOTE,
-    };
-    body.push(source_tag);
-    body.extend_from_slice(&chunk.timestamp_ms.to_le_bytes());
-    body.extend_from_slice(&sample_count.to_le_bytes());
-    for sample in &chunk.samples {
-        body.extend_from_slice(&sample.to_le_bytes());
+    });
+    frame.extend_from_slice(&timestamp_ms.to_le_bytes());
+    frame.extend_from_slice(&sample_count.to_le_bytes());
+    for sample in samples {
+        frame.extend_from_slice(&sample.to_le_bytes());
     }
 
-    write_frame(writer, FRAME_KIND_PCM_AUDIO, &body)
+    writer.write_all(&frame)?;
+    writer.flush()?;
+    Ok(())
+}
+
+/// Encodes and writes a binary [`IpcAudioChunk`] frame (`0x02`) and flushes `writer`.
+pub fn write_audio_chunk<W: Write + ?Sized>(
+    writer: &mut W,
+    chunk: &IpcAudioChunk,
+) -> Result<(), IpcError> {
+    write_audio_samples(writer, chunk.source, chunk.timestamp_ms, &chunk.samples)
 }
 
 /// Reads the next parent→worker frame (`0x01` request or `0x02` audio chunk).
@@ -302,9 +335,11 @@ fn write_frame<W: Write + ?Sized>(writer: &mut W, kind: u8, body: &[u8]) -> Resu
         max: MAX_IPC_FRAME_BYTES,
     })?;
 
-    writer.write_all(&len_u32.to_le_bytes())?;
-    writer.write_all(&[kind])?;
-    writer.write_all(body)?;
+    let mut frame = Vec::with_capacity(4 + total_len);
+    frame.extend_from_slice(&len_u32.to_le_bytes());
+    frame.push(kind);
+    frame.extend_from_slice(body);
+    writer.write_all(&frame)?;
     writer.flush()?;
     Ok(())
 }
@@ -313,14 +348,17 @@ fn read_frame<R: Read + ?Sized>(reader: &mut R) -> Result<Option<(u8, Vec<u8>)>,
     let mut header = [0_u8; 4];
     let mut filled = 0_usize;
     while filled < header.len() {
-        let n = reader.read(&mut header[filled..])?;
-        if n == 0 {
-            if filled == 0 {
-                return Ok(None);
+        match reader.read(&mut header[filled..]) {
+            Ok(0) => {
+                if filled == 0 {
+                    return Ok(None);
+                }
+                return Err(IpcError::UnexpectedEof);
             }
-            return Err(IpcError::UnexpectedEof);
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(IpcError::Io(err)),
         }
-        filled += n;
     }
 
     let payload_len = u32::from_le_bytes(header) as usize;
@@ -334,18 +372,21 @@ fn read_frame<R: Read + ?Sized>(reader: &mut R) -> Result<Option<(u8, Vec<u8>)>,
         });
     }
 
-    let mut payload = vec![0_u8; payload_len];
-    reader.read_exact(&mut payload).map_err(|err| {
+    let map_eof = |err: io::Error| {
         if err.kind() == io::ErrorKind::UnexpectedEof {
             IpcError::UnexpectedEof
         } else {
             IpcError::Io(err)
         }
-    })?;
+    };
 
-    let kind = payload[0];
-    let body = payload.split_off(1);
-    Ok(Some((kind, body)))
+    let mut kind_byte = [0_u8; 1];
+    reader.read_exact(&mut kind_byte).map_err(map_eof)?;
+
+    let mut body = vec![0_u8; payload_len - 1];
+    reader.read_exact(&mut body).map_err(map_eof)?;
+
+    Ok(Some((kind_byte[0], body)))
 }
 
 fn decode_audio_chunk(body: &[u8]) -> Result<IpcAudioChunk, IpcError> {
@@ -403,18 +444,39 @@ mod tests {
 
     use super::*;
 
+    struct InterruptedOnceReader<R> {
+        inner: R,
+        interrupted: bool,
+    }
+
+    impl<R: Read> Read for InterruptedOnceReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if !self.interrupted {
+                self.interrupted = true;
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "EINTR"));
+            }
+            self.inner.read(buf)
+        }
+    }
+
     #[test]
     fn round_trips_all_worker_requests_and_audio_chunks() {
+        let init_cfg = WorkerInitConfig {
+            profile_id: "streaming-bilingual-zh-en".to_owned(),
+            model_dir: PathBuf::from("C:/Models/streaming-bilingual-zh-en"),
+            execution_provider: ExecutionProvider::Auto,
+            enable_remote_diarization: true,
+            enable_overlap_separation: true,
+            diarization_dir: Some(PathBuf::from("C:/Models/remote-diarization-pack")),
+            separation_dir: None,
+        };
+        let init_json: serde_json::Value =
+            serde_json::to_value(WorkerRequest::Init(init_cfg.clone())).expect("serialize init");
+        assert_eq!(init_json["type"], "init");
+        assert_eq!(init_json["profile_id"], "streaming-bilingual-zh-en");
+
         let requests = vec![
-            WorkerRequest::Init {
-                profile_id: "streaming-bilingual-zh-en".to_owned(),
-                model_dir: PathBuf::from("C:/Models/streaming-bilingual-zh-en"),
-                execution_provider: ExecutionProvider::Auto,
-                enable_remote_diarization: true,
-                enable_overlap_separation: true,
-                diarization_dir: Some(PathBuf::from("C:/Models/remote-diarization-pack")),
-                separation_dir: None,
-            },
+            WorkerRequest::Init(init_cfg),
             WorkerRequest::FlushSession,
             WorkerRequest::Shutdown,
         ];
@@ -445,7 +507,10 @@ mod tests {
             write_audio_chunk(&mut wire, chunk).expect("write audio chunk");
         }
 
-        let mut cursor = Cursor::new(wire);
+        let mut cursor = InterruptedOnceReader {
+            inner: Cursor::new(wire),
+            interrupted: false,
+        };
         for expected in &requests {
             assert_eq!(
                 read_parent_message(&mut cursor).expect("read request"),
@@ -462,13 +527,14 @@ mod tests {
     }
 
     #[test]
-    fn round_trips_all_worker_responses() {
+    fn round_trips_all_worker_responses_including_flush_ack_and_fallback_reason() {
         let responses = vec![
             WorkerResponse::Ready {
                 profile_id: "streaming-en".to_owned(),
                 active_ep: ExecutionProvider::Cpu,
                 diarization_active: true,
                 separation_active: false,
+                fallback_reason: Some("CUDA unavailable; fell back to CPU".to_owned()),
             },
             WorkerResponse::Partial {
                 source: AudioSource::Me,
@@ -490,6 +556,7 @@ mod tests {
                 recoverable: true,
                 fallback_ep: Some(ExecutionProvider::Cpu),
             },
+            WorkerResponse::FlushAck,
             WorkerResponse::ShutdownAck,
         ];
 
@@ -506,18 +573,29 @@ mod tests {
             );
         }
         assert_eq!(read_worker_response(&mut cursor).expect("clean EOF"), None);
+
+        // Verify backward-compatible Ready JSON without fallback_reason field.
+        let legacy_ready: WorkerResponse = serde_json::from_str(
+            r#"{"type":"ready","profile_id":"streaming-en","active_ep":"cpu","diarization_active":false,"separation_active":false}"#,
+        )
+        .expect("deserialize legacy ready");
+        assert!(matches!(
+            legacy_ready,
+            WorkerResponse::Ready {
+                fallback_reason: None,
+                ..
+            }
+        ));
     }
 
     #[test]
     fn rejects_zero_length_oversized_and_unknown_tag_frames() {
-        // Zero-length frame.
         let mut zero = Cursor::new(0_u32.to_le_bytes().to_vec());
         assert!(matches!(
             read_parent_message(&mut zero),
             Err(IpcError::ZeroLengthFrame)
         ));
 
-        // Frame exceeding 16 MiB.
         let too_large = u32::try_from(MAX_IPC_FRAME_BYTES + 1).expect("fits u32");
         let mut oversized = Cursor::new(too_large.to_le_bytes().to_vec());
         assert!(matches!(
@@ -525,7 +603,6 @@ mod tests {
             Err(IpcError::FrameTooLarge { .. })
         ));
 
-        // Unknown frame tag (0xFF).
         let mut unknown = Vec::new();
         unknown.extend_from_slice(&2_u32.to_le_bytes());
         unknown.push(0xFF);
@@ -539,17 +616,8 @@ mod tests {
             Err(IpcError::UnknownFrameKind { tag: 0xFF })
         ));
 
-        // Audio chunk frame sent in worker->parent direction is rejected.
         let mut audio_wire = Vec::new();
-        write_audio_chunk(
-            &mut audio_wire,
-            &IpcAudioChunk {
-                source: AudioSource::Me,
-                timestamp_ms: 1,
-                samples: vec![0.0],
-            },
-        )
-        .expect("write audio");
+        write_audio_samples(&mut audio_wire, AudioSource::Me, 1, &[0.0]).expect("write audio");
         assert!(matches!(
             read_worker_response(&mut Cursor::new(audio_wire)),
             Err(IpcError::UnexpectedFrameKind {
@@ -561,12 +629,11 @@ mod tests {
 
     #[test]
     fn rejects_invalid_audio_source_truncated_and_trailing_pcm_payloads() {
-        // Invalid source tag (2).
         let mut invalid_src = Vec::new();
         let body_len = u32::try_from(1 + AUDIO_CHUNK_HEADER_BYTES).expect("len");
         invalid_src.extend_from_slice(&body_len.to_le_bytes());
         invalid_src.push(FRAME_KIND_PCM_AUDIO);
-        invalid_src.push(2); // invalid source
+        invalid_src.push(2);
         invalid_src.extend_from_slice(&0_u64.to_le_bytes());
         invalid_src.extend_from_slice(&0_u32.to_le_bytes());
         assert!(matches!(
@@ -574,7 +641,6 @@ mod tests {
             Err(IpcError::InvalidAudioSource { tag: 2 })
         ));
 
-        // Truncated PCM header (only 5 bytes after kind tag).
         let mut short_hdr = Vec::new();
         short_hdr.extend_from_slice(&6_u32.to_le_bytes());
         short_hdr.push(FRAME_KIND_PCM_AUDIO);
@@ -584,7 +650,6 @@ mod tests {
             Err(IpcError::MalformedAudioChunk { .. })
         ));
 
-        // Declared 4 samples but only 2 samples present.
         let mut truncated_samples = Vec::new();
         let len = u32::try_from(1 + AUDIO_CHUNK_HEADER_BYTES + 8).expect("len");
         truncated_samples.extend_from_slice(&len.to_le_bytes());
@@ -598,7 +663,6 @@ mod tests {
             Err(IpcError::MalformedAudioChunk { .. })
         ));
 
-        // Trailing extra byte after declared 1 sample.
         let mut trailing = Vec::new();
         let trailing_len = u32::try_from(1 + AUDIO_CHUNK_HEADER_BYTES + 5).expect("len");
         trailing.extend_from_slice(&trailing_len.to_le_bytes());
@@ -612,7 +676,6 @@ mod tests {
             Err(IpcError::MalformedAudioChunk { .. })
         ));
 
-        // Truncated header / body EOF.
         assert!(matches!(
             read_parent_message(&mut Cursor::new(vec![0x04, 0x00])),
             Err(IpcError::UnexpectedEof)

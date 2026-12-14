@@ -14,8 +14,8 @@ use audex_core::migrations::SCHEMA_STATE_FILE_NAME;
 use audex_core::ports::AudioSource;
 use audex_inference::ENV_SYNTHETIC_WORKER;
 use audex_inference::ipc::{
-    IpcAudioChunk, WorkerRequest, WorkerResponse, read_worker_response, write_audio_chunk,
-    write_request,
+    IpcAudioChunk, WorkerInitConfig, WorkerRequest, WorkerResponse, read_worker_response,
+    write_audio_chunk, write_request,
 };
 
 fn resolve_audex_bin_path() -> Option<PathBuf> {
@@ -183,7 +183,7 @@ fn inference_worker_flag_round_trips_binary_ipc_and_exits_cleanly() {
 
     write_request(
         &mut stdin,
-        &WorkerRequest::Init {
+        &WorkerRequest::Init(WorkerInitConfig {
             profile_id: "streaming-bilingual-zh-en".to_owned(),
             model_dir: PathBuf::from("C:/Models/streaming-bilingual-zh-en"),
             execution_provider: ExecutionProvider::Auto,
@@ -191,7 +191,7 @@ fn inference_worker_flag_round_trips_binary_ipc_and_exits_cleanly() {
             enable_overlap_separation: false,
             diarization_dir: Some(PathBuf::from("C:/Models/remote-diarization-pack")),
             separation_dir: None,
-        },
+        }),
     )
     .expect("write Init frame");
 
