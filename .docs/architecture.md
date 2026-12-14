@@ -92,6 +92,7 @@ Generated with `cargo init` / Cargo workspace manifests. Direct runtime and test
 - `tracing` — Structured local diagnostics and instrumentation — MIT
 - `tracing-subscriber` — Log formatting and filtering for local diagnostic output — MIT
 - `directories` — Standard Windows `%APPDATA%` and `%LOCALAPPDATA%` directory resolution — MIT OR Apache-2.0
+- `sha2` — SHA-256 checksums for versioned local migration verification — MIT OR Apache-2.0
 - `rubato` — High-quality audio resampling to 16 kHz mono (added when `audex-audio` capture is implemented) — MIT
 - `ort` — ONNX Runtime Rust bindings with CUDA, DirectML, and CPU execution providers (added when `audex-inference` is implemented) — MIT OR Apache-2.0
 - `rstest` (dev) — Parameterized tests and fixtures — MIT OR Apache-2.0
