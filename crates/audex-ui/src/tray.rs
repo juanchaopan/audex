@@ -42,7 +42,7 @@ use crate::win_util::{
     create_centered_semibold_text_format, create_dwrite_factory, create_software_render_target,
     create_solid_brush, create_top_down_dib_section, current_hinstance,
     detach_userdata_and_destroy, encode_wic_bitmap_as_png, reclaim_window_context,
-    register_window_class_once, to_wide_null, win_err,
+    register_window_class_once, to_wide_null, validate_dimensions, win_err,
 };
 
 const TRAY_CLASS_NAME: &str = "AudexTrayHostWindowClass";
@@ -219,13 +219,13 @@ pub fn render_tray_icon_rgba(state: TrayState, size: u32) -> Vec<u8> {
     rgba
 }
 
-/// Creates a Win32 `HICON` for `state` from [`render_tray_icon_rgba`].
+/// Creates a Win32 `HICON` of `size x size` pixels for `state` from [`render_tray_icon_rgba`].
 ///
 /// Callers should wrap the returned handle in [`OwnedIcon::from_raw`] to guarantee `DestroyIcon`
 /// is invoked on drop.
 #[allow(clippy::cast_possible_wrap)]
-pub fn create_tray_hicon(state: TrayState) -> Result<HICON, UiError> {
-    let size = TRAY_ICON_SIZE;
+pub fn create_tray_hicon_sized(state: TrayState, size: u32) -> Result<HICON, UiError> {
+    validate_dimensions(size, size)?;
     let mut bgra = render_tray_icon_rgba(state, size);
     // Swap R and B channels in place (RGBA -> BGRA) without allocating a second pixel buffer.
     for px in bgra.as_chunks_mut::<4>().0 {
@@ -268,6 +268,14 @@ pub fn create_tray_hicon(state: TrayState) -> Result<HICON, UiError> {
     // SAFETY: `CreateIconIndirect` copies both bitmaps into a new `HICON`; our RAII `OwnedBitmap`
     // guards safely free the temporary bitmaps when this function returns.
     unsafe { CreateIconIndirect(&raw const icon_info) }.map_err(win_err("CreateIconIndirect"))
+}
+
+/// Creates a Win32 `HICON` for `state` at the standard tray size (`32x32`).
+///
+/// Callers should wrap the returned handle in [`OwnedIcon::from_raw`] to guarantee `DestroyIcon`
+/// is invoked on drop.
+pub fn create_tray_hicon(state: TrayState) -> Result<HICON, UiError> {
+    create_tray_hicon_sized(state, TRAY_ICON_SIZE)
 }
 
 /// Converts straight-alpha RGBA pixels into premultiplied BGRA pixels for Direct2D `ID2D1Bitmap`.

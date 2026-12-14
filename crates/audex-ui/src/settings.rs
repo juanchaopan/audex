@@ -19,6 +19,7 @@ use audex_core::config::{
     MAX_SUBTITLE_FONT_SIZE, MAX_WORKER_IDLE_TIMEOUT_SECS, MIN_SESSION_SILENCE_TIMEOUT_SECS,
     MIN_SUBTITLE_FONT_SIZE, MIN_WORKER_IDLE_TIMEOUT_SECS,
 };
+use audex_core::ports::TrayState;
 use crossbeam_channel::Sender;
 use tracing::warn;
 use windows::Win32::Foundation::{
@@ -44,19 +45,21 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON,
     BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST,
-    CreateWindowExW, DefWindowProcW, EN_CHANGE, ES_AUTOHSCROLL, HMENU, IDC_ARROW, IDCANCEL,
-    IsIconic, IsWindowVisible, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL,
-    LB_SETHORIZONTALEXTENT, LBN_SELCHANGE, LBS_NOTIFY, LoadCursorW, SW_HIDE, SW_RESTORE, SW_SHOW,
-    SW_SHOWNORMAL, SendMessageW, SetForegroundWindow, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_HSCROLL, WM_NCDESTROY, WM_NOTIFY, WM_SETFONT,
+    CreateWindowExW, DefWindowProcW, EN_CHANGE, ES_AUTOHSCROLL, GetSystemMetrics, HMENU, ICON_BIG,
+    ICON_SMALL, IDC_ARROW, IDCANCEL, IsIconic, IsWindowVisible, LB_ADDSTRING, LB_GETCURSEL,
+    LB_RESETCONTENT, LB_SETCURSEL, LB_SETHORIZONTALEXTENT, LBN_SELCHANGE, LBS_NOTIFY, LoadCursorW,
+    SM_CXICON, SM_CXSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SYSTEM_METRICS_INDEX,
+    SendMessageW, SetForegroundWindow, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
+    WM_COMMAND, WM_CTLCOLORSTATIC, WM_HSCROLL, WM_NCDESTROY, WM_NOTIFY, WM_SETFONT, WM_SETICON,
     WM_USER, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_GROUP, WS_HSCROLL,
     WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
 use crate::UiEvent;
+use crate::tray::create_tray_hicon_sized;
 use crate::win_util::{
-    OwnedBrush, OwnedFont, PendingWindowGuard, UiError, attach_window_context,
+    OwnedBrush, OwnedFont, OwnedIcon, PendingWindowGuard, UiError, attach_window_context,
     clone_window_context, current_hinstance, detach_userdata_and_destroy, get_window_text,
     primary_work_area, reclaim_window_context, register_window_class_once, set_window_text,
     to_wide_null, win_err,
@@ -257,7 +260,11 @@ impl CatalogRowView {
     /// Formats a compact single-line summary for the Win32 Models list box.
     pub fn format_list_line(&self) -> String {
         let status_tag = if self.is_active {
-            "Active".to_owned()
+            format!("Active \u{00b7} {}", self.status.display_label())
+        } else if self.kind != ModelKind::Asr
+            && matches!(self.status, ModelInstallStatus::Installed)
+        {
+            "Installed \u{00b7} Auto-used".to_owned()
         } else {
             self.status.display_label()
         };
@@ -378,6 +385,12 @@ impl SettingsFormState {
         self.enable_overlap_separation = config.enable_overlap_separation;
     }
 
+    /// Updates only `active_model_profile` in draft state without modifying unsaved edits on
+    /// `General` or `Audio & Subtitles`.
+    pub fn apply_active_model_profile(&mut self, profile_id: &str) {
+        profile_id.clone_into(&mut self.active_model_profile);
+    }
+
     /// Validates all draft fields identically to [`AppConfig::validate`].
     pub fn validate(&self) -> SettingsValidation {
         let mut out = SettingsValidation::default();
@@ -488,12 +501,28 @@ impl SettingsFormState {
             .collect()
     }
 
+    /// Returns the selected catalog profile ID if and only if it is an installed, non-active ASR
+    /// profile eligible for `Set Active`.
+    pub fn selected_activatable_asr_profile(&self) -> Option<&'static str> {
+        let rows = self.catalog_rows();
+        let row = rows.get(self.selected_catalog_index)?;
+        if row.kind == ModelKind::Asr
+            && matches!(row.status, ModelInstallStatus::Installed)
+            && !row.is_active
+        {
+            Some(row.id)
+        } else {
+            None
+        }
+    }
+
     /// Computes action button enablement, Download/Retry label, and progress/error status text for
     /// the `Settings -> Models` tab.
     pub fn models_selection_view(&self) -> ModelsSelectionView {
         let rows = self.catalog_rows();
         let selected = rows.get(self.selected_catalog_index);
         let is_asr = selected.is_some_and(|r| r.kind == ModelKind::Asr);
+        let is_active = selected.is_some_and(|r| r.is_active);
         let is_downloading =
             selected.is_some_and(|r| matches!(r.status, ModelInstallStatus::Downloading { .. }));
         let is_installed =
@@ -531,7 +560,7 @@ impl SettingsFormState {
         };
 
         ModelsSelectionView {
-            can_set_active: is_asr && !is_downloading,
+            can_set_active: is_asr && is_installed && !is_active,
             download_button,
             can_cancel: is_downloading,
             can_delete: is_installed,
@@ -866,6 +895,8 @@ struct SettingsWindowContext {
     controls: Rc<SettingsControls>,
     event_tx: Sender<UiEvent>,
     _font: OwnedFont,
+    _icon_big: OwnedIcon,
+    _icon_small: OwnedIcon,
     error_bg_brush: OwnedBrush,
     suppress_change_events: bool,
     is_valid: bool,
@@ -941,6 +972,16 @@ impl Win32SettingsWindow {
         let mut guard = PendingWindowGuard::new(hwnd);
 
         let font = create_ui_font();
+        let icon_big = OwnedIcon::from_raw(create_tray_hicon_sized(
+            TrayState::Monitoring,
+            system_icon_size(SM_CXICON, 32),
+        )?);
+        let icon_small = OwnedIcon::from_raw(create_tray_hicon_sized(
+            TrayState::Monitoring,
+            system_icon_size(SM_CXSMICON, 16),
+        )?);
+        let icon_big_handle = icon_big.handle();
+        let icon_small_handle = icon_small.handle();
         // Soft red background `#fee2e2` (`COLORREF` is `0x00BBGGRR`).
         // SAFETY: `CreateSolidBrush` creates a GDI brush owned by `OwnedBrush`.
         let error_bg_brush = OwnedBrush(unsafe { CreateSolidBrush(COLORREF(0x00E2_E2FE)) });
@@ -954,6 +995,8 @@ impl Win32SettingsWindow {
             controls: Rc::clone(&controls),
             event_tx,
             _font: font,
+            _icon_big: icon_big,
+            _icon_small: icon_small,
             error_bg_brush,
             suppress_change_events: false,
             is_valid,
@@ -961,6 +1004,24 @@ impl Win32SettingsWindow {
 
         let hwnd = guard.disarm();
         attach_window_context(hwnd, &context);
+
+        // SAFETY: `hwnd` is a valid top-level window on the UI thread, and both `HICON` handles
+        // are owned by `SettingsWindowContext` for the entire lifetime of `hwnd` (destroyed only
+        // after `DestroyWindow` completes in `Drop`).
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(icon_big_handle.0 as isize)),
+            );
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(icon_small_handle.0 as isize)),
+            );
+        }
 
         sync_controls_from_state(&context);
         let active_tab = context.borrow().state.active_tab;
@@ -1011,6 +1072,17 @@ impl Win32SettingsWindow {
     pub fn update_config(&mut self, config: &AppConfig) {
         self.context.borrow_mut().state.apply_config(config);
         sync_controls_from_state(&self.context);
+    }
+
+    /// Updates only the active ASR profile in `Settings -> Models` and the validation footer,
+    /// preserving any unsaved draft edits on `General` or `Audio & Subtitles`.
+    pub fn update_active_model_profile(&mut self, profile_id: &str) {
+        self.context
+            .borrow_mut()
+            .state
+            .apply_active_model_profile(profile_id);
+        refresh_models_list_and_selection(&self.context);
+        refresh_validation_ui(&self.context);
     }
 
     /// Updates live dual-source WASAPI audio meters in the `Audio & Subtitles` tab, skipping
@@ -1067,6 +1139,16 @@ fn init_common_controls() {
         // SAFETY: `icc` is initialized with exact struct size and standard common control flags.
         let _ = unsafe { InitCommonControlsEx(&raw const icc) };
     });
+}
+
+fn system_icon_size(metric: SYSTEM_METRICS_INDEX, fallback: u32) -> u32 {
+    // SAFETY: `GetSystemMetrics` is a pure read-only Win32 query for system icon dimensions.
+    let raw = unsafe { GetSystemMetrics(metric) };
+    u32::try_from(raw)
+        .ok()
+        .filter(|&px| px > 0)
+        .unwrap_or(fallback)
+        .clamp(16, 256)
 }
 
 fn create_ui_font() -> OwnedFont {
@@ -1895,14 +1977,11 @@ fn refresh_models_list_and_selection(ctx_rc: &Rc<RefCell<SettingsWindowContext>>
             return;
         };
         let rows = ctx.state.catalog_rows();
-        let vad_state = ctx
-            .state
-            .model_statuses
-            .get(SILERO_VAD_PROFILE_ID)
-            .map_or_else(
-                || "Not installed".to_owned(),
-                ModelInstallStatus::display_label,
-            );
+        let vad_state = match ctx.state.model_statuses.get(SILERO_VAD_PROFILE_ID) {
+            Some(ModelInstallStatus::Installed) => "Installed \u{00b7} Auto-used".to_owned(),
+            Some(status) => status.display_label(),
+            None => "Not installed".to_owned(),
+        };
         let list_lines: Vec<String> = rows.iter().map(CatalogRowView::format_list_line).collect();
         let sel = ctx
             .state
@@ -2160,19 +2239,12 @@ fn handle_models_command(
             }
         }
         (IDC_MODEL_SET_ACTIVE, code) if code == BN_CLICKED => {
-            let updated = ctx_rc.try_borrow_mut().is_ok_and(|mut ctx| {
-                if let Some(id) = selected_profile_id(&ctx.state)
-                    && is_valid_asr_profile(id)
-                {
-                    id.clone_into(&mut ctx.state.active_model_profile);
-                    true
-                } else {
-                    false
-                }
-            });
-            if updated {
-                refresh_models_list_and_selection(ctx_rc);
-                refresh_validation_ui(ctx_rc);
+            let selected = ctx_rc
+                .try_borrow()
+                .ok()
+                .and_then(|ctx| ctx.state.selected_activatable_asr_profile());
+            if let Some(id) = selected {
+                emit_settings_event(event_tx, UiEvent::SetActiveModel(id.to_owned()));
             }
         }
         (IDC_MODEL_DOWNLOAD, code) if code == BN_CLICKED => {
@@ -2783,5 +2855,124 @@ mod tests {
             .insert(other_asr_id.to_owned(), ModelInstallStatus::Installed);
         form.selected_catalog_index = other_idx;
         assert!(form.models_selection_view().can_set_active);
+    }
+
+    #[test]
+    fn apply_active_model_profile_preserves_unsaved_draft_edits() {
+        let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
+        // Introduce unsaved (including invalid!) draft edits on General and Audio & Subtitles.
+        form.output_dir_text = r"\\server\invalid-unc-draft".to_owned();
+        form.listening_mode = ListeningMode::AlwaysOn;
+        form.launch_at_signin = true;
+        form.session_silence_timeout_text = "999".to_owned();
+        form.worker_idle_timeout_text = "5".to_owned();
+        form.subtitle_font_size = 28;
+        form.enable_remote_diarization = false;
+        form.enable_overlap_separation = false;
+
+        form.apply_active_model_profile("parakeet-tdt-0.6b-v3-int8");
+
+        assert_eq!(form.active_model_profile, "parakeet-tdt-0.6b-v3-int8");
+        assert_eq!(form.output_dir_text, r"\\server\invalid-unc-draft");
+        assert_eq!(form.listening_mode, ListeningMode::AlwaysOn);
+        assert!(form.launch_at_signin);
+        assert_eq!(form.session_silence_timeout_text, "999");
+        assert_eq!(form.worker_idle_timeout_text, "5");
+        assert_eq!(form.subtitle_font_size, 28);
+        assert!(!form.enable_remote_diarization);
+        assert!(!form.enable_overlap_separation);
+        assert!(!form.can_save());
+    }
+
+    #[test]
+    fn set_active_button_click_emits_event_only_for_installed_non_active_asr() {
+        let (event_tx, event_rx) = crossbeam_channel::bounded::<UiEvent>(8);
+        let mut window =
+            Win32SettingsWindow::create(&AppConfig::default(), default_docs(), event_tx)
+                .expect("create hidden Win32SettingsWindow");
+
+        let active_asr_id = AppConfig::default().active_model_profile;
+        let other_asr_id = "parakeet-tdt-0.6b-v3-int8";
+        let active_idx = catalog_index(&active_asr_id);
+        let other_idx = catalog_index(other_asr_id);
+        let vad_idx = catalog_index(SILERO_VAD_PROFILE_ID);
+
+        let click_set_active = |hwnd: HWND| {
+            let wparam = WPARAM(
+                (usize::try_from(IDC_MODEL_SET_ACTIVE).unwrap_or(0))
+                    | ((BN_CLICKED as usize) << 16),
+            );
+            // SAFETY: `hwnd` is a valid hidden `Win32SettingsWindow` on the current thread;
+            // sending `WM_COMMAND` simulates a button click on `IDC_MODEL_SET_ACTIVE`.
+            unsafe {
+                SendMessageW(hwnd, WM_COMMAND, Some(wparam), None);
+            }
+        };
+
+        // 1. Uninstalled non-active ASR -> emits nothing.
+        window.context.borrow_mut().state.selected_catalog_index = other_idx;
+        click_set_active(window.hwnd());
+        assert!(event_rx.try_recv().is_err());
+
+        // Install active ASR and Silero VAD, leaving `other_asr_id` uninstalled.
+        let mut statuses = HashMap::new();
+        statuses.insert(active_asr_id.clone(), ModelInstallStatus::Installed);
+        statuses.insert(
+            SILERO_VAD_PROFILE_ID.to_owned(),
+            ModelInstallStatus::Installed,
+        );
+        window.update_model_statuses(statuses.clone());
+
+        // Verify Auto-Listen VAD header displays `Installed · Auto-used`.
+        let vad_header = get_window_text(window.context.borrow().controls.vad_status);
+        assert!(
+            vad_header.contains("Installed \u{00b7} Auto-used"),
+            "expected VAD header to contain 'Installed · Auto-used', got '{vad_header}'"
+        );
+
+        // 2. Already-active installed ASR -> emits nothing.
+        window.context.borrow_mut().state.selected_catalog_index = active_idx;
+        click_set_active(window.hwnd());
+        assert!(event_rx.try_recv().is_err());
+
+        // 3. Installed non-ASR entry (`silero-vad-v6.3`) -> emits nothing.
+        window.context.borrow_mut().state.selected_catalog_index = vad_idx;
+        click_set_active(window.hwnd());
+        assert!(event_rx.try_recv().is_err());
+
+        // 4. Installed non-active ASR -> emits `UiEvent::SetActiveModel` immediately without
+        //    mutating local `active_model_profile` before backend confirmation.
+        statuses.insert(other_asr_id.to_owned(), ModelInstallStatus::Installed);
+        window.update_model_statuses(statuses);
+        window.context.borrow_mut().state.selected_catalog_index = other_idx;
+        click_set_active(window.hwnd());
+        assert_eq!(
+            event_rx.try_recv().ok(),
+            Some(UiEvent::SetActiveModel(other_asr_id.to_owned()))
+        );
+        assert_eq!(
+            window.context.borrow().state.active_model_profile,
+            active_asr_id
+        );
+
+        // Unsaved draft edit in General output_dir edit control must survive `update_active_model_profile`.
+        let edit_hwnd = window.context.borrow().controls.output_dir_edit;
+        set_window_text(edit_hwnd, r"\\unsaved\invalid-draft");
+        window.context.borrow_mut().state.output_dir_text = r"\\unsaved\invalid-draft".to_owned();
+
+        window.update_active_model_profile(other_asr_id);
+        assert_eq!(
+            window.context.borrow().state.active_model_profile,
+            other_asr_id
+        );
+        assert_eq!(get_window_text(edit_hwnd), r"\\unsaved\invalid-draft");
+        assert_eq!(
+            window.context.borrow().state.output_dir_text,
+            r"\\unsaved\invalid-draft"
+        );
+
+        // Clicking Set Active again on the now-active profile must emit nothing.
+        click_set_active(window.hwnd());
+        assert!(event_rx.try_recv().is_err());
     }
 }

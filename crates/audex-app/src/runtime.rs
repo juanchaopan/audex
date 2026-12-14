@@ -545,7 +545,7 @@ fn handle_ui_event(
                 cap.notify_power_event(false);
             }
         }
-        UiEvent::ExitRequested => {}
+        UiEvent::SetActiveModel(_) | UiEvent::ExitRequested => {}
     }
 }
 
