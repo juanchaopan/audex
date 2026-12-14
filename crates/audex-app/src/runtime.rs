@@ -1331,7 +1331,147 @@ fn resolve_user_documents_dir(fallback_root: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use audex_core::catalog::{InstalledModelManifest, MANIFEST_FILE_NAME, ModelArtifactSpec};
+
     use super::*;
+
+    struct TestRuntimeHarness {
+        _temp: tempfile::TempDir,
+        ctx: RuntimeContext,
+        coordinator: DesktopCoordinator,
+        capture: Option<DualWasapiCapture>,
+        loop_rx: audex_ui::UiLoopReceiver,
+        _dl_rx: Receiver<DownloadFinished>,
+        _import_rx: Receiver<OfflineImportFinished>,
+    }
+
+    impl TestRuntimeHarness {
+        fn new(initial_config: AppConfig) -> Self {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let config_dir = temp.path().join("config");
+            let cache_dir = temp.path().join("cache");
+            let user_documents_dir = temp.path().join("Documents");
+            fs::create_dir_all(&config_dir).expect("create config dir");
+            fs::create_dir_all(&cache_dir).expect("create cache dir");
+
+            let config_path = config_dir.join(CONFIG_FILE_NAME);
+            initial_config
+                .save_to_file(&config_path)
+                .expect("write initial config.toml");
+
+            let (ui_handle, loop_rx, _event_tx, _event_rx) = UiHandle::create_channels(32);
+            let (dl_tx, dl_rx) = bounded(4);
+            let (import_tx, import_rx) = bounded(4);
+            let vad = RuntimeVad::new(cache_dir.clone());
+            let vad_handle = vad.clone();
+            let worker_spec = WorkerLaunchSpec::current_exe(&cache_dir).expect("worker spec");
+            let backend = ChildWorkerBackend::new(worker_spec);
+            let session_paths =
+                SessionPaths::from_app_dirs(user_documents_dir.clone(), &config_dir);
+            let coordinator = SessionCoordinator::new(
+                initial_config,
+                session_paths,
+                vad,
+                backend,
+                ui_handle.clone(),
+                ui_handle.clone(),
+            );
+
+            let ctx = RuntimeContext {
+                config_path,
+                cache_dir,
+                user_documents_dir,
+                ui_handle,
+                vad_handle,
+                autostart: None,
+                downloader: ModelDownloader::default(),
+                next_job_id: 0,
+                active_downloads: HashMap::new(),
+                download_errors: HashMap::new(),
+                dl_tx,
+                active_import: None,
+                import_tx,
+                start_instant: Instant::now(),
+                recovery_status: IDLE_RECOVERY_STATUS.to_owned(),
+                last_audio_levels: None,
+            };
+
+            Self {
+                _temp: temp,
+                ctx,
+                coordinator,
+                capture: None,
+                loop_rx,
+                _dl_rx: dl_rx,
+                _import_rx: import_rx,
+            }
+        }
+
+        fn drain_commands(&self) -> Vec<UiCommand> {
+            let mut commands = Vec::new();
+            while let Ok(cmd) = self.loop_rx.try_recv_command() {
+                commands.push(cmd);
+            }
+            commands
+        }
+    }
+
+    fn install_stub_profile(cache_dir: &Path, profile_id: &str) {
+        let spec = find_profile(profile_id).expect("catalog profile exists");
+        let profile_dir = cache_dir.join(spec.id);
+        fs::create_dir_all(&profile_dir).expect("create profile dir");
+        let mut files = Vec::with_capacity(spec.files.len());
+        for file in spec.files {
+            fs::write(profile_dir.join(file.relative_path), b"stub-model-bytes")
+                .expect("write stub model file");
+            files.push(ModelArtifactSpec {
+                relative_path: file.relative_path.to_owned(),
+                sha256: file.sha256.to_owned(),
+                size_bytes: file.size_bytes,
+            });
+        }
+        let manifest = InstalledModelManifest {
+            profile_id: spec.id.to_owned(),
+            hf_revision: spec.hf_revision.to_owned(),
+            files,
+        };
+        manifest
+            .save_to_file(&profile_dir.join(MANIFEST_FILE_NAME))
+            .expect("write manifest.json");
+        assert!(
+            is_profile_installed(cache_dir, profile_id),
+            "stub profile {profile_id} must be recognized as installed"
+        );
+    }
+
+    #[test]
+    fn set_active_model_persists_and_applies_installed_asr_profile_immediately() {
+        let mut harness = TestRuntimeHarness::new(AppConfig::default());
+        install_stub_profile(&harness.ctx.cache_dir, "streaming-en");
+
+        handle_ui_event(
+            UiEvent::SetActiveModel("streaming-en".to_owned()),
+            &mut harness.ctx,
+            &mut harness.coordinator,
+            &mut harness.capture,
+        );
+
+        let persisted =
+            AppConfig::load_from_file(&harness.ctx.config_path).expect("reload config.toml");
+        assert_eq!(persisted.active_model_profile, "streaming-en");
+        assert_eq!(
+            harness.coordinator.config().active_model_profile,
+            "streaming-en"
+        );
+
+        let commands = harness.drain_commands();
+        assert!(
+            commands.iter().any(
+                |cmd| matches!(cmd, UiCommand::UpdateActiveModelProfile(id) if id == "streaming-en")
+            ),
+            "expected UiCommand::UpdateActiveModelProfile(\"streaming-en\"), got: {commands:?}"
+        );
+    }
 
     #[test]
     fn build_model_statuses_preserves_live_download_progress_across_refreshes() {
