@@ -6,7 +6,9 @@
       Version="$(var.Version)"
       UpgradeCode="7E4D8C1F-9B6A-4E53-A1C2-8F3D0B2E5A94"
       Scope="perMachine">
-    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MajorUpgrade
+        AllowSameVersionUpgrades="yes"
+        DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
@@ -16,6 +18,8 @@
     <StandardDirectory Id="ProgramMenuFolder">
       <Directory Id="ApplicationProgramsFolder" Name="Audex" />
     </StandardDirectory>
+
+    <StandardDirectory Id="System64Folder" />
 
     <Component Id="AudexExecutable" Directory="INSTALLFOLDER" Guid="*">
       <File Id="AudexExe" Source="$(var.BinPath)" KeyPath="yes" />
@@ -45,6 +49,20 @@
           Value="1"
           KeyPath="yes" />
     </Component>
+
+    <CustomAction
+        Id="RemoveAutostartRunEntry"
+        Directory="System64Folder"
+        ExeCommand='"[System64Folder]reg.exe" delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v Audex /f'
+        Execute="immediate"
+        Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom
+          Action="RemoveAutostartRunEntry"
+          Before="RemoveFiles"
+          Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+    </InstallExecuteSequence>
 
     <Feature Id="MainApplication" Title="Audex" Level="1">
       <ComponentRef Id="AudexExecutable" />

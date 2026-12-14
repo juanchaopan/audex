@@ -175,6 +175,16 @@ where
         &self.config
     }
 
+    /// Returns a mutable reference to the underlying [`InferenceBackend`] adapter.
+    pub const fn inference_mut(&mut self) -> &mut I {
+        &mut self.inference
+    }
+
+    /// Formats the current system tray tooltip for the coordinator's state and active model.
+    pub fn tooltip(&self) -> String {
+        format_tray_tooltip(self.state_machine.state(), &self.config)
+    }
+
     /// Returns the currently open transcript file path, if a finalized utterance has been saved.
     pub fn current_transcript_path(&self) -> Option<&Path> {
         self.session_writer
@@ -226,39 +236,11 @@ where
             .start_listening(self.config.listening_mode, models_ready);
 
         if !models_ready {
-            let mut first_err: Option<PipelineError> = None;
-            if actions.close_session {
-                record_first_error(&mut first_err, self.close_active_session());
-            }
-            if actions.shutdown_worker {
-                record_first_error(
-                    &mut first_err,
-                    self.inference
-                        .shutdown_worker()
-                        .map_err(PipelineError::Port),
-                );
-            }
-            self.ring_buffer.clear();
-            self.vad.reset();
-            self.clear_subtitle_lines();
-            if actions.hide_overlay {
-                record_first_error(&mut first_err, self.present_hidden_overlay());
-            }
-            record_first_error(&mut first_err, self.update_tray_state());
-            record_first_error(
-                &mut first_err,
-                self.tray
-                    .notify(&TrayNotification {
-                        level: NotificationLevel::Error,
-                        title: "Models Required".to_owned(),
-                        body: MISSING_MODELS_ERROR_REASON.to_owned(),
-                    })
-                    .map_err(PipelineError::Port),
+            return self.finish_error_transition(
+                actions,
+                "Models Required",
+                MISSING_MODELS_ERROR_REASON,
             );
-            return match first_err {
-                Some(err) => Err(err),
-                None => Ok(actions),
-            };
         }
 
         if !was_active {
@@ -435,13 +417,8 @@ where
             }
         }
 
-        if worker_reload_needed && !worker_just_started && self.inference.is_worker_running() {
-            if self.state_machine.state() == &ListeningState::Transcribing {
-                let flushed = self.inference.flush_session()?;
-                self.handle_utterances(flushed, true)?;
-            }
-            self.inference.shutdown_worker()?;
-            self.ensure_worker_started_with_fallback()?;
+        if worker_reload_needed && !worker_just_started {
+            self.reload_worker()?;
         }
 
         if profile_changed && !tray_updated {
@@ -502,6 +479,78 @@ where
         Ok(())
     }
 
+    /// Flushes any active utterances and restarts the running inference worker while
+    /// preserving the active transcript session.
+    ///
+    /// Does nothing if no inference worker is currently running.
+    pub fn reload_worker(&mut self) -> Result<(), PipelineError> {
+        if !self.inference.is_worker_running() {
+            return Ok(());
+        }
+        if self.state_machine.state() == &ListeningState::Transcribing {
+            let flushed = self.inference.flush_session()?;
+            self.handle_utterances(flushed, true)?;
+        }
+        self.inference.shutdown_worker()?;
+        self.ensure_worker_started_with_fallback()
+    }
+
+    /// Transitions the coordinator into [`ListeningState::Error`] with a concise English
+    /// `title` and `reason`, cleanly tearing down any active session, worker, or overlay,
+    /// updating the tray icon, and surfacing an error notification.
+    pub fn report_error(
+        &mut self,
+        title: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Result<PipelineActions, PipelineError> {
+        let reason = reason.into();
+        let actions = self.state_machine.on_error(reason.clone());
+        self.finish_error_transition(actions, title, reason)
+    }
+
+    fn finish_error_transition(
+        &mut self,
+        actions: PipelineActions,
+        title: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Result<PipelineActions, PipelineError> {
+        let mut first_err: Option<PipelineError> = None;
+
+        if actions.close_session {
+            record_first_error(&mut first_err, self.close_active_session());
+        }
+        if actions.shutdown_worker {
+            record_first_error(
+                &mut first_err,
+                self.inference
+                    .shutdown_worker()
+                    .map_err(PipelineError::Port),
+            );
+        }
+        self.ring_buffer.clear();
+        self.vad.reset();
+        self.clear_subtitle_lines();
+        if actions.hide_overlay {
+            record_first_error(&mut first_err, self.present_hidden_overlay());
+        }
+        record_first_error(&mut first_err, self.update_tray_state());
+        record_first_error(
+            &mut first_err,
+            self.tray
+                .notify(&TrayNotification {
+                    level: NotificationLevel::Error,
+                    title: title.into(),
+                    body: reason.into(),
+                })
+                .map_err(PipelineError::Port),
+        );
+
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(actions),
+        }
+    }
+
     /// Surfaces a recoverable GPU-to-CPU execution fallback reported by the inference worker.
     pub fn report_worker_fallback(&mut self, reason: &str) -> Result<(), PipelineError> {
         self.tray.notify(&TrayNotification {
@@ -532,10 +581,6 @@ where
 
     fn active_model_display_name(&self) -> &str {
         active_model_display_name(&self.config)
-    }
-
-    fn tooltip(&self) -> String {
-        format_tray_tooltip(self.state_machine.state(), &self.config)
     }
 
     fn update_tray_state(&mut self) -> Result<(), PipelineError> {
@@ -1890,5 +1935,164 @@ mod tests {
             .apply_config_update(updated)
             .expect("diarization toggle reloads worker");
         assert!(coord.current_transcript_path().is_none());
+    }
+
+    #[test]
+    fn report_error_transitions_to_error_and_tears_down_active_state() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = AppConfig {
+            listening_mode: crate::config::ListeningMode::AlwaysOn,
+            output_dir: Some(temp.path().join("Transcripts")),
+            ..AppConfig::default()
+        };
+
+        let mut vad = MockVoiceActivityDetector::new();
+        vad.expect_reset().times(2).return_const(());
+
+        let mut inference = MockInferenceBackend::new();
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .returning(|_| Ok(()));
+        inference
+            .expect_shutdown_worker()
+            .times(1)
+            .returning(|| Ok(()));
+
+        let mut overlay = MockOverlayPresenter::new();
+        overlay.expect_present().times(1).returning(|snap| {
+            assert!(!snap.visible);
+            Ok(())
+        });
+
+        let mut tray = MockTrayNotifier::new();
+        tray.expect_set_state().times(2).returning(|_, _| Ok(()));
+        tray.expect_notify().times(1).returning(|note| {
+            assert_eq!(note.level, NotificationLevel::Error);
+            assert_eq!(note.title, "Audio Hardware Unavailable");
+            assert!(note.body.contains("WASAPI"));
+            Ok(())
+        });
+
+        let mut coord = SessionCoordinator::new(
+            config,
+            test_paths(temp.path()),
+            vad,
+            inference,
+            overlay,
+            tray,
+        );
+        coord.start_listening(true).expect("start always-on");
+        assert_eq!(coord.state(), &ListeningState::Listening);
+
+        let actions = coord
+            .report_error("Audio Hardware Unavailable", "WASAPI init failed")
+            .expect("report audio error");
+        assert!(actions.shutdown_worker);
+        assert!(actions.hide_overlay);
+        assert_eq!(
+            coord.state(),
+            &ListeningState::Error {
+                reason: "WASAPI init failed".to_owned(),
+            }
+        );
+        assert!(coord.tooltip().contains("Error"));
+    }
+
+    #[test]
+    fn reload_worker_flushes_transcribing_session_and_restarts_worker() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = AppConfig {
+            output_dir: Some(temp.path().join("Transcripts")),
+            ..AppConfig::default()
+        };
+
+        let mut vad = MockVoiceActivityDetector::new();
+        vad.expect_reset().times(1).return_const(());
+        vad.expect_speech_probability_for()
+            .times(1)
+            .returning(|_, _| Ok(0.9));
+
+        let mut inference = MockInferenceBackend::new();
+        let mut seq = Sequence::new();
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| Ok(()));
+        inference
+            .expect_process_frame()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| {
+                Ok(vec![utterance(
+                    AudioSource::Me,
+                    SpeakerLabel::Me,
+                    "First line before reload.",
+                    true,
+                    false,
+                    1_000,
+                )])
+            });
+        inference
+            .expect_is_worker_running()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|| true);
+        inference
+            .expect_flush_session()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|| {
+                Ok(vec![utterance(
+                    AudioSource::Remote,
+                    SpeakerLabel::Remote,
+                    "Flushed before addon deletion.",
+                    true,
+                    false,
+                    1_100,
+                )])
+            });
+        inference
+            .expect_shutdown_worker()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|| Ok(()));
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| Ok(()));
+
+        let mut overlay = MockOverlayPresenter::new();
+        overlay.expect_present().times(2).returning(|_| Ok(()));
+
+        let mut tray = MockTrayNotifier::new();
+        tray.expect_set_state().times(2).returning(|_, _| Ok(()));
+
+        let mut coord = SessionCoordinator::new(
+            config,
+            test_paths(temp.path()),
+            vad,
+            inference,
+            overlay,
+            tray,
+        )
+        .with_clock(fixed_clock(FIXED_UTC));
+
+        coord.start_listening(true).expect("start");
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Me, 1_000, 0.5))
+            .expect("speech onset");
+        let path_before = coord
+            .current_transcript_path()
+            .expect("transcript file created")
+            .to_path_buf();
+
+        coord.reload_worker().expect("reload running worker");
+        assert_eq!(coord.state(), &ListeningState::Transcribing);
+        assert_eq!(coord.current_transcript_path(), Some(path_before.as_path()));
+        let content = fs::read_to_string(&path_before).expect("read transcript");
+        assert!(content.contains("Flushed before addon deletion."));
     }
 }

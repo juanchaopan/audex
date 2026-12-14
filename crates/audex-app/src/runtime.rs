@@ -3,28 +3,32 @@
 //! Contains zero domain business logic: all state machine transitions, VAD thresholds,
 //! pre-speech buffering, filename summarization, and transcript formatting live in `audex-core`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use audex_audio::{DualWasapiCapture, LiveAudioLevels};
 use audex_core::cache::rebuild_model_cache;
-use audex_core::catalog::{ModelProfileSpec, SILERO_VAD_PROFILE_ID, default_catalog, find_profile};
+use audex_core::catalog::{
+    ModelProfileSpec, OVERLAP_SEPARATION_PROFILE_ID, REMOTE_DIARIZATION_PROFILE_ID,
+    SILERO_VAD_PROFILE_ID, default_catalog, find_profile, required_profiles_for_mode,
+};
 use audex_core::config::{AppConfig, CONFIG_FILE_NAME, ListeningMode};
 use audex_core::migrations::MigrationRunner;
-use audex_core::pipeline::{ListeningState, SessionCoordinator, SessionPaths};
+use audex_core::pipeline::{ListeningState, SessionCoordinator, SessionPaths, format_tray_tooltip};
 use audex_core::ports::{
     AudioDeviceEvent, AutostartManager, DualAudioFrame, InferenceBackend, NotificationLevel,
-    PortError, TrayNotification, TrayState, UtteranceEvent, VoiceActivityDetector,
+    TrayNotification, TrayState,
 };
+use audex_inference::vad::RuntimeVad;
 use audex_inference::{
-    ChildWorkerBackend, DownloadError, EnergyVad, ModelDownloader, SileroVad, WorkerLaunchSpec,
-    delete_installed_profile, ensure_ort_initialized, import_offline_profile, is_profile_installed,
+    ChildWorkerBackend, DownloadError, ModelDownloader, WorkerLaunchSpec, delete_installed_profile,
+    import_offline_profile, is_profile_installed,
 };
 use audex_ui::{
     AudioLevelsSnapshot, DesktopUiConfig, ModelInstallStatus, UiCommand, UiEvent, UiHandle,
@@ -41,149 +45,37 @@ use crate::autostart::{
 
 const UI_CHANNEL_CAPACITY: usize = 128;
 const DOWNLOAD_EVENT_CAPACITY: usize = 32;
+const IMPORT_EVENT_CAPACITY: usize = 4;
 const RUNTIME_TICK_INTERVAL: Duration = Duration::from_millis(100);
 const PROGRESS_PUSH_MIN_INTERVAL: Duration = Duration::from_millis(80);
-const DEFAULT_RECOVERY_STATUS: &str = "Hot-plug & Sleep/Wake Recovery Active";
+const IDLE_RECOVERY_STATUS: &str = "Idle — audio capture starts when listening is enabled";
+const ACTIVE_RECOVERY_STATUS: &str = "Hot-plug & Sleep/Wake Recovery Active";
 
-/// Shared runtime VAD adapter that loads CPU [`SileroVad`] when installed in `cache_dir`
-/// and uses [`EnergyVad`] only in Always-on mode when Silero VAD is not installed.
-struct RuntimeVadInner {
-    cache_dir: PathBuf,
-    silero: Option<SileroVad>,
-    energy_fallback: EnergyVad,
-}
-
-#[derive(Clone)]
-struct RuntimeVad {
-    inner: Arc<Mutex<RuntimeVadInner>>,
-}
-
-impl RuntimeVad {
-    fn new(cache_dir: PathBuf) -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(RuntimeVadInner {
-                cache_dir,
-                silero: None,
-                energy_fallback: EnergyVad::default(),
-            })),
-        }
-    }
-
-    fn ensure_silero_loaded(&self) -> Result<bool, PortError> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| PortError::Inference("runtime VAD lock poisoned".to_owned()))?;
-        if !is_profile_installed(&guard.cache_dir, SILERO_VAD_PROFILE_ID) {
-            guard.silero = None;
-            return Ok(false);
-        }
-        if guard.silero.is_some() {
-            return Ok(true);
-        }
-
-        let Some(spec) = find_profile(SILERO_VAD_PROFILE_ID) else {
-            return Ok(false);
-        };
-        let Some(file_spec) = spec.files.first() else {
-            return Ok(false);
-        };
-        let model_path = guard
-            .cache_dir
-            .join(SILERO_VAD_PROFILE_ID)
-            .join(file_spec.relative_path);
-
-        ensure_ort_initialized(&[]).map_err(PortError::from)?;
-        let vad = SileroVad::from_model_path(&model_path).map_err(PortError::from)?;
-        guard.silero = Some(vad);
-        Ok(true)
-    }
-
-    fn unload_silero(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
-            guard.silero = None;
-            guard.energy_fallback.reset();
-        }
-    }
-}
-
-impl VoiceActivityDetector for RuntimeVad {
-    fn speech_probability(&mut self, samples_16k: &[f32]) -> Result<f32, PortError> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| PortError::Inference("runtime VAD lock poisoned".to_owned()))?;
-        if let Some(silero) = guard.silero.as_mut() {
-            silero.speech_probability(samples_16k)
-        } else {
-            guard.energy_fallback.speech_probability(samples_16k)
-        }
-    }
-
-    fn reset(&mut self) {
-        if let Ok(mut guard) = self.inner.lock() {
-            if let Some(silero) = guard.silero.as_mut() {
-                silero.reset();
-            }
-            guard.energy_fallback.reset();
-        }
-    }
-}
-
-/// Thin wrapper around [`ChildWorkerBackend`] that forwards internal GPU-to-CPU fallback notices
-/// to the system tray so no fallback happens silently.
-struct NotifyingWorkerBackend {
-    inner: ChildWorkerBackend,
-    ui: UiHandle,
-}
-
-impl NotifyingWorkerBackend {
-    const fn new(inner: ChildWorkerBackend, ui: UiHandle) -> Self {
-        Self { inner, ui }
-    }
-
-    fn flush_fallback_notice(&mut self) {
-        if let Some(reason) = self.inner.take_fallback_reason() {
-            warn!(reason = %reason, "inference worker fell back to CPU");
-            send_notification(
-                &self.ui,
-                NotificationLevel::Warning,
-                "Switched Inference to CPU",
-                reason,
-            );
-        }
-    }
-}
-
-impl InferenceBackend for NotifyingWorkerBackend {
-    fn ensure_started(&mut self, config: &AppConfig) -> Result<(), PortError> {
-        let res = self.inner.ensure_started(config);
-        self.flush_fallback_notice();
-        res
-    }
-
-    fn process_frame(&mut self, frame: &DualAudioFrame) -> Result<Vec<UtteranceEvent>, PortError> {
-        let res = self.inner.process_frame(frame);
-        self.flush_fallback_notice();
-        res
-    }
-
-    fn flush_session(&mut self) -> Result<Vec<UtteranceEvent>, PortError> {
-        self.inner.flush_session()
-    }
-
-    fn shutdown_worker(&mut self) -> Result<(), PortError> {
-        self.inner.shutdown_worker()
-    }
-
-    fn is_worker_running(&self) -> bool {
-        self.inner.is_worker_running()
-    }
+struct ActiveDownload {
+    id: u64,
+    cancel: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+    bytes_downloaded: Arc<AtomicU64>,
+    total_bytes: Arc<AtomicU64>,
 }
 
 struct DownloadFinished {
+    download_id: u64,
     profile_id: String,
     result: Result<(), DownloadError>,
+}
+
+struct ActiveOfflineImport {
+    id: u64,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+struct OfflineImportFinished {
+    import_id: u64,
+    folder: PathBuf,
+    imported_profile_ids: Vec<&'static str>,
+    imported_names: Vec<&'static str>,
+    failed_profiles: Vec<(&'static str, String)>,
 }
 
 struct RuntimeContext {
@@ -194,14 +86,25 @@ struct RuntimeContext {
     vad_handle: RuntimeVad,
     autostart: Option<WindowsAutostartManager>,
     downloader: ModelDownloader,
-    active_downloads: HashMap<String, Arc<AtomicBool>>,
+    next_job_id: u64,
+    active_downloads: HashMap<String, ActiveDownload>,
     download_errors: HashMap<String, String>,
     dl_tx: Sender<DownloadFinished>,
+    active_import: Option<ActiveOfflineImport>,
+    import_tx: Sender<OfflineImportFinished>,
+    start_instant: Instant,
     recovery_status: String,
+    last_audio_levels: Option<AudioLevelsSnapshot>,
 }
 
-type DesktopCoordinator =
-    SessionCoordinator<RuntimeVad, NotifyingWorkerBackend, UiHandle, UiHandle>;
+impl RuntimeContext {
+    fn alloc_job_id(&mut self) -> u64 {
+        self.next_job_id = self.next_job_id.wrapping_add(1).max(1);
+        self.next_job_id
+    }
+}
+
+type DesktopCoordinator = SessionCoordinator<RuntimeVad, ChildWorkerBackend, UiHandle, UiHandle>;
 
 /// Launches the resident Windows tray desktop application (`CliAction::Run`).
 pub fn run_desktop_runtime(config_dir: &Path, cache_dir: &Path) -> Result<()> {
@@ -243,14 +146,23 @@ pub fn run_desktop_runtime(config_dir: &Path, cache_dir: &Path) -> Result<()> {
         }
     };
     let mut startup_warning: Option<String> = None;
-    if config.launch_at_signin
-        && let Some(mgr) = autostart.as_mut()
-        && let Err(err) = mgr.set_enabled(true)
-    {
-        warn!(error = %err, "failed to sync Windows sign-in startup setting on launch");
-        startup_warning = Some(format!(
-            "Failed to update Windows sign-in startup setting: {err}"
-        ));
+    if config.launch_at_signin {
+        if let Some(mgr) = autostart.as_mut() {
+            if let Err(err) = mgr.set_enabled(true) {
+                warn!(error = %err, "failed to sync Windows sign-in startup setting on launch");
+                startup_warning = Some(format!(
+                    "Failed to update Windows sign-in startup setting: {err}"
+                ));
+            }
+        } else {
+            warn!(
+                "launch_at_signin is enabled in config, but Windows autostart manager could not be initialized"
+            );
+            startup_warning = Some(
+                "Failed to update Windows sign-in startup setting: could not resolve the current executable path."
+                    .to_owned(),
+            );
+        }
     }
 
     let worker_spec = WorkerLaunchSpec::current_exe(cache_dir)
@@ -259,7 +171,7 @@ pub fn run_desktop_runtime(config_dir: &Path, cache_dir: &Path) -> Result<()> {
     let (ui_handle, ui_loop_rx, ui_event_tx, ui_event_rx) =
         UiHandle::create_channels(UI_CHANNEL_CAPACITY);
 
-    let initial_tooltip = format_tray_tooltip(TrayState::Idle, &config.active_model_profile);
+    let initial_tooltip = format_tray_tooltip(&ListeningState::Idle, &config);
     let ui_config = DesktopUiConfig {
         initial_config: config.clone(),
         default_output_dir,
@@ -269,7 +181,9 @@ pub fn run_desktop_runtime(config_dir: &Path, cache_dir: &Path) -> Result<()> {
 
     // Pre-populate Settings -> Models install statuses before opening the Win32 message loop.
     let initial_statuses = build_model_statuses(cache_dir, &HashMap::new(), &HashMap::new());
-    let _ = ui_handle.update_model_statuses(initial_statuses);
+    if let Err(err) = ui_handle.update_model_statuses(initial_statuses) {
+        warn!(error = %err, "failed to enqueue initial model statuses for Settings UI");
+    }
     if let Some(warning) = startup_warning {
         send_notification(
             &ui_handle,
@@ -328,8 +242,7 @@ fn run_coordinator_thread(
 ) {
     let vad = RuntimeVad::new(cache_dir.clone());
     let vad_handle = vad.clone();
-    let backend =
-        NotifyingWorkerBackend::new(ChildWorkerBackend::new(worker_spec), ui_handle.clone());
+    let backend = ChildWorkerBackend::new(worker_spec);
     let mut coordinator = SessionCoordinator::new(
         config,
         session_paths,
@@ -340,6 +253,8 @@ fn run_coordinator_thread(
     );
 
     let (dl_tx, dl_rx) = bounded::<DownloadFinished>(DOWNLOAD_EVENT_CAPACITY);
+    let (import_tx, import_rx) = bounded::<OfflineImportFinished>(IMPORT_EVENT_CAPACITY);
+    let start_instant = Instant::now();
     let mut ctx = RuntimeContext {
         config_path,
         cache_dir,
@@ -348,14 +263,20 @@ fn run_coordinator_thread(
         vad_handle,
         autostart,
         downloader: ModelDownloader::default(),
+        next_job_id: 0,
         active_downloads: HashMap::new(),
         download_errors: HashMap::new(),
         dl_tx,
-        recovery_status: DEFAULT_RECOVERY_STATUS.to_owned(),
+        active_import: None,
+        import_tx,
+        start_instant,
+        recovery_status: IDLE_RECOVERY_STATUS.to_owned(),
+        last_audio_levels: None,
     };
 
-    let mut capture = start_audio_capture_or_notify(&ctx.ui_handle, &mut ctx.recovery_status);
-    let start_instant = Instant::now();
+    // Keep WASAPI capture closed while Idle so Audex does not light the Windows 11 microphone
+    // indicator or emit device-switch balloons before the user starts listening.
+    let mut capture: Option<DualWasapiCapture> = None;
     let ticker = tick(RUNTIME_TICK_INTERVAL);
     let empty_frames: Receiver<DualAudioFrame> = never();
     let empty_events: Receiver<AudioDeviceEvent> = never();
@@ -385,52 +306,120 @@ fn run_coordinator_thread(
                     handle_download_finished(finished, &mut ctx);
                 }
             }
+            recv(import_rx) -> msg => {
+                if let Ok(finished) = msg {
+                    handle_offline_import_finished(&finished, &mut ctx);
+                }
+            }
             recv(events_rx) -> msg => {
-                if let Ok(device_event) = msg {
-                    handle_audio_device_event(device_event, &mut ctx, &mut coordinator);
+                match msg {
+                    Ok(device_event) => {
+                        handle_audio_device_event(device_event, &mut ctx, &mut coordinator);
+                    }
+                    Err(_) => {
+                        handle_audio_capture_disconnected("events", &mut ctx, &mut coordinator, &mut capture);
+                    }
                 }
             }
             recv(frames_rx) -> msg => {
-                if let Ok(frame) = msg
-                    && let Err(err) = coordinator.on_audio_frame(frame)
-                {
-                    warn!(error = %err, "coordinator failed while processing audio frame");
+                match msg {
+                    Ok(frame) => {
+                        if let Err(err) = coordinator.on_audio_frame(frame) {
+                            warn!(error = %err, "coordinator failed while processing audio frame");
+                        }
+                        forward_worker_fallback(&mut coordinator);
+                        if !coordinator.state().is_active() && capture.is_some() {
+                            stop_capture(&mut capture, &mut ctx.recovery_status);
+                            sync_tray_mode(&ctx.ui_handle, &coordinator);
+                        }
+                    }
+                    Err(_) => {
+                        handle_audio_capture_disconnected("frames", &mut ctx, &mut coordinator, &mut capture);
+                    }
                 }
             }
             recv(ticker) -> _ => {
-                let elapsed_ms = u64::try_from(start_instant.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let elapsed_ms = u64::try_from(ctx.start_instant.elapsed().as_millis()).unwrap_or(u64::MAX);
                 if let Err(err) = coordinator.on_tick(elapsed_ms) {
                     warn!(error = %err, "coordinator tick error");
                 }
-                push_live_audio_levels(&ctx.ui_handle, capture.as_ref(), &ctx.recovery_status);
+                if !coordinator.state().is_active() && capture.is_some() {
+                    stop_capture(&mut capture, &mut ctx.recovery_status);
+                }
+                push_live_audio_levels(&mut ctx, capture.as_ref());
             }
         }
     }
 }
 
-fn start_audio_capture_or_notify(
-    ui_handle: &UiHandle,
-    recovery_status: &mut String,
-) -> Option<DualWasapiCapture> {
-    match DualWasapiCapture::start() {
-        Ok(capture) => {
-            DEFAULT_RECOVERY_STATUS.clone_into(recovery_status);
-            Some(capture)
+fn stop_capture(capture: &mut Option<DualWasapiCapture>, recovery_status: &mut String) {
+    if let Some(mut cap) = capture.take() {
+        cap.stop();
+    }
+    if *recovery_status == ACTIVE_RECOVERY_STATUS
+        || recovery_status.contains("reconnected")
+        || recovery_status.contains("switched")
+    {
+        IDLE_RECOVERY_STATUS.clone_into(recovery_status);
+    }
+}
+
+fn handle_audio_capture_disconnected(
+    channel_name: &str,
+    ctx: &mut RuntimeContext,
+    coordinator: &mut DesktopCoordinator,
+    capture: &mut Option<DualWasapiCapture>,
+) {
+    warn!(
+        channel = channel_name,
+        "WASAPI audio capture channel disconnected unexpectedly"
+    );
+    if let Some(mut cap) = capture.take() {
+        cap.stop();
+    }
+    "Audio capture disconnected — toggle listening to retry.".clone_into(&mut ctx.recovery_status);
+
+    let reason = "Windows audio capture stopped unexpectedly. Check your audio devices and toggle listening to retry.";
+    if coordinator.state().is_active() {
+        if let Err(err) = coordinator.report_error("Audio Capture Stopped", reason) {
+            warn!(error = %err, "failed to report audio capture disconnect to coordinator");
         }
-        Err(err) => {
-            warn!(error = %err, "failed to start WASAPI dual-source capture");
-            format!("Audio unavailable: {err}").clone_into(recovery_status);
-            send_notification(
-                ui_handle,
-                NotificationLevel::Warning,
-                "Audio Hardware Unavailable",
-                format!(
-                    "Could not initialize Windows audio capture ({err}). Connect an audio device and toggle listening to retry."
-                ),
-            );
-            None
+        sync_tray_mode(&ctx.ui_handle, coordinator);
+    } else {
+        send_notification(
+            &ctx.ui_handle,
+            NotificationLevel::Warning,
+            "Audio Capture Stopped",
+            reason,
+        );
+    }
+}
+
+fn forward_worker_fallback(coordinator: &mut DesktopCoordinator) {
+    if let Some(reason) = coordinator.inference_mut().take_fallback_notice() {
+        warn!(reason = %reason, "inference worker fell back to CPU");
+        if let Err(err) = coordinator.report_worker_fallback(&reason) {
+            warn!(error = %err, "failed to forward worker fallback notification to tray");
         }
     }
+}
+
+fn stop_listening_and_notify(
+    ctx: &mut RuntimeContext,
+    coordinator: &mut DesktopCoordinator,
+    capture: &mut Option<DualWasapiCapture>,
+) {
+    if let Err(err) = coordinator.stop_listening() {
+        warn!(error = %err, "failed to stop listening cleanly");
+        send_notification(
+            &ctx.ui_handle,
+            NotificationLevel::Warning,
+            "Stop Listening Warning",
+            format!("Listening stopped with an error: {err}"),
+        );
+    }
+    stop_capture(capture, &mut ctx.recovery_status);
+    sync_tray_mode(&ctx.ui_handle, coordinator);
 }
 
 fn handle_audio_device_event(
@@ -476,7 +465,9 @@ fn handle_ui_event(
     match event {
         UiEvent::OpenSettings => {
             push_model_statuses(ctx);
-            let _ = ctx.ui_handle.show_settings();
+            if let Err(err) = ctx.ui_handle.show_settings() {
+                warn!(error = %err, "failed to open Settings window");
+            }
         }
         UiEvent::OpenOutputFolder(override_dir) => {
             let output_dir = override_dir
@@ -514,22 +505,7 @@ fn handle_ui_event(
             }
         }
         UiEvent::ToggleListening => {
-            if matches!(
-                coordinator.state(),
-                ListeningState::Idle | ListeningState::Error { .. }
-            ) {
-                if capture.is_none() {
-                    *capture =
-                        start_audio_capture_or_notify(&ctx.ui_handle, &mut ctx.recovery_status);
-                }
-                let models_ready = check_models_ready(ctx, coordinator.config());
-                if let Err(err) = coordinator.start_listening(models_ready) {
-                    warn!(error = %err, "failed to start listening");
-                }
-            } else if let Err(err) = coordinator.stop_listening() {
-                warn!(error = %err, "failed to stop listening");
-            }
-            sync_tray_mode(&ctx.ui_handle, coordinator);
+            handle_toggle_listening(ctx, coordinator, capture);
         }
         UiEvent::SetMode(mode) => {
             let mut updated = coordinator.config().clone();
@@ -537,27 +513,27 @@ fn handle_ui_event(
                 return;
             }
             updated.listening_mode = mode;
-            apply_and_persist_config(updated, false, ctx, coordinator);
+            apply_and_persist_config(updated, false, ctx, coordinator, capture);
         }
         UiEvent::SaveConfig(new_cfg) => {
-            apply_and_persist_config(new_cfg, true, ctx, coordinator);
+            apply_and_persist_config(new_cfg, true, ctx, coordinator, capture);
         }
         UiEvent::DownloadModel(profile_id) => {
             start_user_model_download(profile_id, ctx);
         }
         UiEvent::CancelDownload(profile_id) => {
-            if let Some(flag) = ctx.active_downloads.get(&profile_id) {
-                flag.store(true, Ordering::Release);
+            if let Some(active) = ctx.active_downloads.get(&profile_id) {
+                active.cancel.store(true, Ordering::Release);
             }
         }
         UiEvent::DeleteModel(profile_id) => {
-            handle_delete_model(&profile_id, ctx, coordinator);
+            handle_delete_model(&profile_id, ctx, coordinator, capture);
         }
         UiEvent::ImportOfflineFolder(folder) => {
-            handle_offline_import(&folder, ctx);
+            start_offline_import(folder, ctx);
         }
         UiEvent::RebuildCache => {
-            handle_rebuild_cache(ctx, coordinator);
+            handle_rebuild_cache(ctx, coordinator, capture);
         }
         UiEvent::SystemSuspended => {
             if let Some(cap) = capture.as_ref() {
@@ -573,28 +549,88 @@ fn handle_ui_event(
     }
 }
 
-fn check_models_ready(ctx: &RuntimeContext, config: &AppConfig) -> bool {
-    let asr_installed = is_profile_installed(&ctx.cache_dir, &config.active_model_profile);
-    let silero_ready = match ctx.vad_handle.ensure_silero_loaded() {
-        Ok(loaded) => loaded,
-        Err(err) => {
-            warn!(error = %err, "failed to initialize Silero VAD runtime");
-            send_notification(
-                &ctx.ui_handle,
-                NotificationLevel::Error,
-                "VAD Initialization Failed",
-                format!(
-                    "Could not load Silero VAD ({err}). Ensure onnxruntime.dll and Silero VAD are installed."
-                ),
-            );
-            false
-        }
-    };
-
-    match config.listening_mode {
-        ListeningMode::VoiceActivated => asr_installed && silero_ready,
-        ListeningMode::AlwaysOn => asr_installed,
+fn handle_toggle_listening(
+    ctx: &mut RuntimeContext,
+    coordinator: &mut DesktopCoordinator,
+    capture: &mut Option<DualWasapiCapture>,
+) {
+    if coordinator.state().is_active() {
+        stop_listening_and_notify(ctx, coordinator, capture);
+        return;
     }
+
+    let models_ready = check_models_ready(ctx, coordinator.config());
+    if !models_ready {
+        stop_capture(capture, &mut ctx.recovery_status);
+        if let Err(err) = coordinator.start_listening(false) {
+            warn!(error = %err, "failed to report missing models on ToggleListening");
+        }
+        sync_tray_mode(&ctx.ui_handle, coordinator);
+        return;
+    }
+
+    if capture.is_none() {
+        match DualWasapiCapture::start_with_clock(ctx.start_instant) {
+            Ok(cap) => {
+                ACTIVE_RECOVERY_STATUS.clone_into(&mut ctx.recovery_status);
+                *capture = Some(cap);
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to start WASAPI dual-source capture");
+                ctx.recovery_status = format!("Audio unavailable: {err}");
+                let reason = format!(
+                    "Could not initialize Windows audio capture ({err}). Connect an audio device and toggle listening to retry."
+                );
+                if let Err(coord_err) =
+                    coordinator.report_error("Audio Hardware Unavailable", reason)
+                {
+                    warn!(error = %coord_err, "failed to transition coordinator into audio error state");
+                }
+                sync_tray_mode(&ctx.ui_handle, coordinator);
+                return;
+            }
+        }
+    }
+
+    if let Err(err) = coordinator.start_listening(true) {
+        warn!(error = %err, "failed to start listening");
+    }
+    forward_worker_fallback(coordinator);
+    if !coordinator.state().is_active() {
+        stop_capture(capture, &mut ctx.recovery_status);
+    }
+    sync_tray_mode(&ctx.ui_handle, coordinator);
+}
+
+fn check_models_ready(ctx: &RuntimeContext, config: &AppConfig) -> bool {
+    let required = required_profiles_for_mode(config);
+    if required.is_empty()
+        || !required
+            .iter()
+            .all(|profile_id| is_profile_installed(&ctx.cache_dir, profile_id))
+    {
+        return false;
+    }
+
+    if required.contains(&SILERO_VAD_PROFILE_ID) {
+        match ctx.vad_handle.ensure_silero_loaded() {
+            Ok(loaded) => return loaded,
+            Err(err) => {
+                warn!(error = %err, "failed to initialize Silero VAD runtime");
+                send_notification(
+                    &ctx.ui_handle,
+                    NotificationLevel::Error,
+                    "VAD Initialization Failed",
+                    format!(
+                        "Could not load Silero VAD ({err}). Ensure onnxruntime.dll and Silero VAD are installed."
+                    ),
+                );
+                return false;
+            }
+        }
+    }
+
+    true
 }
 
 fn apply_and_persist_config(
@@ -602,6 +638,7 @@ fn apply_and_persist_config(
     sync_autostart: bool,
     ctx: &mut RuntimeContext,
     coordinator: &mut DesktopCoordinator,
+    capture: &mut Option<DualWasapiCapture>,
 ) {
     if let Err(err) = new_cfg.validate() {
         send_notification(
@@ -636,6 +673,7 @@ fn apply_and_persist_config(
                 );
             }
         } else if new_cfg.launch_at_signin {
+            warn!("launch_at_signin requested, but HKCU autostart manager is unavailable");
             send_notification(
                 &ctx.ui_handle,
                 NotificationLevel::Error,
@@ -645,26 +683,41 @@ fn apply_and_persist_config(
         }
     }
 
-    let was_active = !matches!(
-        coordinator.state(),
-        ListeningState::Idle | ListeningState::Error { .. }
-    );
-    if let Err(err) = coordinator.apply_config_update(new_cfg.clone()) {
-        warn!(error = %err, "failed to apply live config update");
-        send_notification(
-            &ctx.ui_handle,
-            NotificationLevel::Error,
-            "Configuration Update Error",
-            format!("Could not apply updated settings: {err}"),
-        );
+    let was_active = coordinator.state().is_active();
+    if was_active && !check_models_ready(ctx, &new_cfg) {
+        // Stop the running session/worker cleanly BEFORE updating the active profile so we never
+        // spawn a doomed worker for an uninstalled model or missing Silero VAD.
+        stop_listening_and_notify(ctx, coordinator, capture);
+        if let Err(err) = coordinator.apply_config_update(new_cfg.clone()) {
+            warn!(error = %err, "failed to store updated config while idle");
+            send_notification(
+                &ctx.ui_handle,
+                NotificationLevel::Error,
+                "Configuration Update Error",
+                format!("Could not apply updated settings: {err}"),
+            );
+        } else if let Err(err) = coordinator.start_listening(false) {
+            warn!(error = %err, "failed to transition coordinator into missing-model error state");
+        }
+    } else {
+        if let Err(err) = coordinator.apply_config_update(new_cfg.clone()) {
+            warn!(error = %err, "failed to apply live config update");
+            send_notification(
+                &ctx.ui_handle,
+                NotificationLevel::Error,
+                "Configuration Update Error",
+                format!("Could not apply updated settings: {err}"),
+            );
+        }
+        forward_worker_fallback(coordinator);
+        if !coordinator.state().is_active() {
+            stop_capture(capture, &mut ctx.recovery_status);
+        }
     }
 
-    if was_active && !check_models_ready(ctx, coordinator.config()) {
-        let _ = coordinator.stop_listening();
-        let _ = coordinator.start_listening(false);
+    if let Err(err) = ctx.ui_handle.send(UiCommand::UpdateConfig(new_cfg)) {
+        warn!(error = %err, "failed to sync updated configuration to Settings UI");
     }
-
-    let _ = ctx.ui_handle.send(UiCommand::UpdateConfig(new_cfg));
     sync_tray_mode(&ctx.ui_handle, coordinator);
 }
 
@@ -683,10 +736,11 @@ fn start_user_model_download(profile_id: String, ctx: &mut RuntimeContext) {
     };
 
     ctx.download_errors.remove(&profile_id);
+    let download_id = ctx.alloc_job_id();
     let cancel = Arc::new(AtomicBool::new(false));
-    ctx.active_downloads
-        .insert(profile_id.clone(), Arc::clone(&cancel));
-    push_model_statuses(ctx);
+    let expected_total = spec.total_size_bytes();
+    let bytes_downloaded = Arc::new(AtomicU64::new(0));
+    let total_bytes = Arc::new(AtomicU64::new(expected_total));
 
     let file_offsets: Vec<u64> = {
         let mut acc = 0_u64;
@@ -699,17 +753,15 @@ fn start_user_model_download(profile_id: String, ctx: &mut RuntimeContext) {
             })
             .collect()
     };
-    let expected_total: u64 = spec
-        .files
-        .iter()
-        .map(|f| f.size_bytes)
-        .fold(0_u64, u64::saturating_add);
 
     let downloader = ctx.downloader.clone();
     let cache_dir = ctx.cache_dir.clone();
     let ui_handle = ctx.ui_handle.clone();
     let dl_tx = ctx.dl_tx.clone();
     let dl_profile_id = profile_id.clone();
+    let cancel_thread = Arc::clone(&cancel);
+    let bytes_thread = Arc::clone(&bytes_downloaded);
+    let total_thread = Arc::clone(&total_bytes);
 
     let spawn_res = thread::Builder::new()
         .name(format!("audex-dl-{profile_id}"))
@@ -719,47 +771,93 @@ fn start_user_model_download(profile_id: String, ctx: &mut RuntimeContext) {
                 .unwrap_or_else(Instant::now);
 
             let result = downloader
-                .download_profile_by_id(&dl_profile_id, &cache_dir, &cancel, &mut |progress| {
-                    let base_offset = file_offsets.get(progress.file_index).copied().unwrap_or(0);
-                    let cumulative = base_offset.saturating_add(progress.bytes_downloaded);
-                    let total =
-                        expected_total.max(cumulative.max(progress.total_bytes.unwrap_or(0)));
-                    let is_file_done = progress
-                        .total_bytes
-                        .is_some_and(|t| progress.bytes_downloaded >= t);
-                    if is_file_done || last_push.elapsed() >= PROGRESS_PUSH_MIN_INTERVAL {
-                        last_push = Instant::now();
-                        let _ = ui_handle.update_download_progress(
-                            &progress.profile_id,
-                            cumulative,
-                            total,
-                        );
-                    }
-                })
+                .download_profile_by_id(
+                    &dl_profile_id,
+                    &cache_dir,
+                    &cancel_thread,
+                    &mut |progress| {
+                        let base_offset =
+                            file_offsets.get(progress.file_index).copied().unwrap_or(0);
+                        let cumulative = base_offset.saturating_add(progress.bytes_downloaded);
+                        let total =
+                            expected_total.max(cumulative.max(progress.total_bytes.unwrap_or(0)));
+                        bytes_thread.store(cumulative, Ordering::Relaxed);
+                        total_thread.store(total, Ordering::Relaxed);
+
+                        let is_file_done = progress
+                            .total_bytes
+                            .is_some_and(|t| progress.bytes_downloaded >= t);
+                        if is_file_done || last_push.elapsed() >= PROGRESS_PUSH_MIN_INTERVAL {
+                            last_push = Instant::now();
+                            if let Err(err) = ui_handle.update_download_progress(
+                                &progress.profile_id,
+                                cumulative,
+                                total,
+                            ) {
+                                warn!(error = %err, "failed to push download progress to UI");
+                            }
+                        }
+                    },
+                )
                 .map(|_| ());
 
-            let _ = dl_tx.send(DownloadFinished {
+            if let Err(err) = dl_tx.send(DownloadFinished {
+                download_id,
                 profile_id: dl_profile_id,
                 result,
-            });
+            }) {
+                warn!(error = %err, "failed to report download completion to coordinator");
+            }
         });
 
-    if let Err(err) = spawn_res {
-        ctx.active_downloads.remove(&profile_id);
-        let msg = format!("Could not start download thread: {err}");
-        ctx.download_errors.insert(profile_id, msg.clone());
-        push_model_statuses(ctx);
-        send_notification(
-            &ctx.ui_handle,
-            NotificationLevel::Error,
-            "Model Download Failed",
-            msg,
-        );
+    match spawn_res {
+        Ok(handle) => {
+            ctx.active_downloads.insert(
+                profile_id,
+                ActiveDownload {
+                    id: download_id,
+                    cancel,
+                    handle: Some(handle),
+                    bytes_downloaded,
+                    total_bytes,
+                },
+            );
+            push_model_statuses(ctx);
+        }
+        Err(err) => {
+            let msg = format!("Could not start download thread: {err}");
+            ctx.download_errors.insert(profile_id, msg.clone());
+            push_model_statuses(ctx);
+            send_notification(
+                &ctx.ui_handle,
+                NotificationLevel::Error,
+                "Model Download Failed",
+                msg,
+            );
+        }
     }
 }
 
 fn handle_download_finished(finished: DownloadFinished, ctx: &mut RuntimeContext) {
-    ctx.active_downloads.remove(&finished.profile_id);
+    let matches_active = ctx
+        .active_downloads
+        .get(&finished.profile_id)
+        .is_some_and(|active| active.id == finished.download_id);
+    if !matches_active {
+        // Already cancelled and joined synchronously by delete/rebuild/shutdown.
+        return;
+    }
+
+    if let Some(mut active) = ctx.active_downloads.remove(&finished.profile_id)
+        && let Some(handle) = active.handle.take()
+        && let Err(payload) = handle.join()
+    {
+        warn!(
+            profile_id = %finished.profile_id,
+            "model download thread panicked: {payload:?}"
+        );
+    }
+
     let display_name = find_profile(&finished.profile_id).map_or_else(
         || finished.profile_id.clone(),
         |s| s.display_name.to_owned(),
@@ -802,22 +900,78 @@ fn handle_download_finished(finished: DownloadFinished, ctx: &mut RuntimeContext
     }
 }
 
+fn cancel_and_join_download(ctx: &mut RuntimeContext, profile_id: &str) {
+    if let Some(mut active) = ctx.active_downloads.remove(profile_id) {
+        active.cancel.store(true, Ordering::Release);
+        if let Some(handle) = active.handle.take()
+            && let Err(payload) = handle.join()
+        {
+            warn!(
+                profile_id,
+                "model download thread panicked while cancelling: {payload:?}"
+            );
+        }
+    }
+}
+
+fn cancel_and_join_all_downloads(ctx: &mut RuntimeContext) {
+    for active in ctx.active_downloads.values() {
+        active.cancel.store(true, Ordering::Release);
+    }
+    for (profile_id, mut active) in ctx.active_downloads.drain() {
+        if let Some(handle) = active.handle.take()
+            && let Err(payload) = handle.join()
+        {
+            warn!(
+                profile_id = %profile_id,
+                "model download thread panicked during shutdown/rebuild: {payload:?}"
+            );
+        }
+    }
+}
+
+fn join_active_import(ctx: &mut RuntimeContext) {
+    if let Some(mut import) = ctx.active_import.take()
+        && let Some(handle) = import.handle.take()
+        && let Err(payload) = handle.join()
+    {
+        warn!("offline model import thread panicked: {payload:?}");
+    }
+}
+
 fn handle_delete_model(
     profile_id: &str,
     ctx: &mut RuntimeContext,
     coordinator: &mut DesktopCoordinator,
+    capture: &mut Option<DualWasapiCapture>,
 ) {
-    if let Some(flag) = ctx.active_downloads.get(profile_id) {
-        flag.store(true, Ordering::Release);
+    cancel_and_join_download(ctx, profile_id);
+    join_active_import(ctx);
+
+    let is_active = coordinator.state().is_active();
+    let deleting_active_asr = profile_id == coordinator.config().active_model_profile;
+    let deleting_required_vad = profile_id == SILERO_VAD_PROFILE_ID
+        && coordinator.config().listening_mode == ListeningMode::VoiceActivated;
+    let deleting_addon = matches!(
+        profile_id,
+        REMOTE_DIARIZATION_PROFILE_ID | OVERLAP_SEPARATION_PROFILE_ID
+    );
+
+    if is_active && (deleting_active_asr || deleting_required_vad) {
+        stop_listening_and_notify(ctx, coordinator, capture);
+        let body = if deleting_required_vad {
+            "Silero VAD was deleted while Auto-listen was active. Reinstall Silero VAD in Settings -> Models or switch to Always-on mode."
+        } else {
+            "The active speech recognition model was deleted. Select or install a model in Settings -> Models to resume listening."
+        };
+        send_notification(
+            &ctx.ui_handle,
+            NotificationLevel::Warning,
+            "Listening Stopped",
+            body,
+        );
     }
-    if profile_id == coordinator.config().active_model_profile
-        && !matches!(
-            coordinator.state(),
-            ListeningState::Idle | ListeningState::Error { .. }
-        )
-    {
-        let _ = coordinator.stop_listening();
-    }
+
     if profile_id == SILERO_VAD_PROFILE_ID {
         ctx.vad_handle.unload_silero();
     }
@@ -826,6 +980,23 @@ fn handle_delete_model(
         Ok(()) => {
             ctx.download_errors.remove(profile_id);
             push_model_statuses(ctx);
+
+            if deleting_addon && coordinator.inference_mut().is_worker_running() {
+                if let Err(err) = coordinator.reload_worker() {
+                    warn!(profile_id, error = %err, "failed to reload worker after deleting add-on pack");
+                    send_notification(
+                        &ctx.ui_handle,
+                        NotificationLevel::Error,
+                        "Worker Reload Failed",
+                        format!("Deleted add-on pack, but restarting the worker failed: {err}"),
+                    );
+                }
+                forward_worker_fallback(coordinator);
+                if !coordinator.state().is_active() {
+                    stop_capture(capture, &mut ctx.recovery_status);
+                    sync_tray_mode(&ctx.ui_handle, coordinator);
+                }
+            }
         }
         Err(err) => {
             warn!(profile_id, error = %err, "failed to delete installed model");
@@ -839,52 +1010,150 @@ fn handle_delete_model(
     }
 }
 
-fn handle_offline_import(folder: &Path, ctx: &mut RuntimeContext) {
-    let mut imported_names = Vec::new();
-    let mut errors = Vec::new();
+fn start_offline_import(folder: PathBuf, ctx: &mut RuntimeContext) {
+    if ctx.active_import.is_some() {
+        send_notification(
+            &ctx.ui_handle,
+            NotificationLevel::Info,
+            "Offline Import In Progress",
+            "Wait for the current offline model import to finish before starting another.",
+        );
+        return;
+    }
 
-    for spec in default_catalog() {
-        let Some(source_dir) = find_offline_source_dir(folder, spec) else {
-            continue;
-        };
-        match import_offline_profile(spec, &source_dir, &ctx.cache_dir) {
-            Ok(_) => {
-                ctx.download_errors.remove(spec.id);
-                imported_names.push(spec.display_name);
+    let import_id = ctx.alloc_job_id();
+    let cache_dir = ctx.cache_dir.clone();
+    let import_tx = ctx.import_tx.clone();
+    let active_dl_ids: HashSet<String> = ctx.active_downloads.keys().cloned().collect();
+
+    let spawn_res = thread::Builder::new()
+        .name("audex-offline-import".to_owned())
+        .spawn(move || {
+            let mut imported_profile_ids = Vec::new();
+            let mut imported_names = Vec::new();
+            let mut failed_profiles = Vec::new();
+
+            for spec in default_catalog() {
+                let Some(source_dir) = find_offline_source_dir(&folder, spec) else {
+                    continue;
+                };
+                if active_dl_ids.contains(spec.id) {
+                    failed_profiles.push((
+                        spec.id,
+                        format!(
+                            "{}: download is currently in progress; cancel it first",
+                            spec.display_name
+                        ),
+                    ));
+                    continue;
+                }
+                match import_offline_profile(spec, &source_dir, &cache_dir) {
+                    Ok(_) => {
+                        imported_profile_ids.push(spec.id);
+                        imported_names.push(spec.display_name);
+                    }
+                    Err(err) => {
+                        warn!(profile_id = spec.id, error = %err, "offline model import failed");
+                        failed_profiles.push((spec.id, format!("{}: {err}", spec.display_name)));
+                    }
+                }
             }
-            Err(err) => {
-                warn!(profile_id = spec.id, error = %err, "offline model import failed");
-                errors.push(format!("{}: {err}", spec.display_name));
+
+            if let Err(err) = import_tx.send(OfflineImportFinished {
+                import_id,
+                folder,
+                imported_profile_ids,
+                imported_names,
+                failed_profiles,
+            }) {
+                warn!(error = %err, "failed to deliver offline import result to coordinator");
             }
+        });
+
+    match spawn_res {
+        Ok(handle) => {
+            ctx.active_import = Some(ActiveOfflineImport {
+                id: import_id,
+                handle: Some(handle),
+            });
         }
+        Err(err) => {
+            warn!(error = %err, "failed to spawn offline import thread");
+            send_notification(
+                &ctx.ui_handle,
+                NotificationLevel::Error,
+                "Offline Import Failed",
+                format!("Could not start offline import worker: {err}"),
+            );
+        }
+    }
+}
+
+fn handle_offline_import_finished(finished: &OfflineImportFinished, ctx: &mut RuntimeContext) {
+    if ctx
+        .active_import
+        .as_ref()
+        .is_some_and(|active| active.id == finished.import_id)
+    {
+        join_active_import(ctx);
+    }
+
+    for profile_id in &finished.imported_profile_ids {
+        ctx.download_errors.remove(*profile_id);
+    }
+    for (profile_id, err_msg) in &finished.failed_profiles {
+        ctx.download_errors
+            .insert((*profile_id).to_owned(), err_msg.clone());
     }
 
     push_model_statuses(ctx);
 
-    if !imported_names.is_empty() {
-        send_notification(
-            &ctx.ui_handle,
+    let (level, title, body) = format_offline_import_notification(
+        &finished.folder,
+        &finished.imported_names,
+        &finished.failed_profiles,
+    );
+    send_notification(&ctx.ui_handle, level, title, body);
+}
+
+fn format_offline_import_notification(
+    folder: &Path,
+    imported_names: &[&str],
+    failed_profiles: &[(&str, String)],
+) -> (NotificationLevel, &'static str, String) {
+    let error_summary = failed_profiles
+        .iter()
+        .map(|(_, msg)| msg.as_str())
+        .collect::<Vec<_>>()
+        .join(" | ");
+
+    match (imported_names.is_empty(), failed_profiles.is_empty()) {
+        (false, true) => (
             NotificationLevel::Info,
             "Offline Models Imported",
             format!("Imported: {}.", imported_names.join(", ")),
-        );
-    } else if !errors.is_empty() {
-        send_notification(
-            &ctx.ui_handle,
+        ),
+        (false, false) => (
+            NotificationLevel::Warning,
+            "Offline Import Completed with Errors",
+            format!(
+                "Imported: {}. Failed: {error_summary}",
+                imported_names.join(", ")
+            ),
+        ),
+        (true, false) => (
             NotificationLevel::Error,
             "Offline Import Failed",
-            errors.join(" | "),
-        );
-    } else {
-        send_notification(
-            &ctx.ui_handle,
+            error_summary,
+        ),
+        (true, true) => (
             NotificationLevel::Warning,
             "No Matching Models Found",
             format!(
                 "No complete Audex model files were found in {}.",
                 folder.display()
             ),
-        );
+        ),
     }
 }
 
@@ -904,15 +1173,16 @@ fn find_offline_source_dir(root: &Path, spec: &ModelProfileSpec) -> Option<PathB
     nested_ok.then_some(nested)
 }
 
-fn handle_rebuild_cache(ctx: &mut RuntimeContext, coordinator: &mut DesktopCoordinator) {
-    for flag in ctx.active_downloads.values() {
-        flag.store(true, Ordering::Release);
-    }
-    if !matches!(
-        coordinator.state(),
-        ListeningState::Idle | ListeningState::Error { .. }
-    ) {
-        let _ = coordinator.stop_listening();
+fn handle_rebuild_cache(
+    ctx: &mut RuntimeContext,
+    coordinator: &mut DesktopCoordinator,
+    capture: &mut Option<DualWasapiCapture>,
+) {
+    cancel_and_join_all_downloads(ctx);
+    join_active_import(ctx);
+
+    if coordinator.state().is_active() {
+        stop_listening_and_notify(ctx, coordinator, capture);
     }
     ctx.vad_handle.unload_silero();
 
@@ -924,8 +1194,7 @@ fn handle_rebuild_cache(ctx: &mut RuntimeContext, coordinator: &mut DesktopCoord
                 &ctx.ui_handle,
                 NotificationLevel::Info,
                 "Model Cache Rebuilt",
-                "Cleared local model cache. Download or import models in Settings -> Models."
-                    .to_owned(),
+                "Cleared local model cache. Download or import models in Settings -> Models.",
             );
         }
         Err(err) => {
@@ -945,9 +1214,9 @@ fn shutdown_runtime(
     coordinator: &mut DesktopCoordinator,
     capture: &mut Option<DualWasapiCapture>,
 ) {
-    for flag in ctx.active_downloads.values() {
-        flag.store(true, Ordering::Release);
-    }
+    cancel_and_join_all_downloads(ctx);
+    join_active_import(ctx);
+
     if let Err(err) = coordinator.stop_listening() {
         warn!(error = %err, "error stopping listening coordinator during shutdown");
     }
@@ -955,50 +1224,61 @@ fn shutdown_runtime(
         cap.stop();
     }
     ctx.vad_handle.unload_silero();
-    let _ = ctx.ui_handle.quit();
+    if let Err(err) = ctx.ui_handle.quit() {
+        warn!(error = %err, "failed to send quit command to UI loop during shutdown");
+    }
 }
 
-fn push_live_audio_levels(
-    ui_handle: &UiHandle,
-    capture: Option<&DualWasapiCapture>,
-    recovery_status: &str,
-) {
+fn push_live_audio_levels(ctx: &mut RuntimeContext, capture: Option<&DualWasapiCapture>) {
     let levels = capture.map_or_else(LiveAudioLevels::default, DualWasapiCapture::live_levels);
+    let (me_fallback, remote_fallback) = if capture.is_some() {
+        ("Microphone Unavailable", "System Playback Unavailable")
+    } else {
+        ("Microphone (Idle)", "System Playback (Idle)")
+    };
     let snapshot = AudioLevelsSnapshot {
-        me_device_name: levels
-            .me_device
-            .unwrap_or_else(|| "Microphone Unavailable".to_owned()),
+        me_device_name: levels.me_device.unwrap_or_else(|| me_fallback.to_owned()),
         me_dbfs: levels.me_dbfs,
         remote_device_name: levels
             .remote_device
-            .unwrap_or_else(|| "System Playback Unavailable".to_owned()),
+            .unwrap_or_else(|| remote_fallback.to_owned()),
         remote_dbfs: levels.remote_dbfs,
-        recovery_status: recovery_status.to_owned(),
+        recovery_status: ctx.recovery_status.clone(),
     };
-    let _ = ui_handle.update_audio_levels(snapshot);
+
+    if ctx.last_audio_levels.as_ref() == Some(&snapshot) {
+        return;
+    }
+    ctx.last_audio_levels = Some(snapshot.clone());
+    if let Err(err) = ctx.ui_handle.update_audio_levels(snapshot) {
+        warn!(error = %err, "failed to send live audio levels to Settings UI");
+    }
 }
 
 fn push_model_statuses(ctx: &RuntimeContext) {
     let statuses =
         build_model_statuses(&ctx.cache_dir, &ctx.active_downloads, &ctx.download_errors);
-    let _ = ctx.ui_handle.update_model_statuses(statuses);
+    if let Err(err) = ctx.ui_handle.update_model_statuses(statuses) {
+        warn!(error = %err, "failed to update model statuses in Settings UI");
+    }
 }
 
 fn build_model_statuses(
     cache_dir: &Path,
-    active_downloads: &HashMap<String, Arc<AtomicBool>>,
+    active_downloads: &HashMap<String, ActiveDownload>,
     download_errors: &HashMap<String, String>,
 ) -> HashMap<String, ModelInstallStatus> {
     let mut map = HashMap::with_capacity(default_catalog().len());
     for spec in default_catalog() {
-        let status = if active_downloads.contains_key(spec.id) {
-            let total_bytes = spec
-                .files
-                .iter()
-                .map(|f| f.size_bytes)
-                .fold(0_u64, u64::saturating_add);
+        let status = if let Some(active) = active_downloads.get(spec.id) {
+            let live_total = active.total_bytes.load(Ordering::Relaxed);
+            let total_bytes = if live_total == 0 {
+                spec.total_size_bytes()
+            } else {
+                live_total
+            };
             ModelInstallStatus::Downloading {
-                bytes_downloaded: 0,
+                bytes_downloaded: active.bytes_downloaded.load(Ordering::Relaxed),
                 total_bytes,
             }
         } else if is_profile_installed(cache_dir, spec.id) {
@@ -1016,14 +1296,10 @@ fn build_model_statuses(
 fn sync_tray_mode(ui_handle: &UiHandle, coordinator: &DesktopCoordinator) {
     let state = coordinator.state().tray_state();
     let mode = coordinator.config().listening_mode;
-    let tooltip = format_tray_tooltip(state, &coordinator.config().active_model_profile);
-    let _ = ui_handle.update_tray_state(state, Some(mode), tooltip);
-}
-
-fn format_tray_tooltip(state: TrayState, active_profile_id: &str) -> String {
-    let model_name =
-        find_profile(active_profile_id).map_or(active_profile_id, |profile| profile.display_name);
-    format!("Audex \u{2014} {state} ({model_name})")
+    let tooltip = coordinator.tooltip();
+    if let Err(err) = ui_handle.update_tray_state(state, Some(mode), tooltip) {
+        warn!(error = %err, "failed to synchronize system tray state");
+    }
 }
 
 fn send_notification(
@@ -1032,11 +1308,13 @@ fn send_notification(
     title: impl Into<String>,
     body: impl Into<String>,
 ) {
-    let _ = ui_handle.show_notification(TrayNotification {
+    if let Err(err) = ui_handle.show_notification(TrayNotification {
         level,
         title: title.into(),
         body: body.into(),
-    });
+    }) {
+        warn!(error = %err, "failed to send tray notification");
+    }
 }
 
 fn resolve_user_documents_dir(fallback_root: &Path) -> PathBuf {
@@ -1049,4 +1327,101 @@ fn resolve_user_documents_dir(fallback_root: &Path) -> PathBuf {
         return base_dirs.home_dir().join("Documents");
     }
     fallback_root.join("Documents")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_model_statuses_preserves_live_download_progress_across_refreshes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let spec = find_profile("streaming-en").expect("streaming-en in catalog");
+        let mut active = HashMap::new();
+        active.insert(
+            spec.id.to_owned(),
+            ActiveDownload {
+                id: 1,
+                cancel: Arc::new(AtomicBool::new(false)),
+                handle: None,
+                bytes_downloaded: Arc::new(AtomicU64::new(12_345_678)),
+                total_bytes: Arc::new(AtomicU64::new(spec.total_size_bytes())),
+            },
+        );
+
+        let statuses = build_model_statuses(temp.path(), &active, &HashMap::new());
+        assert_eq!(
+            statuses.get(spec.id),
+            Some(&ModelInstallStatus::Downloading {
+                bytes_downloaded: 12_345_678,
+                total_bytes: spec.total_size_bytes(),
+            })
+        );
+    }
+
+    #[test]
+    fn offline_import_notification_reports_every_error_even_with_partial_success() {
+        let folder = Path::new(r"C:\OfflineModels");
+        let (level, title, body) = format_offline_import_notification(
+            folder,
+            &["Silero VAD v6.3 (VAD)"],
+            &[
+                (
+                    "streaming-en",
+                    "Streaming English: SHA-256 mismatch".to_owned(),
+                ),
+                ("moonshine-base-en", "Fast English: missing file".to_owned()),
+            ],
+        );
+        assert_eq!(level, NotificationLevel::Warning);
+        assert_eq!(title, "Offline Import Completed with Errors");
+        assert!(body.contains("Silero VAD v6.3 (VAD)"));
+        assert!(body.contains("Streaming English: SHA-256 mismatch"));
+        assert!(body.contains("Fast English: missing file"));
+    }
+
+    #[test]
+    fn push_live_audio_levels_skips_duplicate_snapshots_while_idle() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (ui_handle, loop_rx, _event_tx, _event_rx) = UiHandle::create_channels(16);
+        let (dl_tx, _dl_rx) = bounded(4);
+        let (import_tx, _import_rx) = bounded(4);
+        let mut ctx = RuntimeContext {
+            config_path: temp.path().join(CONFIG_FILE_NAME),
+            cache_dir: temp.path().to_path_buf(),
+            user_documents_dir: temp.path().join("Documents"),
+            ui_handle,
+            vad_handle: RuntimeVad::new(temp.path().to_path_buf()),
+            autostart: None,
+            downloader: ModelDownloader::default(),
+            next_job_id: 0,
+            active_downloads: HashMap::new(),
+            download_errors: HashMap::new(),
+            dl_tx,
+            active_import: None,
+            import_tx,
+            start_instant: Instant::now(),
+            recovery_status: IDLE_RECOVERY_STATUS.to_owned(),
+            last_audio_levels: None,
+        };
+
+        // First call pushes the initial Idle snapshot.
+        push_live_audio_levels(&mut ctx, None);
+        let first = loop_rx
+            .take_latest_audio_levels()
+            .expect("initial idle snapshot sent");
+        assert_eq!(first.recovery_status, IDLE_RECOVERY_STATUS);
+
+        // Identical subsequent call must be deduplicated (zero UI wakeups).
+        push_live_audio_levels(&mut ctx, None);
+        assert!(loop_rx.take_latest_audio_levels().is_none());
+
+        // Changing recovery status pushes a new snapshot.
+        ctx.recovery_status = "Audio unavailable: no device".to_owned();
+        push_live_audio_levels(&mut ctx, None);
+        let updated = loop_rx
+            .take_latest_audio_levels()
+            .expect("changed snapshot sent");
+        assert_eq!(updated.recovery_status, "Audio unavailable: no device");
+    }
 }

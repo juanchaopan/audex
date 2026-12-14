@@ -260,7 +260,11 @@ fn rejects_conflicting_action_flags_and_invalid_dir_arguments() {
         vec!["--unknown-flag"],
         vec!["--config-dir"],
         vec!["--config-dir", ""],
+        vec!["--config-dir", "   "],
         vec!["--config-dir", "--smoke"],
+        vec!["--cache-dir"],
+        vec!["--cache-dir", ""],
+        vec!["--cache-dir", " \t "],
         vec!["--cache-dir", "--migrate"],
     ] {
         let output = audex_cmd()

@@ -9,13 +9,13 @@ use windows::Win32::Foundation::{
     LPARAM, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
-    REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
-    RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_EXPAND_SZ,
+    REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW,
+    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    HWND_BROADCAST, PostMessageW, RegisterWindowMessageW,
+    ASFW_ANY, AllowSetForegroundWindow, HWND_BROADCAST, PostMessageW, RegisterWindowMessageW,
 };
 use windows::core::PCWSTR;
 
@@ -119,6 +119,11 @@ pub fn broadcast_show_settings() -> Result<(), PortError> {
         ));
     }
 
+    // SAFETY: `AllowSetForegroundWindow(ASFW_ANY)` is a standard Win32 hint granting the already-
+    // running Audex process permission to bring its Settings window to the foreground; ignoring
+    // errors is safe because foreground handoff is best-effort.
+    let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+
     // SAFETY: `PostMessageW` with `HWND_BROADCAST` posts asynchronously to top-level windows
     // using the system-wide registered message ID `msg_id` with no pointer payloads.
     unsafe { PostMessageW(Some(HWND_BROADCAST), msg_id, WPARAM(0), LPARAM(0)) }.map_err(|err| {
@@ -150,6 +155,17 @@ impl Drop for OwnedRegKey {
             // SAFETY: `OwnedRegKey` exclusively owns the Registry handle opened/created by us.
             let _ = unsafe { RegCloseKey(self.0) };
         }
+    }
+}
+
+fn validate_string_reg_type(value_type: REG_VALUE_TYPE) -> Result<(), PortError> {
+    if value_type == REG_SZ || value_type == REG_EXPAND_SZ {
+        Ok(())
+    } else {
+        Err(PortError::System(format!(
+            "HKCU Run value has unsupported registry type {} (expected REG_SZ or REG_EXPAND_SZ)",
+            value_type.0
+        )))
     }
 }
 
@@ -237,6 +253,7 @@ impl WindowsAutostartManager {
         if size_status != ERROR_SUCCESS {
             return Err(format_win32_error("RegQueryValueExW(size)", size_status));
         }
+        validate_string_reg_type(value_type)?;
         if byte_len == 0 {
             return Ok(Some(String::new()));
         }
@@ -260,6 +277,7 @@ impl WindowsAutostartManager {
         if read_status != ERROR_SUCCESS {
             return Err(format_win32_error("RegQueryValueExW(read)", read_status));
         }
+        validate_string_reg_type(value_type)?;
 
         let used_bytes = usize::try_from(byte_len).unwrap_or(0).min(raw_bytes.len());
         let units: Vec<u16> = raw_bytes[..used_bytes]
@@ -461,5 +479,94 @@ mod tests {
 
         // Disabling again when already absent must be idempotent.
         manager.set_enabled(false).expect("idempotent disable");
+    }
+
+    #[test]
+    fn autostart_read_command_accepts_reg_expand_sz_and_rejects_non_string_types() {
+        use windows::Win32::System::Registry::REG_DWORD;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let subkey = format!(
+            "Software\\AudexUnitTests\\AutostartTypes_{}_{}",
+            std::process::id(),
+            nonce
+        );
+        let _cleanup_leaf = TestRegKeyCleanup {
+            subkey: subkey.clone(),
+        };
+        let _cleanup_parent = TestRegKeyCleanup {
+            subkey: "Software\\AudexUnitTests".to_owned(),
+        };
+
+        let subkey_wide = to_wide_null(&subkey);
+        let value_wide = to_wide_null("AudexTypeTest");
+        let mut raw_key = HKEY::default();
+        // SAFETY: Creates a throwaway unit-test key under `HKCU`.
+        let create_status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey_wide.as_ptr()),
+                Some(0),
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &raw mut raw_key,
+                None,
+            )
+        };
+        assert_eq!(create_status, ERROR_SUCCESS);
+        let key = OwnedRegKey(raw_key);
+
+        let manager = WindowsAutostartManager::with_custom_key(
+            &subkey,
+            "AudexTypeTest",
+            PathBuf::from(r"C:\Audex\audex.exe"),
+        );
+
+        // Write a REG_DWORD value and verify `read_command` rejects it with a clear error.
+        let dword_bytes = 42_u32.to_le_bytes();
+        // SAFETY: `key.0` is open with `KEY_SET_VALUE` and `dword_bytes` is a 4-byte REG_DWORD.
+        let set_dword = unsafe {
+            RegSetValueExW(
+                key.0,
+                PCWSTR(value_wide.as_ptr()),
+                Some(0),
+                REG_DWORD,
+                Some(&dword_bytes),
+            )
+        };
+        assert_eq!(set_dword, ERROR_SUCCESS);
+        let err = manager
+            .read_command()
+            .expect_err("REG_DWORD must be rejected");
+        assert!(
+            err.to_string().contains("REG_SZ"),
+            "expected clear REG_SZ error, got: {err}"
+        );
+
+        // Overwrite with a REG_EXPAND_SZ value and verify `read_command` accepts it.
+        let expand_wide = to_wide_null(r#""%ProgramFiles%\Audex\audex.exe""#);
+        let expand_bytes: Vec<u8> = expand_wide.into_iter().flat_map(u16::to_le_bytes).collect();
+        // SAFETY: `key.0` is open with `KEY_SET_VALUE` and `expand_bytes` is null-terminated UTF-16LE.
+        let set_expand = unsafe {
+            RegSetValueExW(
+                key.0,
+                PCWSTR(value_wide.as_ptr()),
+                Some(0),
+                REG_EXPAND_SZ,
+                Some(&expand_bytes),
+            )
+        };
+        assert_eq!(set_expand, ERROR_SUCCESS);
+        assert_eq!(
+            manager
+                .read_command()
+                .expect("REG_EXPAND_SZ accepted")
+                .as_deref(),
+            Some(r#""%ProgramFiles%\Audex\audex.exe""#)
+        );
     }
 }

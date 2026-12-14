@@ -54,7 +54,7 @@ fn parse_dir_arg(flag: &str, iter: &mut impl Iterator<Item = String>) -> Result<
     let value = iter
         .next()
         .with_context(|| format!("missing path argument after {flag}"))?;
-    if value.is_empty() || value.starts_with("--") {
+    if value.trim().is_empty() || value.starts_with("--") {
         bail!("invalid path argument for {flag}: '{value}'");
     }
     Ok(PathBuf::from(value))
@@ -478,9 +478,13 @@ mod tests {
         for args in [
             vec!["audex", "--config-dir"],
             vec!["audex", "--config-dir", ""],
+            vec!["audex", "--config-dir", "   "],
+            vec!["audex", "--config-dir", "\t \r\n"],
             vec!["audex", "--config-dir", "--smoke"],
             vec!["audex", "--cache-dir"],
             vec!["audex", "--cache-dir", ""],
+            vec!["audex", "--cache-dir", "   "],
+            vec!["audex", "--cache-dir", " \t "],
             vec!["audex", "--cache-dir", "--migrate"],
         ] {
             assert!(

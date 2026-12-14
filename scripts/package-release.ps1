@@ -35,9 +35,6 @@ try {
     $ortRuntimeDir = Join-Path $repoRoot 'target\ort-runtime'
     $fetchOrtScript = Join-Path $PSScriptRoot 'fetch-ort-directml.ps1'
     & $fetchOrtScript -OutputDir $ortRuntimeDir
-    if ($LASTEXITCODE -ne 0) {
-        throw 'Failed to fetch and verify ONNX Runtime DirectML DLLs.'
-    }
 
     $ortDllPath = Join-Path $ortRuntimeDir 'onnxruntime.dll'
     $directMlDllPath = Join-Path $ortRuntimeDir 'DirectML.dll'
