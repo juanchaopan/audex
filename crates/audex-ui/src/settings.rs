@@ -37,7 +37,7 @@ use windows::Win32::UI::Controls::{
     TBM_SETPOS, TBM_SETRANGE, TCIF_TEXT, TCITEMW, TCM_GETCURSEL, TCM_INSERTITEMW, TCN_SELCHANGE,
     TRACKBAR_CLASSW, WC_TABCONTROLW,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
 use windows::Win32::UI::Shell::{
     FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
     SIGDN_FILESYSPATH, ShellExecuteW,
@@ -257,9 +257,9 @@ pub struct CatalogRowView {
 }
 
 impl CatalogRowView {
-    /// Formats a compact single-line summary for the Win32 Models list box.
-    pub fn format_list_line(&self) -> String {
-        let status_tag = if self.is_active {
+    /// Returns the concise status badge text (without surrounding brackets) for this catalog row.
+    pub fn status_tag(&self) -> String {
+        if self.is_active {
             format!("Active \u{00b7} {}", self.status.display_label())
         } else if self.kind != ModelKind::Asr
             && matches!(self.status, ModelInstallStatus::Installed)
@@ -267,7 +267,11 @@ impl CatalogRowView {
             "Installed \u{00b7} Auto-used".to_owned()
         } else {
             self.status.display_label()
-        };
+        }
+    }
+
+    /// Formats a compact single-line summary for the Win32 Models list box.
+    pub fn format_list_line(&self) -> String {
         format!(
             "{} | {} | {} | {} | {:.1} MB | {} | [{}]",
             self.display_name,
@@ -276,7 +280,7 @@ impl CatalogRowView {
             self.languages,
             self.disk_size_mb,
             self.license,
-            status_tag
+            self.status_tag()
         )
     }
 }
@@ -504,13 +508,15 @@ impl SettingsFormState {
     /// Returns the selected catalog profile ID if and only if it is an installed, non-active ASR
     /// profile eligible for `Set Active`.
     pub fn selected_activatable_asr_profile(&self) -> Option<&'static str> {
-        let rows = self.catalog_rows();
-        let row = rows.get(self.selected_catalog_index)?;
-        if row.kind == ModelKind::Asr
-            && matches!(row.status, ModelInstallStatus::Installed)
-            && !row.is_active
+        let spec = default_catalog().get(self.selected_catalog_index)?;
+        if spec.kind == ModelKind::Asr
+            && spec.id != self.active_model_profile
+            && matches!(
+                self.model_statuses.get(spec.id),
+                Some(ModelInstallStatus::Installed)
+            )
         {
-            Some(row.id)
+            Some(spec.id)
         } else {
             None
         }
@@ -521,8 +527,6 @@ impl SettingsFormState {
     pub fn models_selection_view(&self) -> ModelsSelectionView {
         let rows = self.catalog_rows();
         let selected = rows.get(self.selected_catalog_index);
-        let is_asr = selected.is_some_and(|r| r.kind == ModelKind::Asr);
-        let is_active = selected.is_some_and(|r| r.is_active);
         let is_downloading =
             selected.is_some_and(|r| matches!(r.status, ModelInstallStatus::Downloading { .. }));
         let is_installed =
@@ -560,7 +564,7 @@ impl SettingsFormState {
         };
 
         ModelsSelectionView {
-            can_set_active: is_asr && is_installed && !is_active,
+            can_set_active: self.selected_activatable_asr_profile().is_some(),
             download_button,
             can_cancel: is_downloading,
             can_delete: is_installed,
@@ -1977,11 +1981,10 @@ fn refresh_models_list_and_selection(ctx_rc: &Rc<RefCell<SettingsWindowContext>>
             return;
         };
         let rows = ctx.state.catalog_rows();
-        let vad_state = match ctx.state.model_statuses.get(SILERO_VAD_PROFILE_ID) {
-            Some(ModelInstallStatus::Installed) => "Installed \u{00b7} Auto-used".to_owned(),
-            Some(status) => status.display_label(),
-            None => "Not installed".to_owned(),
-        };
+        let vad_state = rows
+            .iter()
+            .find(|row| row.id == SILERO_VAD_PROFILE_ID)
+            .map_or_else(|| "Not installed".to_owned(), CatalogRowView::status_tag);
         let list_lines: Vec<String> = rows.iter().map(CatalogRowView::format_list_line).collect();
         let sel = ctx
             .state
@@ -2014,6 +2017,18 @@ fn refresh_models_list_and_selection(ctx_rc: &Rc<RefCell<SettingsWindowContext>>
     refresh_models_selection_ui(ctx_rc);
 }
 
+fn set_button_enabled_preserving_focus(ctrl: HWND, enabled: bool, fallback: HWND) {
+    // SAFETY: `ctrl` and `fallback` are valid child controls owned by `Win32SettingsWindow` on the
+    // UI thread, and no `RefCell` borrow is held. Moving focus to `fallback` before disabling a
+    // focused button prevents Win32 keyboard navigation (`Tab`/`Esc`) from stalling.
+    unsafe {
+        if !enabled && GetFocus() == ctrl {
+            let _ = SetFocus(Some(fallback));
+        }
+        let _ = EnableWindow(ctrl, enabled);
+    }
+}
+
 fn refresh_models_selection_ui(ctx_rc: &Rc<RefCell<SettingsWindowContext>>) {
     let snapshot = {
         let Ok(ctx) = ctx_rc.try_borrow() else {
@@ -2026,15 +2041,29 @@ fn refresh_models_selection_ui(ctx_rc: &Rc<RefCell<SettingsWindowContext>>) {
     set_window_text(controls.model_download_btn, view.download_button.label());
     set_window_text(controls.download_status, &view.status_text);
 
-    // SAFETY: Action buttons and `download_progress` are valid child controls; no `RefCell` borrow held.
+    set_button_enabled_preserving_focus(
+        controls.model_set_active_btn,
+        view.can_set_active,
+        controls.model_list,
+    );
+    set_button_enabled_preserving_focus(
+        controls.model_download_btn,
+        view.download_button.is_enabled(),
+        controls.model_list,
+    );
+    set_button_enabled_preserving_focus(
+        controls.model_cancel_btn,
+        view.can_cancel,
+        controls.model_list,
+    );
+    set_button_enabled_preserving_focus(
+        controls.model_delete_btn,
+        view.can_delete,
+        controls.model_list,
+    );
+
+    // SAFETY: `download_progress` is a valid `PROGRESS_CLASSW` child control; no `RefCell` borrow held.
     unsafe {
-        let _ = EnableWindow(controls.model_set_active_btn, view.can_set_active);
-        let _ = EnableWindow(
-            controls.model_download_btn,
-            view.download_button.is_enabled(),
-        );
-        let _ = EnableWindow(controls.model_cancel_btn, view.can_cancel);
-        let _ = EnableWindow(controls.model_delete_btn, view.can_delete);
         SendMessageW(
             controls.download_progress,
             PBM_SETPOS,

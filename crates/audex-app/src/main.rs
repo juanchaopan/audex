@@ -373,55 +373,83 @@ fn run_smoke(config_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn should_attach_parent_console(args: &[String], has_stdout: bool, has_stderr: bool) -> bool {
-    if args.len() <= 1 || has_stdout || has_stderr {
-        return false;
+fn should_attach_parent_console(
+    action: Option<CliAction>,
+    has_stdout: bool,
+    has_stderr: bool,
+) -> bool {
+    match action {
+        Some(CliAction::Run | CliAction::InferenceWorker) => false,
+        Some(
+            CliAction::Version | CliAction::Migrate | CliAction::RebuildCache | CliAction::Smoke,
+        )
+        | None => !(has_stdout && has_stderr),
     }
-    !args.iter().skip(1).any(|arg| arg == "--inference-worker")
 }
 
 #[cfg(all(windows, not(test)))]
-fn has_valid_std_handle(kind: windows::Win32::System::Console::STD_HANDLE) -> bool {
+fn has_valid_std_handle(handle: windows::Win32::Foundation::HANDLE) -> bool {
+    use windows::Win32::Foundation::{GetLastError, NO_ERROR, SetLastError};
     use windows::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
-    use windows::Win32::System::Console::GetStdHandle;
 
-    // SAFETY: `GetStdHandle` queries a process-owned standard handle slot without taking
-    // ownership or altering handle lifetime.
-    let Ok(handle) = (unsafe { GetStdHandle(kind) }) else {
-        return false;
-    };
     if handle.is_invalid() {
         return false;
     }
-    // SAFETY: `handle` is validated non-null and not `INVALID_HANDLE_VALUE`; `GetFileType`
-    // only queries the kernel object type and does not close or mutate the handle.
-    let file_type = unsafe { GetFileType(handle) };
-    file_type != FILE_TYPE_UNKNOWN
+    // SAFETY: `SetLastError(NO_ERROR)` clears the thread-local error slot before calling
+    // `GetFileType` on a non-null, non-`INVALID_HANDLE_VALUE` handle so valid unknown-type
+    // handles (`FILE_TYPE_UNKNOWN` with `NO_ERROR`) are distinguished from invalid handles.
+    // `GetFileType` only queries the kernel object type and does not close or mutate `handle`.
+    unsafe {
+        SetLastError(NO_ERROR);
+        let file_type = GetFileType(handle);
+        file_type != FILE_TYPE_UNKNOWN || GetLastError() == NO_ERROR
+    }
 }
 
 #[cfg(all(windows, not(test)))]
-fn maybe_attach_parent_console(args: &[String]) {
+fn maybe_attach_parent_console(action: Option<CliAction>) {
     use windows::Win32::System::Console::{
-        ATTACH_PARENT_PROCESS, AttachConsole, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+        SetStdHandle,
     };
 
-    let has_stdout = has_valid_std_handle(STD_OUTPUT_HANDLE);
-    let has_stderr = has_valid_std_handle(STD_ERROR_HANDLE);
-    if should_attach_parent_console(args, has_stdout, has_stderr) {
-        // SAFETY: `ATTACH_PARENT_PROCESS` attaches this GUI-subsystem process to its parent
-        // console when invoked interactively with CLI flags; failure is ignored when no parent
-        // console exists (for example, launches from Windows Run).
-        let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    // SAFETY: `GetStdHandle` queries process-owned standard handle slots without taking
+    // ownership or altering handle lifetimes.
+    let saved_out = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) }.ok();
+    // SAFETY: `GetStdHandle` queries process-owned standard handle slots without taking
+    // ownership or altering handle lifetimes.
+    let saved_err = unsafe { GetStdHandle(STD_ERROR_HANDLE) }.ok();
+    let has_stdout = saved_out.is_some_and(has_valid_std_handle);
+    let has_stderr = saved_err.is_some_and(has_valid_std_handle);
+
+    if !should_attach_parent_console(action, has_stdout, has_stderr) {
+        return;
+    }
+
+    // SAFETY: `ATTACH_PARENT_PROCESS` attaches this GUI-subsystem process to its parent console
+    // when invoked interactively with an explicit CLI action (or invalid CLI arguments). Any
+    // previously valid redirected stdout/stderr handle is immediately restored via `SetStdHandle`
+    // so asymmetric redirection (`> out.log` or `2> err.log`) stays intact.
+    unsafe {
+        if AttachConsole(ATTACH_PARENT_PROCESS).is_ok() {
+            if let Some(handle) = saved_out.filter(|_| has_stdout) {
+                let _ = SetStdHandle(STD_OUTPUT_HANDLE, handle);
+            }
+            if let Some(handle) = saved_err.filter(|_| has_stderr) {
+                let _ = SetStdHandle(STD_ERROR_HANDLE, handle);
+            }
+        }
     }
 }
 
 #[cfg(not(all(windows, not(test))))]
-fn maybe_attach_parent_console(_args: &[String]) {}
+fn maybe_attach_parent_console(_action: Option<CliAction>) {}
 
 fn main() -> Result<()> {
     let raw_args: Vec<String> = std::env::args().collect();
-    maybe_attach_parent_console(&raw_args);
-    let opts = parse_args(raw_args)?;
+    let parsed = parse_args(raw_args);
+    maybe_attach_parent_console(parsed.as_ref().ok().map(|opts| opts.action));
+    let opts = parsed?;
 
     if opts.action == CliAction::Version {
         println!("audex {}", env!("CARGO_PKG_VERSION"));
@@ -570,61 +598,81 @@ mod tests {
         );
     }
 
-    #[test]
-    fn should_attach_parent_console_is_false_for_default_tray_launch() {
-        assert!(!should_attach_parent_console(&[], false, false));
-        let default_launch = to_args(&["audex.exe"]);
+    fn assert_never_attaches_for_all_stdio_states(action: CliAction) {
         for (has_stdout, has_stderr) in [(false, false), (true, false), (false, true), (true, true)]
         {
-            assert!(!should_attach_parent_console(
-                &default_launch,
-                has_stdout,
-                has_stderr
-            ));
+            assert!(
+                !should_attach_parent_console(Some(action), has_stdout, has_stderr),
+                "action {action:?} must never attach console for stdio=({has_stdout}, {has_stderr})"
+            );
+        }
+    }
+
+    #[test]
+    fn should_attach_parent_console_is_false_for_resident_tray_launches() {
+        for raw_args in [
+            to_args(&["audex.exe"]),
+            to_args(&["audex.exe", "--config-dir", r"D:\Portable\Config"]),
+            to_args(&[
+                "audex.exe",
+                "--config-dir",
+                r"D:\Portable\Config",
+                "--cache-dir",
+                r"D:\Portable\Models",
+            ]),
+        ] {
+            let action = parse_args(raw_args).expect("resident launch args").action;
+            assert_eq!(action, CliAction::Run);
+            assert_never_attaches_for_all_stdio_states(action);
         }
     }
 
     #[test]
     fn should_attach_parent_console_is_false_for_inference_worker() {
-        let worker = to_args(&["audex.exe", "--inference-worker"]);
-        let worker_with_dir = to_args(&[
-            "audex.exe",
-            "--config-dir",
-            "C:\\Audex",
-            "--inference-worker",
-        ]);
-        for args in [&worker, &worker_with_dir] {
-            assert!(!should_attach_parent_console(args, false, false));
-            assert!(!should_attach_parent_console(args, true, true));
+        for raw_args in [
+            to_args(&["audex.exe", "--inference-worker"]),
+            to_args(&[
+                "audex.exe",
+                "--config-dir",
+                r"C:\Audex",
+                "--inference-worker",
+            ]),
+        ] {
+            let action = parse_args(raw_args).expect("worker args").action;
+            assert_eq!(action, CliAction::InferenceWorker);
+            assert_never_attaches_for_all_stdio_states(action);
         }
     }
 
     #[test]
-    fn should_attach_parent_console_is_false_when_stdio_is_already_redirected() {
-        for args in [
-            to_args(&["audex.exe", "--version"]),
-            to_args(&["audex.exe", "--smoke"]),
-            to_args(&["audex.exe", "--migrate"]),
-            to_args(&["audex.exe", "--unknown-flag"]),
-        ] {
-            assert!(!should_attach_parent_console(&args, true, false));
-            assert!(!should_attach_parent_console(&args, false, true));
-            assert!(!should_attach_parent_console(&args, true, true));
-        }
-    }
+    fn should_attach_parent_console_handles_explicit_cli_actions_and_parse_errors() {
+        let actions = [
+            Some(CliAction::Version),
+            Some(CliAction::Migrate),
+            Some(CliAction::RebuildCache),
+            Some(CliAction::Smoke),
+            None, // Invalid CLI arguments / parse error
+        ];
+        assert!(parse_args(to_args(&["audex.exe", "--unknown-flag"])).is_err());
 
-    #[test]
-    fn should_attach_parent_console_is_true_for_interactive_cli_flags() {
-        for args in [
-            to_args(&["audex.exe", "--version"]),
-            to_args(&["audex.exe", "--migrate"]),
-            to_args(&["audex.exe", "--rebuild-cache"]),
-            to_args(&["audex.exe", "--smoke"]),
-            to_args(&["audex.exe", "--unknown-flag"]),
-        ] {
+        for action in actions {
+            // Neither or only one stream redirected -> attach (preserving any redirected stream).
             assert!(
-                should_attach_parent_console(&args, false, false),
-                "expected console attach for interactive CLI args {args:?}"
+                should_attach_parent_console(action, false, false),
+                "expected attach for {action:?} with no redirected stdio"
+            );
+            assert!(
+                should_attach_parent_console(action, true, false),
+                "expected attach for {action:?} with stdout-only redirection"
+            );
+            assert!(
+                should_attach_parent_console(action, false, true),
+                "expected attach for {action:?} with stderr-only redirection"
+            );
+            // Both stdout and stderr already redirected -> do not touch console attachment.
+            assert!(
+                !should_attach_parent_console(action, true, true),
+                "expected no attach for {action:?} when both stdout and stderr are redirected"
             );
         }
     }

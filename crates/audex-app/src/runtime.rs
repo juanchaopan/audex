@@ -15,9 +15,8 @@ use anyhow::{Context, Result};
 use audex_audio::{DualWasapiCapture, LiveAudioLevels};
 use audex_core::cache::rebuild_model_cache;
 use audex_core::catalog::{
-    ModelProfileSpec, OVERLAP_SEPARATION_PROFILE_ID, REMOTE_DIARIZATION_PROFILE_ID,
-    SILERO_VAD_PROFILE_ID, default_catalog, find_profile, is_valid_asr_profile,
-    required_profiles_for_mode,
+    ModelKind, ModelProfileSpec, OVERLAP_SEPARATION_PROFILE_ID, REMOTE_DIARIZATION_PROFILE_ID,
+    SILERO_VAD_PROFILE_ID, default_catalog, find_profile, required_profiles_for_mode,
 };
 use audex_core::config::{AppConfig, CONFIG_FILE_NAME, ListeningMode};
 use audex_core::migrations::MigrationRunner;
@@ -29,7 +28,7 @@ use audex_core::ports::{
 use audex_inference::vad::RuntimeVad;
 use audex_inference::{
     ChildWorkerBackend, DownloadError, ModelDownloader, WorkerLaunchSpec, delete_installed_profile,
-    import_offline_profile, is_profile_installed,
+    import_offline_profile, is_profile_installed, is_profile_spec_installed,
 };
 use audex_ui::{
     AudioLevelsSnapshot, DesktopUiConfig, ModelInstallStatus, UiCommand, UiEvent, UiHandle,
@@ -516,7 +515,15 @@ fn handle_ui_event(
             updated.listening_mode = mode;
             apply_and_persist_config(updated, false, ctx, coordinator, capture);
         }
-        UiEvent::SaveConfig(new_cfg) => {
+        UiEvent::SaveConfig(mut new_cfg) => {
+            // `Set Active` is the sole UI action that changes the active ASR profile; preserve
+            // the live profile/tier so a Save queued before the UI drains
+            // `UpdateActiveModelProfile` can never revert a just-activated model.
+            let current = coordinator.config();
+            current
+                .active_model_profile
+                .clone_into(&mut new_cfg.active_model_profile);
+            new_cfg.model_tier = current.model_tier;
             apply_and_persist_config(new_cfg, true, ctx, coordinator, capture);
         }
         UiEvent::DownloadModel(profile_id) => {
@@ -748,41 +755,47 @@ fn handle_set_active_model(
     coordinator: &mut DesktopCoordinator,
     capture: &mut Option<DualWasapiCapture>,
 ) {
-    if !is_valid_asr_profile(&profile_id) {
-        let body = find_profile(&profile_id).map_or_else(
-            || format!("Unknown speech recognition model profile '{profile_id}'."),
-            |spec| {
+    let spec = match find_profile(&profile_id) {
+        Some(spec) if spec.kind == ModelKind::Asr => spec,
+        Some(spec) => {
+            send_notification(
+                &ctx.ui_handle,
+                NotificationLevel::Error,
+                "Cannot Set Active Model",
                 format!(
                     "{} cannot be selected as the active speech recognition model.",
                     spec.display_name
-                )
-            },
-        );
-        send_notification(
-            &ctx.ui_handle,
-            NotificationLevel::Error,
-            "Cannot Set Active Model",
-            body,
-        );
-        return;
-    }
+                ),
+            );
+            return;
+        }
+        None => {
+            send_notification(
+                &ctx.ui_handle,
+                NotificationLevel::Error,
+                "Cannot Set Active Model",
+                format!("Unknown speech recognition model profile '{profile_id}'."),
+            );
+            return;
+        }
+    };
 
-    let is_downloading = ctx.active_downloads.contains_key(&profile_id);
-    if is_downloading || !is_profile_installed(&ctx.cache_dir, &profile_id) {
-        let display_name =
-            find_profile(&profile_id).map_or(profile_id.as_str(), |spec| spec.display_name);
+    let is_downloading = ctx.active_downloads.contains_key(spec.id);
+    if is_downloading || !is_profile_spec_installed(&ctx.cache_dir, spec) {
         let (title, body) = if is_downloading {
             (
                 "Model Download In Progress",
                 format!(
-                    "{display_name} is currently downloading. Wait for it to finish before setting it active."
+                    "{} is currently downloading. Wait for it to finish before setting it active.",
+                    spec.display_name
                 ),
             )
         } else {
             (
                 "Model Not Installed",
                 format!(
-                    "{display_name} is not installed on disk. Download or import it in Settings -> Models first."
+                    "{} is not installed on disk. Download or import it in Settings -> Models first.",
+                    spec.display_name
                 ),
             )
         };
@@ -803,17 +816,20 @@ fn handle_set_active_model(
     }
 
     if !validate_and_persist_config(&updated, ctx) {
+        push_model_statuses(ctx);
         return;
     }
 
-    apply_live_config_to_coordinator(&updated, ctx, coordinator, capture);
-
+    // Notify Settings UI immediately after persistence succeeds (before potentially blocking on
+    // worker reload) so the active profile state stays synchronized.
     if let Err(err) = ctx
         .ui_handle
         .update_active_model_profile(&updated.active_model_profile)
     {
         warn!(error = %err, "failed to sync active model profile to Settings UI");
     }
+
+    apply_live_config_to_coordinator(&updated, ctx, coordinator, capture);
     sync_tray_mode(&ctx.ui_handle, coordinator);
 }
 
@@ -1715,7 +1731,65 @@ mod tests {
             harness.coordinator.config().model_tier,
             ModelTier::UltraLight
         );
-        assert_rejected_set_active(&commands, false, "unwritable config.toml");
+        assert_rejected_set_active(&commands, true, "unwritable config.toml");
+    }
+
+    #[test]
+    fn save_config_with_stale_profile_preserves_just_activated_model_and_saves_other_fields() {
+        let mut harness = TestRuntimeHarness::new(AppConfig::default());
+        install_stub_profile(&harness.ctx.cache_dir, "streaming-en");
+        install_stub_profile(&harness.ctx.cache_dir, "parakeet-tdt-0.6b-v3-int8");
+
+        // 1. User clicks Set Active for `streaming-en`.
+        let _ = harness.send_set_active("streaming-en");
+        harness.assert_persisted_and_live_profile("streaming-en", ModelTier::UltraLight);
+
+        // 2. Before UI drains `UpdateActiveModelProfile`, user clicks Save carrying stale
+        //    `active_model_profile = "streaming-bilingual-zh-en"` and an updated `subtitle_font_size`.
+        let stale_save = AppConfig {
+            active_model_profile: DEFAULT_ASR_PROFILE_ID.to_owned(),
+            model_tier: ModelTier::UltraLight,
+            subtitle_font_size: 26,
+            ..AppConfig::default()
+        };
+        handle_ui_event(
+            UiEvent::SaveConfig(stale_save),
+            &mut harness.ctx,
+            &mut harness.coordinator,
+            &mut harness.capture,
+        );
+        let commands = harness.drain_commands();
+
+        harness.assert_persisted_and_live_profile("streaming-en", ModelTier::UltraLight);
+        let persisted =
+            AppConfig::load_from_file(&harness.ctx.config_path).expect("reload config.toml");
+        assert_eq!(persisted.subtitle_font_size, 26);
+        assert_eq!(harness.coordinator.config().subtitle_font_size, 26);
+        assert!(commands.iter().any(|cmd| matches!(
+            cmd,
+            UiCommand::UpdateConfig(cfg)
+                if cfg.active_model_profile == "streaming-en" && cfg.subtitle_font_size == 26
+        )));
+
+        // 3. Also verify a cross-tier switch (`Balanced`) preserves both profile and `model_tier`.
+        let _ = harness.send_set_active("parakeet-tdt-0.6b-v3-int8");
+        let stale_tier_save = AppConfig {
+            active_model_profile: DEFAULT_ASR_PROFILE_ID.to_owned(),
+            model_tier: ModelTier::UltraLight,
+            subtitle_font_size: 28,
+            ..AppConfig::default()
+        };
+        handle_ui_event(
+            UiEvent::SaveConfig(stale_tier_save),
+            &mut harness.ctx,
+            &mut harness.coordinator,
+            &mut harness.capture,
+        );
+        let _ = harness.drain_commands();
+        harness.assert_persisted_and_live_profile("parakeet-tdt-0.6b-v3-int8", ModelTier::Balanced);
+        let persisted =
+            AppConfig::load_from_file(&harness.ctx.config_path).expect("reload config.toml");
+        assert_eq!(persisted.subtitle_font_size, 28);
     }
 
     #[test]
