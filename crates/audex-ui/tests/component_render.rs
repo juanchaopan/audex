@@ -3,9 +3,8 @@
 use std::fs;
 use std::path::PathBuf;
 
-use audex_ui::{UiError, render_subtitle_surface_png};
+use audex_ui::{PNG_MAGIC, UiError, decode_png_rgba, render_subtitle_surface_png};
 
-const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'];
 const BANNER_TEXT: &str = "Audex \u{2014} Ready";
 const BANNER_WIDTH: u32 = 480;
 const BANNER_HEIGHT: u32 = 96;
@@ -43,18 +42,43 @@ fn skeleton_overlay_matches_pixel_baseline() {
         )
     });
 
-    if actual_png != expected_png {
-        let first_diff = actual_png
+    let (actual_w, actual_h, actual_rgba) =
+        decode_png_rgba(&actual_png).expect("decode rendered PNG");
+    let (expected_w, expected_h, expected_rgba) =
+        decode_png_rgba(&expected_png).expect("decode baseline PNG");
+
+    assert_eq!(
+        (actual_w, actual_h),
+        (expected_w, expected_h),
+        "screenshot dimensions mismatch for {} (expected {expected_w}x{expected_h}, got {actual_w}x{actual_h})",
+        path.display()
+    );
+    assert_eq!((actual_w, actual_h), (BANNER_WIDTH, BANNER_HEIGHT));
+
+    if actual_rgba != expected_rgba {
+        let first_diff_pixel = actual_rgba
+            .as_chunks::<4>()
+            .0
             .iter()
-            .zip(expected_png.iter())
+            .zip(expected_rgba.as_chunks::<4>().0.iter())
             .position(|(a, b)| a != b);
+        let details = first_diff_pixel.map_or_else(
+            || "buffer length mismatch".to_owned(),
+            |idx| {
+                let x = idx % (actual_w as usize);
+                let y = idx / (actual_w as usize);
+                let off = idx * 4;
+                format!(
+                    "first differing pixel ({x}, {y}): expected {:?}, got {:?}",
+                    &expected_rgba[off..off + 4],
+                    &actual_rgba[off..off + 4]
+                )
+            },
+        );
         panic!(
-            "screenshot baseline mismatch for {} (expected {} bytes, got {} bytes, first differing byte: {:?}). \
+            "screenshot pixel baseline mismatch for {} ({details}). \
              If the visual change is intentional, re-run with UPDATE_SCREENSHOTS=1.",
-            path.display(),
-            expected_png.len(),
-            actual_png.len(),
-            first_diff
+            path.display()
         );
     }
 }
@@ -65,7 +89,16 @@ fn warp_rendering_is_deterministic_and_validates_dimensions() {
         .expect("first render");
     let second = render_subtitle_surface_png(BANNER_TEXT, BANNER_WIDTH, BANNER_HEIGHT)
         .expect("second render");
-    assert_eq!(first, second);
+
+    let decoded_first = decode_png_rgba(&first).expect("decode first");
+    let decoded_second = decode_png_rgba(&second).expect("decode second");
+    assert_eq!(decoded_first, decoded_second);
+    assert_eq!(decoded_first.0, BANNER_WIDTH);
+    assert_eq!(decoded_first.1, BANNER_HEIGHT);
+    assert_eq!(
+        decoded_first.2.len(),
+        (BANNER_WIDTH * BANNER_HEIGHT * 4) as usize
+    );
 
     assert!(matches!(
         render_subtitle_surface_png(BANNER_TEXT, 0, BANNER_HEIGHT),
@@ -75,4 +108,9 @@ fn warp_rendering_is_deterministic_and_validates_dimensions() {
         render_subtitle_surface_png(BANNER_TEXT, BANNER_WIDTH, 0),
         Err(UiError::InvalidDimensions { height: 0, .. })
     ));
+    assert!(matches!(
+        decode_png_rgba(b"not a valid png"),
+        Err(UiError::Windows { .. })
+    ));
+    assert!(matches!(decode_png_rgba(b""), Err(UiError::StreamOverflow)));
 }

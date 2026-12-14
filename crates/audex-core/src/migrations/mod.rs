@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::config::ConfigError;
+use crate::fs_util::write_file_atomic;
 
 /// Filename recording applied migrations and their SHA-256 checksums.
 pub const SCHEMA_STATE_FILE_NAME: &str = "schema_state.toml";
@@ -234,25 +235,23 @@ pub fn load_schema_state(config_dir: &Path) -> Result<SchemaState, MigrationErro
 }
 
 fn load_state(state_path: &Path) -> Result<SchemaState, MigrationError> {
-    if !state_path.exists() {
-        return Ok(SchemaState::default());
-    }
-    let raw = fs::read_to_string(state_path).map_err(|source| MigrationError::Io {
-        path: state_path.to_path_buf(),
-        source,
-    })?;
+    let raw = match fs::read_to_string(state_path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SchemaState::default());
+        }
+        Err(source) => {
+            return Err(MigrationError::Io {
+                path: state_path.to_path_buf(),
+                source,
+            });
+        }
+    };
     Ok(toml::from_str(&raw)?)
 }
 
 fn save_state(state_path: &Path, state: &SchemaState) -> Result<(), MigrationError> {
     let serialized = toml::to_string_pretty(state)?;
-    let tmp_path = state_path.with_extension("toml.tmp");
-    fs::write(&tmp_path, serialized).map_err(|source| MigrationError::Io {
-        path: tmp_path.clone(),
-        source,
-    })?;
-    fs::rename(&tmp_path, state_path).map_err(|source| MigrationError::Io {
-        path: state_path.to_path_buf(),
-        source,
-    })
+    write_file_atomic(state_path, serialized.as_bytes())
+        .map_err(|(path, source)| MigrationError::Io { path, source })
 }

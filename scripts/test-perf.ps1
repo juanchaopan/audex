@@ -6,6 +6,46 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+if (-not ('AudexProcessMemory' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class AudexProcessMemory {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PROCESS_MEMORY_COUNTERS {
+        public uint cb;
+        public uint PageFaultCount;
+        public UIntPtr PeakWorkingSetSize;
+        public UIntPtr WorkingSetSize;
+        public UIntPtr QuotaPeakPagedPoolUsage;
+        public UIntPtr QuotaPagedPoolUsage;
+        public UIntPtr QuotaPeakNonPagedPoolUsage;
+        public UIntPtr QuotaNonPagedPoolUsage;
+        public UIntPtr PagefileUsage;
+        public UIntPtr PeakPagefileUsage;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool K32GetProcessMemoryInfo(
+        IntPtr hProcess,
+        out PROCESS_MEMORY_COUNTERS counters,
+        uint cb
+    );
+
+    public static long GetPeakWorkingSetBytes(IntPtr processHandle) {
+        var counters = new PROCESS_MEMORY_COUNTERS {
+            cb = (uint)Marshal.SizeOf(typeof(PROCESS_MEMORY_COUNTERS))
+        };
+        if (!K32GetProcessMemoryInfo(processHandle, out counters, counters.cb)) {
+            return 0;
+        }
+        return (long)counters.PeakWorkingSetSize.ToUInt64();
+    }
+}
+'@
+}
+
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $repoRoot
 try {
@@ -25,7 +65,7 @@ try {
     $tempProfile = Join-Path ([System.IO.Path]::GetTempPath()) ("audex-perf-" + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Force -Path $tempProfile | Out-Null
 
-    $elapsedMs = 0
+    $elapsedMs = 0.0
     $peakBytes = [int64]0
     try {
         $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -42,32 +82,22 @@ try {
             throw 'Failed to start audex.exe for smoke performance check.'
         }
 
-        while (-not $proc.HasExited) {
-            try {
-                $proc.Refresh()
-                if ($proc.PeakWorkingSet64 -gt $peakBytes) {
-                    $peakBytes = $proc.PeakWorkingSet64
-                }
-            } catch {
-                # Process may exit between checks.
-            }
-            Start-Sleep -Milliseconds 10
-        }
-        $proc.WaitForExit()
-        $sw.Stop()
-
         try {
-            $proc.Refresh()
-            if ($proc.PeakWorkingSet64 -gt $peakBytes) {
-                $peakBytes = $proc.PeakWorkingSet64
-            }
-        } catch {
-            # PeakWorkingSet64 already sampled or unavailable after exit.
+            $procHandle = $proc.Handle
+            $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+            $stderrTask = $proc.StandardError.ReadToEndAsync()
+
+            $proc.WaitForExit()
+            $sw.Stop()
+
+            $peakBytes = [AudexProcessMemory]::GetPeakWorkingSetBytes($procHandle)
+            $stdout = $stdoutTask.GetAwaiter().GetResult()
+            $stderr = $stderrTask.GetAwaiter().GetResult()
+            $exitCode = $proc.ExitCode
+        } finally {
+            $proc.Dispose()
         }
 
-        $stdout = $proc.StandardOutput.ReadToEnd()
-        $stderr = $proc.StandardError.ReadToEnd()
-        $exitCode = $proc.ExitCode
         $elapsedMs = [Math]::Round($sw.Elapsed.TotalMilliseconds, 2)
 
         if ($exitCode -ne 0) {
@@ -102,6 +132,9 @@ try {
 
     if ($elapsedMs -ge $maxElapsedMs) {
         throw "Smoke execution time ${elapsedMs} ms exceeded budget (< ${maxElapsedMs} ms)."
+    }
+    if ($peakBytes -le 0) {
+        throw 'Peak working set RAM measurement returned 0 bytes; refusing unverified memory check.'
     }
     if ($peakMb -gt $maxPeakMb) {
         throw "Peak working set ${peakMb} MB exceeded budget (<= ${maxPeakMb} MB)."

@@ -61,7 +61,7 @@ if ($effectiveLines.Count -eq 0) {
 $subject = $effectiveLines[0]
 $lastLine = $effectiveLines[$effectiveLines.Count - 1]
 
-if ($Mode -eq 'commit-msg' -and ($subject -match '^Merge ' -or $subject -match '^Revert "')) {
+if ($Mode -eq 'commit-msg' -and ($subject -cmatch '^Merge ' -or $subject -cmatch '^Revert "')) {
     exit 0
 }
 
@@ -76,18 +76,18 @@ $branchTypeMap = @{
     'maintenance' = 'chore'
 }
 
-if ($BranchName -match '^(feature|fix|refactor|maintenance)/(\d+)-[a-z0-9][a-z0-9._-]*$') {
+if ($BranchName -cmatch '^(feature|fix|refactor|maintenance)/(\d+)-[a-z0-9][a-z0-9._-]*$') {
     $branchType = $Matches[1]
     $issueNumber = $Matches[2]
     $expectedType = $branchTypeMap[$branchType]
     $subjectPattern = "^${expectedType}(\([a-z0-9._/-]+\))?!?: .+ \(#${issueNumber}\)$"
 
-    if ($subject -notmatch $subjectPattern) {
+    if ($subject -cnotmatch $subjectPattern) {
         Fail "On branch '$BranchName', first line must match '${expectedType}[(scope)]: <description> (#${issueNumber})'. Got: '$subject'"
     }
 
     if ($Mode -eq 'commit-msg') {
-        if ($lastLine -notmatch '^Step: (kickoff|architect|design|scaffold|implement)$') {
+        if ($lastLine -cnotmatch '^Step: (kickoff|architect|design|scaffold|implement)$') {
             Fail "On issue branch '$BranchName', last non-empty line must be 'Step: kickoff|architect|design|scaffold|implement'. Got: '$lastLine'"
         }
     }
@@ -95,24 +95,24 @@ if ($BranchName -match '^(feature|fix|refactor|maintenance)/(\d+)-[a-z0-9][a-z0-
     exit 0
 }
 
-if ($BranchName -match '^release/(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$') {
+if ($BranchName -cmatch '^release/(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$') {
     $releaseVersion = $Matches[1]
     $expectedSubject = "chore(release): $releaseVersion"
-    if ($subject -ne $expectedSubject) {
+    if ($subject -cne $expectedSubject) {
         Fail "On release branch '$BranchName', first line must be exactly '$expectedSubject'. Got: '$subject'"
     }
     exit 0
 }
 
-if ($BranchName -match '^renovate/') {
-    if ($subject -notmatch '^(fix|chore)\(deps\): .+$') {
+if ($BranchName -cmatch '^renovate/') {
+    if ($subject -cnotmatch '^(fix|chore)\(deps\): .+$') {
         Fail "On Renovate branch '$BranchName', first line must start with 'fix(deps): ' or 'chore(deps): '. Got: '$subject'"
     }
     exit 0
 }
 
-if ($BranchName -match '^scratch/') {
-    if ($subject -notmatch '^(feat|fix|refactor|chore|docs|test|style|perf|build|ci)(\([a-z0-9._/-]+\))?!?: .+$') {
+if ($BranchName -cmatch '^scratch/') {
+    if ($subject -cnotmatch '^(feat|fix|refactor|chore|docs|test|style|perf|build|ci)(\([a-z0-9._/-]+\))?!?: .+$') {
         Fail "On scratch branch '$BranchName', first line must follow Conventional Commits. Got: '$subject'"
     }
     exit 0

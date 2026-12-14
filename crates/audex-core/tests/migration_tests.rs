@@ -200,3 +200,22 @@ fn rejects_non_ascending_migration_versions() {
         MigrationError::InvalidMigrationOrder { version: 1 }
     ));
 }
+
+#[test]
+fn propagates_io_error_when_state_or_config_path_is_a_directory() {
+    let state_dir = tempfile::tempdir().expect("tempdir");
+    fs::create_dir(state_dir.path().join(SCHEMA_STATE_FILE_NAME)).expect("create dir at state");
+    let state_err = load_schema_state(state_dir.path())
+        .expect_err("directory at schema_state.toml must return I/O error");
+    assert!(matches!(state_err, MigrationError::Io { .. }));
+
+    let cfg_dir = tempfile::tempdir().expect("tempdir");
+    fs::create_dir(cfg_dir.path().join(CONFIG_FILE_NAME)).expect("create dir at config");
+    let cfg_err = MigrationRunner::default()
+        .migrate_up(cfg_dir.path())
+        .expect_err("directory at config.toml must fail migration");
+    assert!(matches!(
+        cfg_err,
+        MigrationError::Io { .. } | MigrationError::Config(_)
+    ));
+}

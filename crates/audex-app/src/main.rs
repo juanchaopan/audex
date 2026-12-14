@@ -9,12 +9,10 @@ use audex_core::config::{AppConfig, CONFIG_FILE_NAME};
 use audex_core::migrations::MigrationRunner;
 use audex_core::ports::run_pipeline_step;
 use audex_inference::StubSpeechRecognizer;
-use audex_ui::WarpSubtitleRenderer;
-use directories::ProjectDirs;
+use audex_ui::{PNG_MAGIC, WarpSubtitleRenderer};
+use directories::BaseDirs;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
-
-const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum CliAction {
@@ -33,50 +31,69 @@ struct CliOptions {
     cache_dir: Option<PathBuf>,
 }
 
+fn set_action(current: &mut Option<CliAction>, next: CliAction, flag: &str) -> Result<()> {
+    if current.is_some() {
+        bail!("conflicting action flag '{flag}': specify at most one action mode");
+    }
+    *current = Some(next);
+    Ok(())
+}
+
+fn parse_dir_arg(flag: &str, iter: &mut impl Iterator<Item = String>) -> Result<PathBuf> {
+    let value = iter
+        .next()
+        .with_context(|| format!("missing path argument after {flag}"))?;
+    if value.is_empty() || value.starts_with("--") {
+        bail!("invalid path argument for {flag}: '{value}'");
+    }
+    Ok(PathBuf::from(value))
+}
+
 fn parse_args<I>(args: I) -> Result<CliOptions>
 where
     I: IntoIterator<Item = String>,
 {
-    let mut opts = CliOptions::default();
+    let mut action: Option<CliAction> = None;
+    let mut config_dir: Option<PathBuf> = None;
+    let mut cache_dir: Option<PathBuf> = None;
     let mut iter = args.into_iter().skip(1);
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--version" => opts.action = CliAction::Version,
-            "--migrate" => opts.action = CliAction::Migrate,
-            "--rebuild-cache" => opts.action = CliAction::RebuildCache,
-            "--smoke" => opts.action = CliAction::Smoke,
-            "--config-dir" => {
-                let value = iter
-                    .next()
-                    .context("missing path argument after --config-dir")?;
-                opts.config_dir = Some(PathBuf::from(value));
+            "--version" => set_action(&mut action, CliAction::Version, "--version")?,
+            "--migrate" => set_action(&mut action, CliAction::Migrate, "--migrate")?,
+            "--rebuild-cache" => {
+                set_action(&mut action, CliAction::RebuildCache, "--rebuild-cache")?;
             }
-            "--cache-dir" => {
-                let value = iter
-                    .next()
-                    .context("missing path argument after --cache-dir")?;
-                opts.cache_dir = Some(PathBuf::from(value));
-            }
+            "--smoke" => set_action(&mut action, CliAction::Smoke, "--smoke")?,
+            "--config-dir" => config_dir = Some(parse_dir_arg("--config-dir", &mut iter)?),
+            "--cache-dir" => cache_dir = Some(parse_dir_arg("--cache-dir", &mut iter)?),
             other => bail!("unknown argument: {other}"),
         }
     }
 
-    Ok(opts)
+    Ok(CliOptions {
+        action: action.unwrap_or_default(),
+        config_dir,
+        cache_dir,
+    })
 }
 
 fn resolve_dirs(opts: &CliOptions) -> Result<(PathBuf, PathBuf)> {
-    let project_dirs = ProjectDirs::from("", "", "Audex")
-        .context("failed to resolve Windows application directories")?;
+    if let (Some(config_dir), Some(cache_dir)) = (&opts.config_dir, &opts.cache_dir) {
+        return Ok((config_dir.clone(), cache_dir.clone()));
+    }
+
+    let base_dirs = BaseDirs::new().context("failed to resolve Windows application directories")?;
 
     let config_dir = opts
         .config_dir
         .clone()
-        .unwrap_or_else(|| project_dirs.config_dir().to_path_buf());
+        .unwrap_or_else(|| base_dirs.config_dir().join("Audex"));
     let cache_dir = opts
         .cache_dir
         .clone()
-        .unwrap_or_else(|| project_dirs.cache_dir().join("models"));
+        .unwrap_or_else(|| base_dirs.cache_dir().join("Audex").join("models"));
 
     Ok((config_dir, cache_dir))
 }
@@ -94,9 +111,8 @@ fn run_smoke(config_dir: &Path) -> Result<()> {
         .migrate_up(config_dir)
         .context("startup migration failed during smoke check")?;
 
-    let config = AppConfig::load_from_file(&config_dir.join(CONFIG_FILE_NAME))
+    let _config = AppConfig::load_from_file(&config_dir.join(CONFIG_FILE_NAME))
         .context("config load failed during smoke check")?;
-    config.validate().context("config validation failed")?;
 
     let mut capture = StubAudioCapture::with_single_silent_frame("smoke-stub");
     let mut recognizer = StubSpeechRecognizer::default();
@@ -168,5 +184,65 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn to_args(slice: &[&str]) -> Vec<String> {
+        slice.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_args_rejects_conflicting_actions() {
+        let err = parse_args(to_args(&["audex", "--smoke", "--migrate"]))
+            .expect_err("must reject conflicting action flags");
+        assert!(err.to_string().contains("conflicting action flag"));
+    }
+
+    #[test]
+    fn parse_args_rejects_missing_empty_or_flag_dir_values() {
+        for args in [
+            vec!["audex", "--config-dir"],
+            vec!["audex", "--config-dir", ""],
+            vec!["audex", "--config-dir", "--smoke"],
+            vec!["audex", "--cache-dir"],
+            vec!["audex", "--cache-dir", ""],
+            vec!["audex", "--cache-dir", "--migrate"],
+        ] {
+            assert!(
+                parse_args(to_args(&args)).is_err(),
+                "expected failure for args {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_dirs_uses_architecture_defaults_and_explicit_overrides() {
+        let explicit = CliOptions {
+            action: CliAction::Run,
+            config_dir: Some(PathBuf::from("C:\\Custom\\Config")),
+            cache_dir: Some(PathBuf::from("C:\\Custom\\Models")),
+        };
+        let (cfg, cache) = resolve_dirs(&explicit).expect("explicit dirs");
+        assert_eq!(cfg, PathBuf::from("C:\\Custom\\Config"));
+        assert_eq!(cache, PathBuf::from("C:\\Custom\\Models"));
+
+        let defaults = CliOptions::default();
+        let (def_cfg, def_cache) = resolve_dirs(&defaults).expect("default dirs");
+        assert_eq!(def_cfg.file_name().and_then(|n| n.to_str()), Some("Audex"));
+        assert_eq!(
+            def_cache.file_name().and_then(|n| n.to_str()),
+            Some("models")
+        );
+        assert_eq!(
+            def_cache
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str()),
+            Some("Audex")
+        );
     }
 }

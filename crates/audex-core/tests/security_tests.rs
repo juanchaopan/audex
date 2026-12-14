@@ -64,6 +64,15 @@ fn reserved_windows_names_are_rejected_and_neutralized(#[case] reserved: &str) {
 #[case(
     "version = 1\nlistening_mode = \"voice_activated\"\nmodel_tier = \"balanced\"\noutput_dir = \"../escape\"\n"
 )]
+#[case(
+    "version = 1\nlistening_mode = \"voice_activated\"\nmodel_tier = \"balanced\"\noutput_dir = \"\\\\\\\\server\\\\share\\\\transcripts\"\n"
+)]
+#[case(
+    "version = 1\nlistening_mode = \"voice_activated\"\nmodel_tier = \"balanced\"\noutput_dir = \"\\\\\\\\?\\\\UNC\\\\server\\\\share\\\\transcripts\"\n"
+)]
+#[case(
+    "version = 1\nlistening_mode = \"voice_activated\"\nmodel_tier = \"balanced\"\noutput_dir = \"\\\\\\\\.\\\\PhysicalDrive0\"\n"
+)]
 fn malformed_config_returns_typed_error_without_panicking(#[case] raw_toml: &str) {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("config.toml");
@@ -88,7 +97,8 @@ fn storage_and_migrations_never_persist_raw_audio_files() {
         .migrate_up(&config_dir)
         .expect("migrate_up");
 
-    let summary = sanitize_filename_segment("Weekly Engineering Sync");
+    let summary = sanitize_filename_segment("Q4 planning... next steps");
+    assert!(!summary.contains(".."));
     let filename = format!("2026-12-14 09-00 {summary}.txt");
     let written = write_transcript_atomic(&output_dir, &filename, "Hello from Audex\n")
         .expect("write transcript");

@@ -20,11 +20,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Enforce human approval for medium and high risk PRs
+      - name: Evaluate PR risk tier
+        id: evaluate
         shell: pwsh
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           HEAD_REF: ${{ github.head_ref }}
@@ -33,21 +32,69 @@ jobs:
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
 
-          $tier = (& ./scripts/check-risk.ps1 `
-            -BaseRef $env:BASE_SHA `
-            -HeadRef $env:HEAD_SHA `
-            -BranchName $env:HEAD_REF `
-            -RulesRef "origin/$env:BASE_REF").Trim()
+          $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("audex-risk-gate-" + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+          try {
+            $riskScript = './scripts/check-risk.ps1'
 
-          if ($LASTEXITCODE -ne 0) {
-            throw 'check-risk.ps1 failed.'
+            $prevPref = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            & git cat-file -e "origin/$($env:BASE_REF):scripts/check-risk.ps1" 2>$null
+            $hasBaseScript = ($LASTEXITCODE -eq 0)
+            $ErrorActionPreference = $prevPref
+
+            if ($hasBaseScript) {
+              $scriptContent = (& git show "origin/$($env:BASE_REF):scripts/check-risk.ps1") -join "`n"
+              if ($LASTEXITCODE -ne 0) { throw 'Failed to load check-risk.ps1 from base branch.' }
+              $riskScript = Join-Path $tmpDir 'check-risk.ps1'
+              [System.IO.File]::WriteAllText($riskScript, $scriptContent + "`n")
+            }
+
+            $tier = (& $riskScript `
+              -BaseRef $env:BASE_SHA `
+              -HeadRef $env:HEAD_SHA `
+              -BranchName $env:HEAD_REF `
+              -RulesRef "origin/$env:BASE_REF").Trim()
+
+            if ($LASTEXITCODE -ne 0) {
+              throw 'check-risk.ps1 failed.'
+            }
+            if ($tier -notin @('risk:low', 'risk:medium', 'risk:high')) {
+              throw "Unexpected risk tier output: '$tier'"
+            }
+
+            Write-Host "Evaluated PR risk tier: $tier"
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "tier=$tier"
+          } finally {
+            if (Test-Path -LiteralPath $tmpDir) {
+              Remove-Item -LiteralPath $tmpDir -Recurse -Force
+            }
           }
 
-          Write-Host "Evaluated PR risk tier: $tier"
+      - name: Enforce human approval for medium and high risk PRs
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          RISK_TIER: ${{ steps.evaluate.outputs.tier }}
+          EVENT_ACTION: ${{ github.event.action }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $tier = $env:RISK_TIER
+          if ($tier -notin @('risk:low', 'risk:medium', 'risk:high')) {
+            throw "Invalid RISK_TIER output: '$tier'"
+          }
 
           if ($tier -eq 'risk:low') {
             Write-Host 'risk:low pull requests do not require human-reviewed label.'
             exit 0
+          }
+
+          if ($env:EVENT_ACTION -eq 'synchronize') {
+            [Console]::Error.WriteLine("risk-gate: FAIL: New commits were pushed to a '$tier' PR. Re-apply the 'human-reviewed' label after reviewing the updated diff.")
+            exit 1
           }
 
           $labels = @(& gh pr view $env:PR_NUMBER --json labels --jq '.labels[].name' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })

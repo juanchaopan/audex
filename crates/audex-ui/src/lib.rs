@@ -4,10 +4,8 @@
 //! subtitle renderer encoded to PNG via WIC for headless CI component testing and
 //! desktop smoke checks.
 
-use std::error::Error;
-use std::fmt;
-
 use audex_core::ports::{PortError, SubtitleRenderer};
+use thiserror::Error;
 use windows::Win32::Foundation::{HGLOBAL, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
@@ -26,8 +24,9 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
-    GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapCacheOnLoad,
-    WICBitmapEncoderNoCache,
+    GUID_WICPixelFormat32bppPBGRA, GUID_WICPixelFormat32bppRGBA, IWICImagingFactory,
+    WICBitmapCacheOnLoad, WICBitmapDitherTypeNone, WICBitmapEncoderNoCache,
+    WICBitmapPaletteTypeMedianCut, WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
 use windows::Win32::System::Com::{
@@ -36,45 +35,30 @@ use windows::Win32::System::Com::{
 };
 use windows::core::w;
 
+/// Standard 8-byte PNG file signature.
+pub const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'];
+
 /// Maximum permitted offscreen render dimension in pixels.
 pub const MAX_SURFACE_DIMENSION: u32 = 8192;
 
 /// Errors returned by Direct2D/DirectWrite/WIC rendering routines.
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum UiError {
     /// Width or height was zero or exceeded [`MAX_SURFACE_DIMENSION`].
+    #[error(
+        "invalid render surface dimensions {width}x{height} (expected 1..={MAX_SURFACE_DIMENSION})"
+    )]
     InvalidDimensions { width: u32, height: u32 },
     /// Underlying Windows COM / Direct2D / DirectWrite / WIC call failed.
+    #[error("{context}: {source}")]
     Windows {
         context: &'static str,
+        #[source]
         source: windows::core::Error,
     },
-    /// Stream size could not be represented in memory.
+    /// Stream or decoded pixel buffer size could not be represented in memory.
+    #[error("encoded PNG stream exceeded addressable buffer size")]
     StreamOverflow,
-}
-
-impl fmt::Display for UiError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidDimensions { width, height } => write!(
-                f,
-                "invalid render surface dimensions {width}x{height} (expected 1..={MAX_SURFACE_DIMENSION})"
-            ),
-            Self::Windows { context, source } => write!(f, "{context}: {source}"),
-            Self::StreamOverflow => {
-                write!(f, "encoded PNG stream exceeded addressable buffer size")
-            }
-        }
-    }
-}
-
-impl Error for UiError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Windows { source, .. } => Some(source),
-            Self::InvalidDimensions { .. } | Self::StreamOverflow => None,
-        }
-    }
 }
 
 fn win_err(context: &'static str) -> impl FnOnce(windows::core::Error) -> UiError {
@@ -120,7 +104,6 @@ impl Drop for ComGuard {
 
 /// Renders a deterministic subtitle banner into an offscreen Direct2D software (WARP)
 /// WIC bitmap and encodes it as PNG bytes using WIC.
-#[allow(clippy::cast_precision_loss)]
 pub fn render_subtitle_surface_png(
     text: &str,
     width: u32,
@@ -398,6 +381,84 @@ fn read_all_stream_bytes(stream: &IStream) -> Result<Vec<u8>, UiError> {
     buffer.truncate(offset);
 
     Ok(buffer)
+}
+
+/// Decodes PNG bytes into `(width, height, rgba_pixels)` using WIC.
+pub fn decode_png_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), UiError> {
+    if png_bytes.is_empty() || u32::try_from(png_bytes.len()).is_err() {
+        return Err(UiError::StreamOverflow);
+    }
+
+    let _com = ComGuard::init()?;
+
+    // SAFETY: COM is initialized on this thread; `CLSID_WICImagingFactory` is an in-proc
+    // system COM class implementing `IWICImagingFactory`.
+    let wic_factory: IWICImagingFactory =
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+            .map_err(win_err("CoCreateInstance(CLSID_WICImagingFactory)"))?;
+
+    // SAFETY: `wic_factory` is a valid COM interface pointer.
+    let wic_stream = unsafe { wic_factory.CreateStream() }
+        .map_err(win_err("IWICImagingFactory::CreateStream"))?;
+
+    // SAFETY: `png_bytes` remains valid and immutable for the entire lifetime of `wic_stream`
+    // within this function.
+    unsafe { wic_stream.InitializeFromMemory(png_bytes) }
+        .map_err(win_err("IWICStream::InitializeFromMemory"))?;
+
+    // SAFETY: `wic_stream` is initialized with valid memory; null vendor GUID selects the default PNG codec.
+    let decoder = unsafe {
+        wic_factory.CreateDecoderFromStream(
+            &wic_stream,
+            std::ptr::null(),
+            WICDecodeMetadataCacheOnLoad,
+        )
+    }
+    .map_err(win_err("IWICImagingFactory::CreateDecoderFromStream"))?;
+
+    // SAFETY: `decoder` is a valid WIC decoder; frame 0 is the primary image frame.
+    let frame = unsafe { decoder.GetFrame(0) }.map_err(win_err("IWICBitmapDecoder::GetFrame"))?;
+
+    let mut width = 0_u32;
+    let mut height = 0_u32;
+    // SAFETY: `frame` is a valid `IWICBitmapFrameDecode`; out-pointers are valid mutable references.
+    unsafe { frame.GetSize(&raw mut width, &raw mut height) }
+        .map_err(win_err("IWICBitmapFrameDecode::GetSize"))?;
+
+    if width == 0 || height == 0 || width > MAX_SURFACE_DIMENSION || height > MAX_SURFACE_DIMENSION
+    {
+        return Err(UiError::InvalidDimensions { width, height });
+    }
+
+    // SAFETY: `wic_factory` is a valid COM interface pointer.
+    let converter = unsafe { wic_factory.CreateFormatConverter() }
+        .map_err(win_err("IWICImagingFactory::CreateFormatConverter"))?;
+
+    // SAFETY: `frame` implements `IWICBitmapSource`; converting to 32bpp RGBA with no palette.
+    unsafe {
+        converter.Initialize(
+            &frame,
+            &GUID_WICPixelFormat32bppRGBA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeMedianCut,
+        )
+    }
+    .map_err(win_err("IWICFormatConverter::Initialize"))?;
+
+    let stride = width.checked_mul(4).ok_or(UiError::StreamOverflow)?;
+    let total_bytes = usize::try_from(stride)
+        .ok()
+        .and_then(|s| usize::try_from(height).ok().and_then(|h| s.checked_mul(h)))
+        .ok_or(UiError::StreamOverflow)?;
+
+    let mut pixels = vec![0_u8; total_bytes];
+    // SAFETY: `pixels` has exact capacity `stride * height` bytes and `std::ptr::null()` copies the full image.
+    unsafe { converter.CopyPixels(std::ptr::null(), stride, &mut pixels) }
+        .map_err(win_err("IWICFormatConverter::CopyPixels"))?;
+
+    Ok((width, height, pixels))
 }
 
 /// Offscreen WARP software renderer implementing [`SubtitleRenderer`] for wiring & smoke tests.

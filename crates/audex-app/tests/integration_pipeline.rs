@@ -9,9 +9,7 @@ use audex_core::migrations::MigrationRunner;
 use audex_core::ports::run_pipeline_step;
 use audex_core::storage::{sanitize_filename_segment, write_transcript_atomic};
 use audex_inference::StubSpeechRecognizer;
-use audex_ui::{WarpSubtitleRenderer, render_subtitle_surface_png};
-
-const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'];
+use audex_ui::{PNG_MAGIC, WarpSubtitleRenderer, render_subtitle_surface_png};
 
 #[test]
 fn cross_crate_pipeline_migrates_recognizes_renders_and_writes_transcript() {
@@ -24,9 +22,8 @@ fn cross_crate_pipeline_migrates_recognizes_renders_and_writes_transcript() {
         .expect("migrate_up");
     assert_eq!(report.current_version, 1);
 
-    let config =
+    let _config =
         AppConfig::load_from_file(&config_dir.join(CONFIG_FILE_NAME)).expect("load config");
-    assert!(config.validate().is_ok());
 
     let mut capture = StubAudioCapture::with_single_silent_frame("integration-stub");
     let mut recognizer = StubSpeechRecognizer::new("Integration pipeline ok");

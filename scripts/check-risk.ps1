@@ -68,7 +68,7 @@ if ([string]::IsNullOrWhiteSpace($BranchName)) {
     $BranchName = (& git rev-parse --abbrev-ref HEAD).Trim()
 }
 
-if ($BranchName -match '^release/') {
+if ($BranchName -cmatch '^release/') {
     Write-Output 'risk:high'
     exit 0
 }
@@ -77,10 +77,27 @@ $rulesContent = $null
 if (-not [string]::IsNullOrWhiteSpace($RulesRef)) {
     $prevPref = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
-    $gitShowOutput = & git show "${RulesRef}:risk-rules.txt" 2>$null
-    $gitShowExit = $LASTEXITCODE
+    & git rev-parse --verify "${RulesRef}^{commit}" 2>$null | Out-Null
+    $refExists = ($LASTEXITCODE -eq 0)
     $ErrorActionPreference = $prevPref
-    if ($gitShowExit -eq 0 -and $null -ne $gitShowOutput) {
+
+    if (-not $refExists) {
+        [Console]::Error.WriteLine("check-risk: FAIL: RulesRef '$RulesRef' does not resolve to a valid commit.")
+        exit 1
+    }
+
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    & git cat-file -e "${RulesRef}:risk-rules.txt" 2>$null
+    $blobExists = ($LASTEXITCODE -eq 0)
+    $ErrorActionPreference = $prevPref
+
+    if ($blobExists) {
+        $gitShowOutput = & git show "${RulesRef}:risk-rules.txt"
+        if ($LASTEXITCODE -ne 0 -or $null -eq $gitShowOutput) {
+            [Console]::Error.WriteLine("check-risk: FAIL: failed to read ${RulesRef}:risk-rules.txt.")
+            exit 1
+        }
         $rulesContent = ($gitShowOutput -join "`n")
     }
 }
@@ -88,7 +105,7 @@ if (-not [string]::IsNullOrWhiteSpace($RulesRef)) {
 if ($null -eq $rulesContent) {
     $localRulesPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'risk-rules.txt'
     if (-not (Test-Path -LiteralPath $localRulesPath)) {
-        [Console]::Error.WriteLine('check-risk: FAIL: risk-rules.txt not found on main or in workspace.')
+        [Console]::Error.WriteLine('check-risk: FAIL: risk-rules.txt not found on target ref or in workspace.')
         exit 1
     }
     $rulesContent = [System.IO.File]::ReadAllText($localRulesPath)
@@ -126,7 +143,7 @@ if ($Files.Count -gt 0) {
         [Console]::Error.WriteLine('check-risk: FAIL: -BaseRef or -Files must be provided.')
         exit 1
     }
-    $changedFiles = @(& git diff --name-only "${BaseRef}...${HeadRef}" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $changedFiles = @(& git -c core.quotePath=false diff --name-only "${BaseRef}...${HeadRef}" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     if ($LASTEXITCODE -ne 0) {
         [Console]::Error.WriteLine("check-risk: FAIL: git diff failed for ${BaseRef}...${HeadRef}.")
         exit 1

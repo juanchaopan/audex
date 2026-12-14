@@ -34,12 +34,24 @@ function Get-EffectiveLines([string]$Text) {
             $result.Add($trimmed)
         }
     }
-    return $result
+    return $result.ToArray()
+}
+
+function Test-SkipSpecialCommit([string]$Subject) {
+    return ($Subject -cmatch '^Merge ' -or $Subject -cmatch '^Revert "')
+}
+
+function Get-StepTrailer([string[]]$Lines, [string]$Context) {
+    $lastLine = $Lines[$Lines.Count - 1]
+    if ($lastLine -cmatch '^Step: (kickoff|architect|design|scaffold|implement)$') {
+        return $Matches[1]
+    }
+    Fail "$Context is missing a valid 'Step: <step>' trailer on the last non-empty line."
 }
 
 function Test-PathAllowedForStep([string]$Step, [string]$FilePath) {
     $norm = (($FilePath -replace '\\', '/') -replace '^\./', '')
-    switch ($Step) {
+    switch -CaseSensitive ($Step) {
         'kickoff' {
             return ($norm -eq '.docs/brief.md') -or ($norm -like '.docs/reference/*')
         }
@@ -49,13 +61,7 @@ function Test-PathAllowedForStep([string]$Step, [string]$FilePath) {
         'design' {
             return ($norm -like '.docs/design/*')
         }
-        'scaffold' {
-            return -not (($norm -eq '.docs') -or ($norm -like '.docs/*'))
-        }
-        'implement' {
-            return -not (($norm -eq '.docs') -or ($norm -like '.docs/*'))
-        }
-        '' {
+        { $_ -in @('scaffold', 'implement') } {
             return -not (($norm -eq '.docs') -or ($norm -like '.docs/*'))
         }
         default {
@@ -75,9 +81,8 @@ function Assert-FilesMatchStep([string]$Step, [string[]]$Files, [string]$Context
         }
     }
     if ($violations.Count -gt 0) {
-        $stepLabel = if ([string]::IsNullOrEmpty($Step)) { '<none>' } else { $Step }
         $list = ($violations -join ', ')
-        Fail "$Context has files outside allowed paths for Step '$stepLabel': $list"
+        Fail "$Context has files outside allowed paths for Step '$Step': $list"
     }
 }
 
@@ -88,7 +93,7 @@ if ([string]::IsNullOrWhiteSpace($BranchName)) {
     }
 }
 
-if ($BranchName -match '^(renovate/|release/|scratch/)') {
+if ($BranchName -cmatch '^(renovate/|release/|scratch/)') {
     exit 0
 }
 
@@ -98,25 +103,18 @@ if ($Mode -eq 'staged') {
     }
 
     $raw = [System.IO.File]::ReadAllText($MessageFile)
-    $lines = Get-EffectiveLines -Text $raw
+    [string[]]$lines = @(Get-EffectiveLines -Text $raw)
     if ($lines.Count -eq 0) {
         Fail 'Commit message is empty.'
     }
 
-    $subject = $lines[0]
-    if ($subject -match '^Merge ' -or $subject -match '^Revert "') {
+    if (Test-SkipSpecialCommit -Subject $lines[0]) {
         exit 0
     }
 
-    $lastLine = $lines[$lines.Count - 1]
-    $step = ''
-    if ($lastLine -match '^Step: (kickoff|architect|design|scaffold|implement)$') {
-        $step = $Matches[1]
-    } else {
-        Fail "Missing valid 'Step: <step>' trailer on last non-empty line."
-    }
+    $step = Get-StepTrailer -Lines $lines -Context 'Staged commit'
 
-    $stagedFiles = @(& git diff --cached --name-only)
+    $stagedFiles = @(& git -c core.quotePath=false diff --cached --name-only)
     if ($LASTEXITCODE -ne 0) {
         Fail 'Failed to list staged files.'
     }
@@ -150,16 +148,18 @@ foreach ($sha in $commits) {
         Fail "Commit $sha failed commit-message validation."
     }
 
-    $lines = Get-EffectiveLines -Text $msg
-    $lastLine = $lines[$lines.Count - 1]
-    $step = ''
-    if ($lastLine -match '^Step: (kickoff|architect|design|scaffold|implement)$') {
-        $step = $Matches[1]
-    } else {
-        Fail "Commit $sha is missing a valid 'Step: <step>' trailer."
+    [string[]]$lines = @(Get-EffectiveLines -Text $msg)
+    if ($lines.Count -eq 0) {
+        Fail "Commit $sha has an empty commit message."
     }
 
-    $changedFiles = @(& git diff-tree --no-commit-id --name-only -r --root $sha)
+    if (Test-SkipSpecialCommit -Subject $lines[0]) {
+        continue
+    }
+
+    $step = Get-StepTrailer -Lines $lines -Context "Commit $sha"
+
+    $changedFiles = @(& git -c core.quotePath=false diff-tree --no-commit-id --name-only -r --root $sha)
     if ($LASTEXITCODE -ne 0) {
         Fail "Failed to inspect files changed in commit $sha."
     }

@@ -1,5 +1,7 @@
 //! V1 migration: initializes default `config.toml` if absent and validates it.
 
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::path::Path;
 
 use crate::config::{AppConfig, CONFIG_FILE_NAME};
@@ -20,10 +22,36 @@ pub(super) fn migration() -> Migration {
 
 fn apply(config_dir: &Path) -> Result<(), MigrationError> {
     let config_path = config_dir.join(CONFIG_FILE_NAME);
-    if config_path.exists() {
-        let _ = AppConfig::load_from_file(&config_path)?;
-    } else {
-        AppConfig::default().save_to_file(&config_path)?;
+    let serialized = AppConfig::default().to_toml_string()?;
+
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&config_path)
+    {
+        Ok(mut file) => {
+            let write_result = (|| -> std::io::Result<()> {
+                file.write_all(serialized.as_bytes())?;
+                file.sync_all()?;
+                Ok(())
+            })();
+            if let Err(source) = write_result {
+                drop(file);
+                let _ = fs::remove_file(&config_path);
+                return Err(MigrationError::Io {
+                    path: config_path,
+                    source,
+                });
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = AppConfig::load_from_file(&config_path)?;
+            Ok(())
+        }
+        Err(source) => Err(MigrationError::Io {
+            path: config_path,
+            source,
+        }),
     }
-    Ok(())
 }

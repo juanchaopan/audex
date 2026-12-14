@@ -1,5 +1,7 @@
 [CmdletBinding()]
-param()
+param(
+    [switch]$SkipBuild
+)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -12,13 +14,18 @@ try {
         throw 'VERSION file not found at repository root.'
     }
     $version = ([System.IO.File]::ReadAllText($versionPath)).Trim()
-    if ($version -notmatch '^\d+\.\d+\.\d+') {
+    if ($version -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') {
         throw "Invalid semantic version in VERSION: '$version'"
     }
+    $msiVersion = ($version -split '-', 2)[0]
 
     $binPath = Join-Path $repoRoot 'target\release\audex.exe'
-    if (-not (Test-Path -LiteralPath $binPath)) {
-        Write-Host 'Release binary not found; running cargo build --workspace --release...'
+    if ($SkipBuild) {
+        if (-not (Test-Path -LiteralPath $binPath)) {
+            throw "Release binary not found at '$binPath' with -SkipBuild specified."
+        }
+    } else {
+        Write-Host 'Building release binary via cargo build --workspace --release...'
         & cargo build --workspace --release
         if ($LASTEXITCODE -ne 0) {
             throw 'cargo build --workspace --release failed.'
@@ -57,12 +64,17 @@ try {
         Remove-Item -LiteralPath $msiPath -Force
     }
 
-    & dotnet wix --acceptEula wix7 build 'installer\audex.wxs' -d "Version=$version" -d 'BinPath=target\release\audex.exe' -o $msiPath
+    & dotnet wix --acceptEula wix7 build 'installer\audex.wxs' -arch x64 -d "Version=$msiVersion" -d 'BinPath=target\release\audex.exe' -o $msiPath
     if ($LASTEXITCODE -ne 0) {
         throw 'WiX MSI build failed.'
     }
 
-    Write-Host "Packaged artifacts for v${version}:"
+    & dotnet wix --acceptEula wix7 msi validate $msiPath
+    if ($LASTEXITCODE -ne 0) {
+        throw "WiX MSI validation failed for '$msiPath'."
+    }
+
+    Write-Host "Packaged and validated artifacts for v${version} (MSI version ${msiVersion}):"
     Get-Item -LiteralPath $zipPath, $msiPath | ForEach-Object {
         $sizeKb = [Math]::Round($_.Length / 1KB, 1)
         Write-Host ("  - {0} ({1} KB)" -f $_.FullName, $sizeKb)

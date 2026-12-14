@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 audex-core.workspace = true
+thiserror.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",

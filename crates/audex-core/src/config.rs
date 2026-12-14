@@ -6,6 +6,8 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::fs_util::{is_unc_or_device_path, write_file_atomic};
+
 /// Current configuration schema version.
 pub const CURRENT_CONFIG_VERSION: u32 = 1;
 
@@ -95,6 +97,11 @@ impl AppConfig {
                     reason: "output_dir cannot be empty",
                 });
             }
+            if is_unc_or_device_path(dir) {
+                return Err(ConfigError::InvalidOutputDir {
+                    reason: "output_dir must be a local path and cannot use UNC or Windows device prefixes",
+                });
+            }
             if dir.components().any(|c| matches!(c, Component::ParentDir)) {
                 return Err(ConfigError::InvalidOutputDir {
                     reason: "output_dir must not contain parent directory traversal ('..')",
@@ -112,6 +119,12 @@ impl AppConfig {
         Ok(config)
     }
 
+    /// Validates and serializes an [`AppConfig`] to a pretty-printed TOML string.
+    pub fn to_toml_string(&self) -> Result<String, ConfigError> {
+        self.validate()?;
+        Ok(toml::to_string_pretty(self)?)
+    }
+
     /// Loads and validates an [`AppConfig`] from disk.
     pub fn load_from_file(path: &Path) -> Result<Self, ConfigError> {
         let raw = fs::read_to_string(path).map_err(|source| ConfigError::Io {
@@ -121,13 +134,14 @@ impl AppConfig {
         Self::parse_toml(&raw)
     }
 
-    /// Validates and persists an [`AppConfig`] to disk.
+    /// Validates and atomically persists an [`AppConfig`] to disk.
     pub fn save_to_file(&self, path: &Path) -> Result<(), ConfigError> {
-        self.validate()?;
-        let serialized = toml::to_string_pretty(self)?;
-        fs::write(path, serialized).map_err(|source| ConfigError::Io {
-            path: path.to_path_buf(),
-            source,
+        let serialized = self.to_toml_string()?;
+        write_file_atomic(path, serialized.as_bytes()).map_err(|(err_path, source)| {
+            ConfigError::Io {
+                path: err_path,
+                source,
+            }
         })
     }
 }
@@ -164,6 +178,10 @@ mod tests {
     #[case("")]
     #[case("../outside")]
     #[case("transcripts/../escape")]
+    #[case("\\\\server\\share\\transcripts")]
+    #[case("\\\\?\\UNC\\server\\share\\transcripts")]
+    #[case("\\\\.\\PhysicalDrive0")]
+    #[case("//server/share/transcripts")]
     fn rejects_invalid_output_dirs(#[case] raw_dir: &str) {
         let cfg = AppConfig {
             output_dir: Some(PathBuf::from(raw_dir)),
@@ -181,8 +199,26 @@ mod tests {
             output_dir: Some(PathBuf::from("C:/Transcripts/Audex")),
             model_tier: ModelTier::HighAccuracy,
         };
-        let serialized = toml::to_string_pretty(&cfg).expect("serialize");
+        let serialized = cfg.to_toml_string().expect("serialize");
         let parsed = AppConfig::parse_toml(&serialized).expect("parse");
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn save_to_file_overwrites_atomically() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join(CONFIG_FILE_NAME);
+
+        let initial = AppConfig::default();
+        initial.save_to_file(&path).expect("initial save");
+        assert_eq!(AppConfig::load_from_file(&path).expect("load 1"), initial);
+
+        let updated = AppConfig {
+            listening_mode: ListeningMode::AlwaysOn,
+            model_tier: ModelTier::UltraLight,
+            ..AppConfig::default()
+        };
+        updated.save_to_file(&path).expect("updated save");
+        assert_eq!(AppConfig::load_from_file(&path).expect("load 2"), updated);
     }
 }

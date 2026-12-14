@@ -1,11 +1,11 @@
 //! Safe filename sanitization and atomic transcript writing.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use thiserror::Error;
+
+use crate::fs_util::write_file_atomic;
 
 /// Maximum number of characters preserved in a sanitized filename segment.
 pub const MAX_SEGMENT_CHARS: usize = 80;
@@ -19,8 +19,6 @@ const WINDOWS_RESERVED_NAMES: [&str; 22] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Errors returned when writing transcript files.
 #[derive(Debug, Error)]
@@ -40,54 +38,58 @@ pub enum StorageError {
     },
 }
 
+fn truncate_segment(input: &str) -> String {
+    let mut bounded: String = input.chars().take(MAX_SEGMENT_CHARS).collect();
+    while bounded.ends_with(['.', ' ']) {
+        bounded.pop();
+    }
+    bounded
+}
+
 /// Sanitizes an arbitrary string into a single Windows-safe filename segment.
 ///
 /// Guarantees:
 /// - Never empty (falls back to `"session"`).
 /// - Never contains path separators (`/`, `\`), control characters, or Windows forbidden characters.
+/// - Never contains consecutive dots (`..`).
 /// - Never ends with a dot or space.
 /// - Never matches a Windows reserved device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`).
 /// - Length bounded to [`MAX_SEGMENT_CHARS`].
 pub fn sanitize_filename_segment(input: &str) -> String {
     let mut cleaned = String::with_capacity(input.len().min(MAX_SEGMENT_CHARS));
     let mut prev_space = false;
+    let mut prev_dot = false;
 
     for ch in input.chars() {
-        if ch.is_control() || WINDOWS_FORBIDDEN_CHARS.contains(&ch) {
+        if ch.is_control() || ch.is_whitespace() || WINDOWS_FORBIDDEN_CHARS.contains(&ch) {
             if !prev_space && !cleaned.is_empty() {
                 cleaned.push(' ');
                 prev_space = true;
+                prev_dot = false;
             }
             continue;
         }
-        if ch.is_whitespace() {
-            if !prev_space && !cleaned.is_empty() {
-                cleaned.push(' ');
-                prev_space = true;
+        if ch == '.' {
+            if prev_dot {
+                continue;
             }
+            cleaned.push('.');
+            prev_dot = true;
+            prev_space = false;
             continue;
         }
         cleaned.push(ch);
         prev_space = false;
+        prev_dot = false;
     }
 
-    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
-    let mut bounded: String = trimmed.chars().take(MAX_SEGMENT_CHARS).collect();
-    while bounded.ends_with(['.', ' ']) {
-        bounded.pop();
-    }
-
-    if bounded.is_empty() || bounded.chars().all(|c| c == '.') {
+    let bounded = truncate_segment(&cleaned);
+    if bounded.is_empty() {
         return FALLBACK_SEGMENT.to_owned();
     }
 
     if is_windows_reserved_name(&bounded) {
-        let prefixed = format!("_{bounded}");
-        let mut final_name: String = prefixed.chars().take(MAX_SEGMENT_CHARS).collect();
-        while final_name.ends_with(['.', ' ']) {
-            final_name.pop();
-        }
-        return final_name;
+        return truncate_segment(&format!("_{bounded}"));
     }
 
     bounded
@@ -179,35 +181,8 @@ pub fn write_transcript_atomic(
         return Err(StorageError::PathEscape);
     }
 
-    let unique = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(".{filename}.{}.{unique}.tmp", std::process::id());
-    let tmp_path = canonical_dir.join(tmp_name);
-
-    let write_result = (|| -> Result<(), std::io::Error> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(source) = write_result {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(StorageError::Io {
-            path: tmp_path,
-            source,
-        });
-    }
-
-    if let Err(source) = fs::rename(&tmp_path, &target) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(StorageError::Io {
-            path: target,
-            source,
-        });
-    }
+    write_file_atomic(&target, content.as_bytes())
+        .map_err(|(path, source)| StorageError::Io { path, source })?;
 
     Ok(target)
 }
@@ -227,8 +202,16 @@ mod tests {
     #[case("   ...  ", "session")]
     #[case("meeting: Q4/Q1 <sync>?", "meeting Q4 Q1 sync")]
     #[case("notes...", "notes")]
+    #[case("Q4 planning... next steps", "Q4 planning. next steps")]
+    #[case("..notes", ".notes")]
+    #[case("v1..v2", "v1.v2")]
     fn sanitizes_known_edge_cases(#[case] input: &str, #[case] expected: &str) {
-        assert_eq!(sanitize_filename_segment(input), expected);
+        let out = sanitize_filename_segment(input);
+        assert_eq!(out, expected);
+        assert!(
+            validate_filename(&format!("2026-12-14 09-00 {out}.txt")).is_ok(),
+            "sanitized segment '{out}' must produce a valid transcript filename"
+        );
     }
 
     proptest! {
@@ -239,10 +222,14 @@ mod tests {
             prop_assert!(out.chars().count() <= MAX_SEGMENT_CHARS);
             prop_assert!(!out.contains('/'));
             prop_assert!(!out.contains('\\'));
+            prop_assert!(!out.contains(".."));
             prop_assert!(!out.ends_with('.'));
             prop_assert!(!out.ends_with(' '));
             prop_assert!(!out.chars().any(|c| c.is_control() || WINDOWS_FORBIDDEN_CHARS.contains(&c)));
             prop_assert!(!is_windows_reserved_name(&out));
+            prop_assert!(validate_filename(&out).is_ok());
+            let transcript_name = format!("2026-12-14 09-00 {out}.txt");
+            prop_assert!(validate_filename(&transcript_name).is_ok());
         }
     }
 }

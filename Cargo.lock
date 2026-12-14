@@ -104,6 +104,7 @@ name = "audex-ui"
 version = "0.0.0"
 dependencies = [
  "audex-core",
+ "thiserror",
  "windows",
 ]
 

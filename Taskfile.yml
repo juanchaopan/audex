@@ -1,6 +1,16 @@
 version: "3"
 
 tasks:
+  _ps:
+    internal: true
+    cmds:
+      - |
+        if command -v pwsh >/dev/null 2>&1; then
+          pwsh -NoProfile -File {{.SCRIPT}} {{.ARGS}}
+        else
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File {{.SCRIPT}} {{.ARGS}}
+        fi
+
   setup:
     desc: Configure Git hooks path and restore local .NET tools
     cmds:
@@ -74,7 +84,6 @@ tasks:
 
   check:
     desc: Run all static checks
-    deps: []
     cmds:
       - task: format
       - task: lint
@@ -88,7 +97,7 @@ tasks:
   test-unit:
     desc: Run unit and property tests
     cmds:
-      - cargo nextest run --workspace --lib
+      - cargo nextest run --workspace --lib --bins
 
   test-component:
     desc: Run Direct2D WARP offscreen component and screenshot baseline tests
@@ -116,7 +125,14 @@ tasks:
       - cargo nextest run -p audex-app --test e2e_smoke
 
   test-smoke:
-    desc: Run desktop smoke check against compiled binary
+    desc: Run desktop smoke check against compiled binary (uses AUDEX_BIN if set)
+    cmds:
+      - cargo nextest run -p audex-app --test e2e_smoke smoke
+
+  test-smoke-release:
+    desc: Run desktop smoke check against target/release/audex.exe without rebuilding debug
+    env:
+      AUDEX_BIN: "{{.ROOT_DIR}}/target/release/audex.exe"
     cmds:
       - cargo nextest run -p audex-app --test e2e_smoke smoke
 
@@ -125,12 +141,10 @@ tasks:
     aliases:
       - perf
     cmds:
-      - |
-        if command -v pwsh >/dev/null 2>&1; then
-          pwsh -NoProfile -File scripts/test-perf.ps1
-        else
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-perf.ps1
-        fi
+      - task: _ps
+        vars:
+          SCRIPT: scripts/test-perf.ps1
+          ARGS: "{{.CLI_ARGS}}"
 
   test-all:
     desc: Run all functional, security, migration, component, integration, and E2E test subjects
@@ -153,11 +167,9 @@ tasks:
       - cargo run -p audex-app -- --rebuild-cache
 
   package:
-    desc: Package portable .zip and WiX .msi installer into dist/
+    desc: Package portable .zip and validated x64 WiX .msi installer into dist/
     cmds:
-      - |
-        if command -v pwsh >/dev/null 2>&1; then
-          pwsh -NoProfile -File scripts/package-release.ps1
-        else
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1
-        fi
+      - task: _ps
+        vars:
+          SCRIPT: scripts/package-release.ps1
+          ARGS: "{{.CLI_ARGS}}"

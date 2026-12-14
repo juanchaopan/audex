@@ -31,37 +31,44 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Resolve target release version
+      - name: Resolve and checkout target release tag
         shell: pwsh
         env:
+          GITHUB_REF: ${{ github.ref }}
           INPUT_TARGET: ${{ inputs.target }}
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = 'Stop'
 
+          if ($env:GITHUB_REF -ne 'refs/heads/main') {
+            throw "Deploy workflow must be dispatched from refs/heads/main (got '$env:GITHUB_REF')."
+          }
+
           if ($env:INPUT_TARGET -ne 'production') {
             throw "Unsupported deployment target: '$env:INPUT_TARGET'"
           }
 
           $ver = $env:INPUT_VERSION.Trim()
-          if (-not [string]::IsNullOrWhiteSpace($ver)) {
-            if ($ver -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') {
-              throw "Invalid version input: '$ver'"
-            }
-            $tag = "v$ver"
-            & git checkout --detach "refs/tags/$tag"
-            if ($LASTEXITCODE -ne 0) {
-              throw "Failed to checkout tag $tag."
-            }
-          } else {
+          if ([string]::IsNullOrWhiteSpace($ver)) {
             $ver = ([System.IO.File]::ReadAllText('VERSION')).Trim()
-            if ($ver -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') {
-              throw "Invalid VERSION file value: '$ver'"
-            }
+          }
+          if ($ver -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid semantic version: '$ver'"
           }
 
-          Write-Host "Deploying Audex v$ver to $env:INPUT_TARGET"
+          $tag = "v$ver"
+          & git checkout --detach "refs/tags/$tag"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to checkout release tag $tag."
+          }
+
+          $tagVersion = ([System.IO.File]::ReadAllText('VERSION')).Trim()
+          if ($tagVersion -cne $ver) {
+            throw "VERSION at tag $tag ('$tagVersion') does not match requested version '$ver'."
+          }
+
+          Write-Host "Deploying Audex $tag to $env:INPUT_TARGET"
           Add-Content -Path $env:GITHUB_ENV -Value "RELEASE_VERSION=$ver"
 
       - name: Install cargo-nextest
@@ -85,11 +92,11 @@ jobs:
       - name: Build release binary
         run: task build-release
 
-      - name: Run desktop smoke check
-        run: task test-smoke
+      - name: Run desktop smoke check against release binary
+        run: task test-smoke-release
 
-      - name: Package portable zip and MSI installer
-        run: task package
+      - name: Package portable zip and validated x64 MSI installer
+        run: task package -- -SkipBuild
 
       - name: Publish artifacts to GitHub Release and verify
         shell: pwsh
@@ -101,8 +108,10 @@ jobs:
 
           $ver = $env:RELEASE_VERSION
           $tag = "v$ver"
-          $zipPath = "dist\audex-$ver-windows-x64-portable.zip"
-          $msiPath = "dist\audex-$ver-windows-x64.msi"
+          $zipName = "audex-$ver-windows-x64-portable.zip"
+          $msiName = "audex-$ver-windows-x64.msi"
+          $zipPath = "dist\$zipName"
+          $msiPath = "dist\$msiName"
 
           $prevPref = $ErrorActionPreference
           $ErrorActionPreference = 'Continue'
@@ -111,13 +120,27 @@ jobs:
           $ErrorActionPreference = $prevPref
 
           if (-not $releaseExists) {
-            & gh release create $tag --title $tag --notes "Release $tag"
+            $createArgs = @('release', 'create', $tag, '--title', $tag, '--notes', "Release $tag")
+            if ($ver -match '-') {
+              $createArgs += '--prerelease'
+            }
+            & gh @createArgs
             if ($LASTEXITCODE -ne 0) {
               throw "Failed to create GitHub Release $tag."
             }
+          } else {
+            $existingAssets = @(& gh release view $tag --json assets --jq '.assets[].name' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to inspect existing assets on release $tag."
+            }
+            foreach ($expected in @($zipName, $msiName)) {
+              if ($existingAssets -contains $expected) {
+                throw "Release asset '$expected' already exists on GitHub Release $tag; refusing to overwrite published release binaries."
+              }
+            }
           }
 
-          & gh release upload $tag $zipPath $msiPath --clobber
+          & gh release upload $tag $zipPath $msiPath
           if ($LASTEXITCODE -ne 0) {
             throw "Failed to upload release assets to $tag."
           }
@@ -127,7 +150,7 @@ jobs:
             throw "Failed to verify assets on release $tag."
           }
 
-          foreach ($expected in @("audex-$ver-windows-x64-portable.zip", "audex-$ver-windows-x64.msi")) {
+          foreach ($expected in @($zipName, $msiName)) {
             if ($assets -notcontains $expected) {
               throw "Expected asset '$expected' not found on GitHub Release $tag."
             }

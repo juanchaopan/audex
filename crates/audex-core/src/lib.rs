@@ -5,6 +5,7 @@
 
 pub mod cache;
 pub mod config;
+pub(crate) mod fs_util;
 pub mod migrations;
 pub mod ports;
 pub mod storage;
