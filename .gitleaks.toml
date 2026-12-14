@@ -1,0 +1,12 @@
+title = "Audex Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Ignore build artifacts and binary screenshot baselines"
+paths = [
+  '''^target/''',
+  '''^dist/''',
+  '''^crates/.*/__screenshots__/.*\.png$''',
+]

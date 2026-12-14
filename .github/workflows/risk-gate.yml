@@ -1,0 +1,64 @@
+name: Risk Gate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions: {}
+
+jobs:
+  risk-gate:
+    name: risk-gate
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Enforce human approval for medium and high risk PRs
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REF: ${{ github.head_ref }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $tier = (& ./scripts/check-risk.ps1 `
+            -BaseRef $env:BASE_SHA `
+            -HeadRef $env:HEAD_SHA `
+            -BranchName $env:HEAD_REF `
+            -RulesRef "origin/$env:BASE_REF").Trim()
+
+          if ($LASTEXITCODE -ne 0) {
+            throw 'check-risk.ps1 failed.'
+          }
+
+          Write-Host "Evaluated PR risk tier: $tier"
+
+          if ($tier -eq 'risk:low') {
+            Write-Host 'risk:low pull requests do not require human-reviewed label.'
+            exit 0
+          }
+
+          $labels = @(& gh pr view $env:PR_NUMBER --json labels --jq '.labels[].name' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Failed to read PR labels.'
+          }
+
+          if ($labels -contains 'human-reviewed') {
+            Write-Host "PR has required 'human-reviewed' label for $tier."
+            exit 0
+          }
+
+          [Console]::Error.WriteLine("risk-gate: FAIL: PR is classified as '$tier' and requires the 'human-reviewed' label before merging.")
+          exit 1

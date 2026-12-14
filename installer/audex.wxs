@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+      Name="Audex"
+      Manufacturer="Audex Contributors"
+      Version="$(var.Version)"
+      UpgradeCode="7E4D8C1F-9B6A-4E53-A1C2-8F3D0B2E5A94"
+      Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Audex" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="Audex" />
+    </StandardDirectory>
+
+    <Component Id="AudexExecutable" Directory="INSTALLFOLDER" Guid="*">
+      <File Id="AudexExe" Source="$(var.BinPath)" KeyPath="yes" />
+    </Component>
+
+    <Component Id="AudexStartMenuShortcut" Directory="ApplicationProgramsFolder" Guid="*">
+      <Shortcut
+          Id="ApplicationStartMenuShortcut"
+          Name="Audex"
+          Description="Real-time local Windows audio transcription"
+          Target="[INSTALLFOLDER]audex.exe"
+          WorkingDirectory="INSTALLFOLDER" />
+      <RemoveFolder Id="CleanUpStartMenuFolder" On="uninstall" />
+      <RegistryValue
+          Root="HKCU"
+          Key="Software\Audex\Installer"
+          Name="installed"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+    </Component>
+
+    <Feature Id="MainApplication" Title="Audex" Level="1">
+      <ComponentRef Id="AudexExecutable" />
+      <ComponentRef Id="AudexStartMenuShortcut" />
+    </Feature>
+  </Package>
+</Wix>

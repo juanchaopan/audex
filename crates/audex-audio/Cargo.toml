@@ -1,0 +1,14 @@
+[package]
+name = "audex-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+audex-core.workspace = true
+crossbeam-channel.workspace = true
+
+[lints]
+workspace = true

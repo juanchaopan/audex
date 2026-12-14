@@ -1,0 +1,76 @@
+name: Risk Classification
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions: {}
+
+jobs:
+  risk-label:
+    name: risk-label
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Classify risk tier and update PR labels
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REF: ${{ github.head_ref }}
+          BASE_REF: ${{ github.base_ref }}
+          EVENT_ACTION: ${{ github.event.action }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $tier = (& ./scripts/check-risk.ps1 `
+            -BaseRef $env:BASE_SHA `
+            -HeadRef $env:HEAD_SHA `
+            -BranchName $env:HEAD_REF `
+            -RulesRef "origin/$env:BASE_REF").Trim()
+
+          if ($LASTEXITCODE -ne 0) {
+            throw 'check-risk.ps1 failed.'
+          }
+
+          Write-Host "Computed PR risk tier: $tier"
+
+          $existingLabels = @(& gh pr view $env:PR_NUMBER --json labels --jq '.labels[].name' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Failed to read existing PR labels.'
+          }
+
+          foreach ($label in @('risk:low', 'risk:medium', 'risk:high')) {
+            if ($label -ne $tier -and ($existingLabels -contains $label)) {
+              & gh pr edit $env:PR_NUMBER --remove-label $label
+              if ($LASTEXITCODE -ne 0) {
+                throw "Failed to remove label $label."
+              }
+            }
+          }
+
+          if ($existingLabels -notcontains $tier) {
+            & gh pr edit $env:PR_NUMBER --add-label $tier
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to add label $tier."
+            }
+          }
+
+          if ($env:EVENT_ACTION -eq 'synchronize' -and ($existingLabels -contains 'human-reviewed')) {
+            Write-Host 'New commits pushed; removing stale human-reviewed label.'
+            & gh pr edit $env:PR_NUMBER --remove-label 'human-reviewed'
+            if ($LASTEXITCODE -ne 0) {
+              throw 'Failed to remove human-reviewed label.'
+            }
+          }

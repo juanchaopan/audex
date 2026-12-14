@@ -1,0 +1,29 @@
+[package]
+name = "audex-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "audex"
+path = "src/main.rs"
+bench = false
+
+[dependencies]
+anyhow.workspace = true
+audex-audio.workspace = true
+audex-core.workspace = true
+audex-inference.workspace = true
+audex-ui.workspace = true
+directories.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+assert_cmd.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

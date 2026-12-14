@@ -1,0 +1,7 @@
+[global]
+disable = ["MD013", "MD033"]
+exclude = ["target", "dist", "node_modules", ".task"]
+
+[per-file-ignores]
+"CLAUDE.md" = ["MD041"]
+".docs/decisions/*.md" = ["MD022", "MD032"]

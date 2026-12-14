@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.100.1"
+
+[workspace.dependencies]
+# Internal workspace crates
+audex-core = { path = "crates/audex-core" }
+audex-audio = { path = "crates/audex-audio" }
+audex-inference = { path = "crates/audex-inference" }
+audex-ui = { path = "crates/audex-ui" }
+
+# Runtime dependencies
+windows = "0.101.0"
+crossbeam-channel = "0.5.17"
+serde = { version = "1.0.230", features = ["derive"] }
+toml = "1.2.3"
+thiserror = "2.0.21"
+anyhow = "1.0.105"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+directories = "6.0.0"
+sha2 = "0.11.3"
+
+# Dev / test / benchmark dependencies
+rstest = "0.29.1"
+mockall = "0.15.0"
+proptest = "1.12.0"
+tempfile = "3.27.0"
+assert_cmd = "2.2.2"
+criterion = "0.8.2"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"

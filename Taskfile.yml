@@ -1,0 +1,163 @@
+version: "3"
+
+tasks:
+  setup:
+    desc: Configure Git hooks path and restore local .NET tools
+    cmds:
+      - git config core.hooksPath .githooks
+      - dotnet tool restore
+
+  dev:
+    desc: Run the application locally in smoke mode
+    cmds:
+      - cargo run -p audex-app -- --smoke
+
+  format:
+    desc: Check Rust code formatting
+    cmds:
+      - cargo fmt --all -- --check
+
+  format-fix:
+    desc: Format all Rust code in place
+    cmds:
+      - cargo fmt --all
+
+  lint:
+    desc: Run Clippy with warnings denied and check unused dependencies
+    cmds:
+      - cargo clippy --workspace --all-targets -- -D warnings
+      - cargo machete
+
+  typecheck:
+    desc: Typecheck all workspace targets with warnings denied
+    env:
+      RUSTFLAGS: "-D warnings"
+    cmds:
+      - cargo check --workspace --all-targets
+
+  build:
+    desc: Build the workspace in debug mode
+    cmds:
+      - cargo build --workspace
+
+  build-release:
+    desc: Build the workspace in release mode
+    cmds:
+      - cargo build --workspace --release
+
+  check-deny:
+    desc: Check advisories, licenses, bans, and sources via cargo-deny
+    cmds:
+      - cargo deny check
+
+  check-dup:
+    desc: Check for duplicated code across Rust crates via jscpd
+    cmds:
+      # renovate: datasource=npm depName=jscpd
+      - npx --yes jscpd@5.4.3 --config .jscpd.json
+
+  check-secrets:
+    desc: Scan workspace for leaked secrets via gitleaks
+    cmds:
+      - gitleaks detect --no-git --config .gitleaks.toml --redact
+
+  check-docs:
+    desc: Lint Markdown documentation via rumdl
+    cmds:
+      - rumdl check .
+
+  check-workflows:
+    desc: Lint and audit GitHub Actions workflows via actionlint and zizmor
+    cmds:
+      - actionlint
+      - zizmor .github/workflows
+
+  check:
+    desc: Run all static checks
+    deps: []
+    cmds:
+      - task: format
+      - task: lint
+      - task: typecheck
+      - task: check-deny
+      - task: check-dup
+      - task: check-secrets
+      - task: check-docs
+      - task: check-workflows
+
+  test-unit:
+    desc: Run unit and property tests
+    cmds:
+      - cargo nextest run --workspace --lib
+
+  test-component:
+    desc: Run Direct2D WARP offscreen component and screenshot baseline tests
+    cmds:
+      - cargo nextest run -p audex-ui --test component_render
+
+  test-integration:
+    desc: Run cross-crate pipeline integration tests
+    cmds:
+      - cargo nextest run -p audex-app --test integration_pipeline
+
+  test-security:
+    desc: Run security test cases
+    cmds:
+      - cargo nextest run -p audex-core --test security_tests
+
+  test-migration:
+    desc: Run versioned config/state migration tests
+    cmds:
+      - cargo nextest run -p audex-core --test migration_tests
+
+  test-e2e:
+    desc: Run end-to-end binary tests
+    cmds:
+      - cargo nextest run -p audex-app --test e2e_smoke
+
+  test-smoke:
+    desc: Run desktop smoke check against compiled binary
+    cmds:
+      - cargo nextest run -p audex-app --test e2e_smoke smoke
+
+  test-perf:
+    desc: Run Criterion benchmarks and smoke latency/memory checks
+    aliases:
+      - perf
+    cmds:
+      - |
+        if command -v pwsh >/dev/null 2>&1; then
+          pwsh -NoProfile -File scripts/test-perf.ps1
+        else
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test-perf.ps1
+        fi
+
+  test-all:
+    desc: Run all functional, security, migration, component, integration, and E2E test subjects
+    cmds:
+      - task: test-unit
+      - task: test-component
+      - task: test-integration
+      - task: test-security
+      - task: test-migration
+      - task: test-e2e
+
+  migrate:
+    desc: Run local config/state migrations
+    cmds:
+      - cargo run -p audex-app -- --migrate
+
+  rebuild:
+    desc: Rebuild/reset the local model cache directory
+    cmds:
+      - cargo run -p audex-app -- --rebuild-cache
+
+  package:
+    desc: Package portable .zip and WiX .msi installer into dist/
+    cmds:
+      - |
+        if command -v pwsh >/dev/null 2>&1; then
+          pwsh -NoProfile -File scripts/package-release.ps1
+        else
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1
+        fi

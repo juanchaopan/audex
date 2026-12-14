@@ -1,0 +1,10 @@
+#![deny(unsafe_code)]
+
+//! Pure domain logic, configuration, versioned migrations, storage helpers,
+//! cache management, and adapter port traits for Audex.
+
+pub mod cache;
+pub mod config;
+pub mod migrations;
+pub mod ports;
+pub mod storage;

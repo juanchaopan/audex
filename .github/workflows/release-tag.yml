@@ -1,0 +1,88 @@
+name: Release Tag
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  release-tag:
+    name: release-tag
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Create tag and GitHub Release on release commits
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $subject = (& git log -1 --pretty=%s $env:COMMIT_SHA).Trim()
+          if ($subject -notmatch '^chore\(release\): ') {
+            Write-Host "Commit '$subject' is not a release commit; skipping release tag."
+            exit 0
+          }
+
+          $version = ([System.IO.File]::ReadAllText('VERSION')).Trim()
+          if ($version -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid VERSION value: '$version'"
+          }
+
+          $tag = "v$version"
+          $prevPref = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          & git rev-parse "refs/tags/$tag" 2>$null | Out-Null
+          $tagExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevPref
+
+          if ($tagExists) {
+            Write-Host "Tag $tag already exists; skipping."
+            exit 0
+          }
+
+          $notes = "Release $tag"
+          if (Test-Path -LiteralPath 'CHANGELOG.md') {
+            $changelogLines = Get-Content -LiteralPath 'CHANGELOG.md'
+            $capturing = $false
+            $sectionLines = New-Object System.Collections.Generic.List[string]
+            $escapedVer = [Regex]::Escape($version)
+            foreach ($line in $changelogLines) {
+              if ($line -match "^## \[$escapedVer\]") {
+                $capturing = $true
+                continue
+              }
+              if ($capturing -and $line -match '^## \[') {
+                break
+              }
+              if ($capturing) {
+                $sectionLines.Add($line)
+              }
+            }
+            $extracted = ($sectionLines -join "`n").Trim()
+            if (-not [string]::IsNullOrWhiteSpace($extracted)) {
+              $notes = $extracted
+            }
+          }
+
+          $notesFile = Join-Path ([System.IO.Path]::GetTempPath()) "release-notes-$version.md"
+          [System.IO.File]::WriteAllText($notesFile, $notes + "`n")
+
+          & gh release create $tag `
+            --target $env:COMMIT_SHA `
+            --title $tag `
+            --notes-file $notesFile
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release create failed for $tag."
+          }
