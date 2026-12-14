@@ -1,38 +1,93 @@
-//! Direct2D/DirectWrite/WIC WARP software offscreen component rendering tests.
+//! Direct2D/DirectWrite/WIC WARP software offscreen component rendering and pixel-baseline tests.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 
-use audex_ui::{PNG_MAGIC, UiError, decode_png_rgba, render_subtitle_surface_png};
+use audex_core::ports::{OverlayPresenter, SpeakerLabel, SubtitleLine, SubtitleSnapshot};
+use audex_ui::{
+    ALL_TRAY_STATES, OwnedIcon, PNG_MAGIC, UiError, WarpOverlayPresenter, create_tray_hicon,
+    decode_png_rgba, render_subtitle_snapshot_png, render_subtitle_surface_png,
+    render_tray_icon_rgba, render_tray_states_strip_png,
+};
 
 const BANNER_TEXT: &str = "Audex \u{2014} Ready";
 const BANNER_WIDTH: u32 = 480;
 const BANNER_HEIGHT: u32 = 96;
 
-fn baseline_path() -> PathBuf {
+const OVERLAY_18PT_WIDTH: u32 = 580;
+const OVERLAY_18PT_HEIGHT: u32 = 210;
+
+const OVERLAY_24PT_HIDPI_WIDTH: u32 = 1120;
+const OVERLAY_24PT_HIDPI_HEIGHT: u32 = 520;
+
+fn baseline_path(file_name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("__screenshots__")
-        .join("skeleton_overlay.png")
+        .join(file_name)
 }
 
-#[test]
-fn skeleton_overlay_matches_pixel_baseline() {
-    let actual_png = render_subtitle_surface_png(BANNER_TEXT, BANNER_WIDTH, BANNER_HEIGHT)
-        .expect("WARP software render must succeed");
+fn active_sample_snapshot(font_size_pt: u16) -> SubtitleSnapshot {
+    SubtitleSnapshot {
+        visible: true,
+        font_size_pt,
+        lines: vec![
+            SubtitleLine {
+                timestamp_hhmm: "14:32".to_owned(),
+                speaker: SpeakerLabel::Me,
+                text: "Let's confirm the Q4 release checklist before we wrap up.".to_owned(),
+                is_final: true,
+                overlap: false,
+            },
+            SubtitleLine {
+                timestamp_hhmm: "14:32".to_owned(),
+                speaker: SpeakerLabel::RemoteSpeaker(1),
+                text: "下周三发布前完成压力测试，DirectML 显存已稳定在 0 MB 空闲。".to_owned(),
+                is_final: true,
+                overlap: false,
+            },
+            SubtitleLine {
+                timestamp_hhmm: "14:32".to_owned(),
+                speaker: SpeakerLabel::RemoteSpeaker(2),
+                text: "I will verify the Windows installer upgrade path tonight.".to_owned(),
+                is_final: true,
+                overlap: true,
+            },
+            SubtitleLine {
+                timestamp_hhmm: "14:32".to_owned(),
+                speaker: SpeakerLabel::Me,
+                text: "Great, then I'll tag the release candidate right after...".to_owned(),
+                is_final: false,
+                overlap: false,
+            },
+        ],
+    }
+}
 
+fn assert_png_matches_baseline(
+    actual_png: &[u8],
+    baseline_file: &str,
+    expected_dims: Option<(u32, u32)>,
+) -> (u32, u32, Vec<u8>) {
     assert!(
         actual_png.starts_with(&PNG_MAGIC),
-        "rendered output must be a valid PNG"
+        "rendered output for {baseline_file} must be a valid PNG"
     );
 
-    let path = baseline_path();
+    let (actual_w, actual_h, actual_rgba) =
+        decode_png_rgba(actual_png).expect("decode rendered PNG");
+    if let Some((exp_w, exp_h)) = expected_dims {
+        assert_eq!((actual_w, actual_h), (exp_w, exp_h));
+    }
+
+    let path = baseline_path(baseline_file);
     if std::env::var("UPDATE_SCREENSHOTS").ok().as_deref() == Some("1") {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).expect("create __screenshots__ directory");
         }
-        fs::write(&path, &actual_png).expect("write updated screenshot baseline");
-        return;
+        fs::write(&path, actual_png).expect("write updated screenshot baseline");
+        return (actual_w, actual_h, actual_rgba);
     }
 
     let expected_png = fs::read(&path).unwrap_or_else(|err| {
@@ -41,9 +96,6 @@ fn skeleton_overlay_matches_pixel_baseline() {
             path.display()
         )
     });
-
-    let (actual_w, actual_h, actual_rgba) =
-        decode_png_rgba(&actual_png).expect("decode rendered PNG");
     let (expected_w, expected_h, expected_rgba) =
         decode_png_rgba(&expected_png).expect("decode baseline PNG");
 
@@ -53,7 +105,6 @@ fn skeleton_overlay_matches_pixel_baseline() {
         "screenshot dimensions mismatch for {} (expected {expected_w}x{expected_h}, got {actual_w}x{actual_h})",
         path.display()
     );
-    assert_eq!((actual_w, actual_h), (BANNER_WIDTH, BANNER_HEIGHT));
 
     if actual_rgba != expected_rgba {
         let first_diff_pixel = actual_rgba
@@ -81,6 +132,108 @@ fn skeleton_overlay_matches_pixel_baseline() {
             path.display()
         );
     }
+
+    (actual_w, actual_h, actual_rgba)
+}
+
+#[test]
+fn skeleton_overlay_matches_pixel_baseline() {
+    let actual_png = render_subtitle_surface_png(BANNER_TEXT, BANNER_WIDTH, BANNER_HEIGHT)
+        .expect("WARP software render must succeed");
+    assert_png_matches_baseline(
+        &actual_png,
+        "skeleton_overlay.png",
+        Some((BANNER_WIDTH, BANNER_HEIGHT)),
+    );
+}
+
+#[test]
+fn subtitle_overlay_active_18pt_matches_baseline() {
+    let snapshot = active_sample_snapshot(18);
+    let actual_png =
+        render_subtitle_snapshot_png(&snapshot, OVERLAY_18PT_WIDTH, OVERLAY_18PT_HEIGHT, 96.0)
+            .expect("18pt WARP overlay render must succeed");
+
+    let (_, _, rgba) = assert_png_matches_baseline(
+        &actual_png,
+        "subtitle_overlay_active_18pt.png",
+        Some((OVERLAY_18PT_WIDTH, OVERLAY_18PT_HEIGHT)),
+    );
+    assert!(
+        rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 200),
+        "visible active subtitle overlay must contain opaque card and text pixels"
+    );
+
+    let mut presenter = WarpOverlayPresenter::new(OVERLAY_18PT_WIDTH, OVERLAY_18PT_HEIGHT, 96.0);
+    presenter.present(&snapshot).expect("presenter render");
+    assert_eq!(presenter.last_snapshot(), Some(&snapshot));
+    let presented_rgba = decode_png_rgba(presenter.last_png().expect("png")).expect("decode");
+    assert_eq!(presented_rgba.2, rgba);
+}
+
+#[test]
+fn subtitle_overlay_active_24pt_hidpi_matches_baseline() {
+    let snapshot = active_sample_snapshot(24);
+    let actual_png = render_subtitle_snapshot_png(
+        &snapshot,
+        OVERLAY_24PT_HIDPI_WIDTH,
+        OVERLAY_24PT_HIDPI_HEIGHT,
+        144.0,
+    )
+    .expect("24pt 144 DPI WARP overlay render must succeed");
+
+    let (_, _, rgba) = assert_png_matches_baseline(
+        &actual_png,
+        "subtitle_overlay_active_24pt_hidpi.png",
+        Some((OVERLAY_24PT_HIDPI_WIDTH, OVERLAY_24PT_HIDPI_HEIGHT)),
+    );
+    assert!(
+        rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 200),
+        "24pt HiDPI overlay must render visible pixels"
+    );
+}
+
+#[test]
+fn subtitle_overlay_idle_is_fully_transparent() {
+    let hidden = SubtitleSnapshot::hidden(18);
+    let actual_png =
+        render_subtitle_snapshot_png(&hidden, OVERLAY_18PT_WIDTH, OVERLAY_18PT_HEIGHT, 96.0)
+            .expect("idle WARP overlay render must succeed");
+
+    let (_, _, rgba) = assert_png_matches_baseline(
+        &actual_png,
+        "subtitle_overlay_idle.png",
+        Some((OVERLAY_18PT_WIDTH, OVERLAY_18PT_HEIGHT)),
+    );
+    assert!(
+        rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 0),
+        "idle hidden overlay must have exact zero alpha on every pixel"
+    );
+}
+
+#[test]
+fn tray_icons_all_five_states_match_baseline() {
+    let mut signatures = HashSet::new();
+    for state in ALL_TRAY_STATES {
+        let icon_rgba = render_tray_icon_rgba(state, 32);
+        assert_eq!(icon_rgba.len(), 32 * 32 * 4);
+        assert!(
+            icon_rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 200),
+            "tray icon for {state} must have visible pixels"
+        );
+        assert!(
+            signatures.insert(icon_rgba),
+            "tray icon for {state} must have a distinct pixel signature"
+        );
+
+        let hicon = create_tray_hicon(state).expect("create Win32 HICON");
+        let owned = OwnedIcon::from_raw(hicon);
+        assert!(!owned.handle().is_invalid());
+    }
+    assert_eq!(signatures.len(), 5);
+
+    let strip_png = render_tray_states_strip_png().expect("render 5-state tray strip PNG");
+    assert_png_matches_baseline(&strip_png, "tray_icons_5states.png", None);
 }
 
 #[test]
@@ -107,6 +260,10 @@ fn warp_rendering_is_deterministic_and_validates_dimensions() {
     assert!(matches!(
         render_subtitle_surface_png(BANNER_TEXT, BANNER_WIDTH, 0),
         Err(UiError::InvalidDimensions { height: 0, .. })
+    ));
+    assert!(matches!(
+        render_subtitle_snapshot_png(&SubtitleSnapshot::hidden(18), 400, 120, 0.0),
+        Err(UiError::InvalidDpi { .. })
     ));
     assert!(matches!(
         decode_png_rgba(b"not a valid png"),

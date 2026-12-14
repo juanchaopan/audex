@@ -8,8 +8,11 @@ publish = false
 
 [dependencies]
 audex-core.workspace = true
+crossbeam-channel.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 windows = { workspace = true, features = [
+    "Foundation_Numerics",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
@@ -22,6 +25,8 @@ windows = { workspace = true, features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Power",
     "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
