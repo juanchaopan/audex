@@ -32,6 +32,18 @@ try {
         }
     }
 
+    $ortRuntimeDir = Join-Path $repoRoot 'target\ort-runtime'
+    $fetchOrtScript = Join-Path $PSScriptRoot 'fetch-ort-directml.ps1'
+    & $fetchOrtScript -OutputDir $ortRuntimeDir
+
+    $ortDllPath = Join-Path $ortRuntimeDir 'onnxruntime.dll'
+    $directMlDllPath = Join-Path $ortRuntimeDir 'DirectML.dll'
+    foreach ($dll in @($ortDllPath, $directMlDllPath)) {
+        if (-not (Test-Path -LiteralPath $dll)) {
+            throw "Required runtime DLL missing after fetch: '$dll'"
+        }
+    }
+
     $distDir = Join-Path $repoRoot 'dist'
     New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 
@@ -42,6 +54,8 @@ try {
     New-Item -ItemType Directory -Force -Path $stagingDir | Out-Null
     try {
         Copy-Item -LiteralPath $binPath -Destination (Join-Path $stagingDir 'audex.exe')
+        Copy-Item -LiteralPath $ortDllPath -Destination (Join-Path $stagingDir 'onnxruntime.dll')
+        Copy-Item -LiteralPath $directMlDllPath -Destination (Join-Path $stagingDir 'DirectML.dll')
         Copy-Item -LiteralPath (Join-Path $repoRoot 'README.md') -Destination (Join-Path $stagingDir 'README.md')
         Copy-Item -LiteralPath (Join-Path $repoRoot 'CHANGELOG.md') -Destination (Join-Path $stagingDir 'CHANGELOG.md')
 
@@ -64,7 +78,7 @@ try {
         Remove-Item -LiteralPath $msiPath -Force
     }
 
-    & dotnet wix --acceptEula wix7 build 'installer\audex.wxs' -arch x64 -d "Version=$msiVersion" -d 'BinPath=target\release\audex.exe' -o $msiPath
+    & dotnet wix --acceptEula wix7 build 'installer\audex.wxs' -arch x64 -d "Version=$msiVersion" -d 'BinPath=target\release\audex.exe' -d "OrtDllPath=$ortDllPath" -d "DirectMlDllPath=$directMlDllPath" -o $msiPath
     if ($LASTEXITCODE -ne 0) {
         throw 'WiX MSI build failed.'
     }

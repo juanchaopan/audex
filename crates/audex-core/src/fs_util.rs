@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Returns `true` if `path` uses a Windows UNC share, verbatim UNC, verbatim, or device namespace prefix.
+/// Returns `true` if `path` uses a Windows UNC share, verbatim UNC, verbatim, verbatim disk,
+/// or device namespace prefix.
 pub(crate) fn is_unc_or_device_path(path: &Path) -> bool {
     let has_disallowed_prefix = path.components().any(|component| {
         matches!(
@@ -19,6 +20,7 @@ pub(crate) fn is_unc_or_device_path(path: &Path) -> bool {
                         | Prefix::VerbatimUNC(_, _)
                         | Prefix::DeviceNS(_)
                         | Prefix::Verbatim(_)
+                        | Prefix::VerbatimDisk(_)
                 )
         )
     });

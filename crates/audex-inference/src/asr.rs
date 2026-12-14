@@ -1,0 +1,2165 @@
+//! Multi-profile ONNX Runtime ASR engine supporting all 7 pinned catalog profiles:
+//! - Streaming Zipformer transducers (`streaming-bilingual-zh-en`, `streaming-en`)
+//! - `SenseVoice` CTC (`sense-voice-cjk-en`)
+//! - Moonshine Base seq2seq (`moonshine-base-en`)
+//! - Whisper Base INT8 & FP32 (`whisper-base-int8`, `whisper-base-fp32-gpu`)
+//! - Parakeet-TDT 0.6B v3 (`parakeet-tdt-0.6b-v3-int8`)
+//!
+//! Maintains strictly independent per-source (`Me` vs `Remote`) streaming/chunked state
+//! and routes `Remote` utterances through [`RemoteDiarizer`] when enabled.
+
+use std::borrow::Cow;
+use std::fs;
+use std::path::Path;
+
+use audex_core::catalog::{ExecutionProvider, ModelKind, find_profile};
+use audex_core::ports::{AudioSource, SpeakerLabel};
+use ort::session::{Session, SessionInputValue};
+use ort::value::{Outlet, TensorElementType, TensorRef, ValueType};
+use serde_json::Value;
+use tracing::debug;
+
+use crate::diarization::RemoteDiarizer;
+use crate::features::{
+    FbankConfig, TextTokenizer, WindowKind, apply_cmvn_flat, argmax_f32, extract_kaldi_fbank_flat,
+    extract_whisper_log_mel,
+};
+use crate::ipc::{IpcAudioChunk, WorkerResponse};
+use crate::runtime::{
+    InferenceError, ResolvedEpPlan, build_session, resolve_execution_provider, session_run_err,
+};
+use crate::vad::compute_rms;
+
+/// Streaming increment size for Zipformer profiles (`160 ms` at 16 kHz).
+pub const STREAMING_CHUNK_SAMPLES: usize = 2_560;
+
+/// Rolling partial cadence for chunked ASR profiles (`800 ms` at 16 kHz).
+pub const CHUNKED_PARTIAL_STRIDE_SAMPLES: usize = 12_800;
+
+/// Trailing silence duration (`640 ms` at 16 kHz) that triggers utterance finalization.
+pub const ENDPOINT_SILENCE_SAMPLES: usize = 10_240;
+
+/// Maximum buffered utterance length (`15 s` at 16 kHz) before forced finalization.
+pub const MAX_UTTERANCE_SAMPLES: usize = 240_000;
+
+/// Minimum speech duration (`160 ms` at 16 kHz) required to run chunked ASR.
+const MIN_UTTERANCE_SAMPLES: usize = 2_560;
+
+/// Quiet speech energy floor (~`-54 dBFS`) used inside the worker to track trailing pauses
+/// without dropping quiet speech already accepted by Silero VAD.
+const SPEECH_ACTIVITY_RMS_THRESHOLD: f32 = 0.002;
+
+const KALDI_HOP_SAMPLES: usize = 160;
+const KALDI_WIN_SAMPLES: usize = 400;
+const KALDI_FEAT_DIM: usize = 80;
+const DEFAULT_ZIPFORMER_T: usize = 39;
+const DEFAULT_ZIPFORMER_DECODE_CHUNK_LEN: usize = 32;
+const DEFAULT_ZIPFORMER_PAD_LENGTH: usize = 7;
+const MAX_TDT_SYMBOLS_PER_STEP: usize = 8;
+
+/// Cached dynamic tensor value held across streaming encoder or autoregressive decoder steps.
+#[derive(Debug, Clone, PartialEq)]
+enum TensorState {
+    F32 { shape: Vec<usize>, data: Vec<f32> },
+    I64 { shape: Vec<usize>, data: Vec<i64> },
+}
+
+impl TensorState {
+    fn from_shape_and_type(shape: Vec<usize>, ty: TensorElementType) -> Option<Self> {
+        let numel: usize = shape.iter().copied().product();
+        match ty {
+            TensorElementType::Float32 => Some(Self::F32 {
+                shape,
+                data: vec![0.0_f32; numel],
+            }),
+            TensorElementType::Int64 => Some(Self::I64 {
+                shape,
+                data: vec![0_i64; numel],
+            }),
+            _ => None,
+        }
+    }
+
+    fn zeros_for_outlet(outlet: &Outlet, dynamic_dim: usize) -> Option<Self> {
+        let ValueType::Tensor { ty, shape, .. } = outlet.dtype() else {
+            return None;
+        };
+        let dims: Vec<usize> = shape
+            .iter()
+            .map(|&d| {
+                if d < 0 {
+                    dynamic_dim
+                } else {
+                    usize::try_from(d).unwrap_or(1)
+                }
+            })
+            .collect();
+        Self::from_shape_and_type(dims, *ty)
+    }
+
+    fn zeros_for_kv_cache_outlet(outlet: &Outlet) -> Option<Self> {
+        let ValueType::Tensor { ty, shape, .. } = outlet.dtype() else {
+            return None;
+        };
+        let dims = resolve_kv_cache_shape(shape);
+        Self::from_shape_and_type(dims, *ty)
+    }
+
+    fn zeros_for_zipformer_outlet(
+        outlet: &Outlet,
+        left_context_len: Option<usize>,
+    ) -> Option<Self> {
+        let ValueType::Tensor { ty, shape, .. } = outlet.dtype() else {
+            return None;
+        };
+        let dims = resolve_zipformer_state_shape(outlet.name(), shape, left_context_len);
+        Self::from_shape_and_type(dims, *ty)
+    }
+
+    /// Borrows this tensor state as a zero-copy [`SessionInputValue`] view.
+    fn as_input_value(&self) -> Result<SessionInputValue<'_>, InferenceError> {
+        match self {
+            Self::F32 { shape, data } => {
+                TensorRef::from_array_view((shape.as_slice(), data.as_slice()))
+                    .map(Into::into)
+                    .map_err(session_run_err("state_tensor_f32"))
+            }
+            Self::I64 { shape, data } => {
+                TensorRef::from_array_view((shape.as_slice(), data.as_slice()))
+                    .map(Into::into)
+                    .map_err(session_run_err("state_tensor_i64"))
+            }
+        }
+    }
+
+    /// Updates shape and data in place, reusing existing `Vec` capacity across decoder steps.
+    fn update_from_output(&mut self, output: &ort::value::DynValue) -> Result<(), InferenceError> {
+        match self {
+            Self::F32 { shape, data } => {
+                let (out_shape, slice) = output
+                    .try_extract_tensor::<f32>()
+                    .map_err(session_run_err("extract_state_f32"))?;
+                shape.clear();
+                shape.extend(out_shape.iter().map(|&d| usize::try_from(d).unwrap_or(0)));
+                data.clear();
+                data.extend_from_slice(slice);
+            }
+            Self::I64 { shape, data } => {
+                let (out_shape, slice) = output
+                    .try_extract_tensor::<i64>()
+                    .map_err(session_run_err("extract_state_i64"))?;
+                shape.clear();
+                shape.extend(out_shape.iter().map(|&d| usize::try_from(d).unwrap_or(0)));
+                data.clear();
+                data.extend_from_slice(slice);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Resolves initial KV-cache tensor dimensions from an ONNX outlet shape:
+/// axis `0` (batch) always resolves dynamic dims to `1`, while dynamic sequence axes (`>= 1`)
+/// resolve to `0` so 4D KV caches initialize to `[1, num_heads, 0, head_dim]`.
+fn resolve_kv_cache_shape(shape: &[i64]) -> Vec<usize> {
+    shape
+        .iter()
+        .enumerate()
+        .map(|(axis, &d)| {
+            if d < 0 {
+                usize::from(axis == 0)
+            } else {
+                usize::try_from(d).unwrap_or(1)
+            }
+        })
+        .collect()
+}
+
+/// Resolves initial streaming Zipformer encoder state dimensions from an ONNX outlet shape
+/// and optional `left_context_len` metadata.
+fn resolve_zipformer_state_shape(
+    name: &str,
+    shape: &[i64],
+    left_context_len: Option<usize>,
+) -> Vec<usize> {
+    let is_kv_cache = name.contains("cached_key") || name.contains("cached_val");
+    shape
+        .iter()
+        .enumerate()
+        .map(|(axis, &d)| {
+            if d >= 0 {
+                usize::try_from(d).unwrap_or(1)
+            } else if is_kv_cache && shape.len() == 4 && axis == 1 {
+                left_context_len.unwrap_or(0)
+            } else {
+                1
+            }
+        })
+        .collect()
+}
+
+/// Extracts complete Kaldi fbank frames (`snip_edges = true`) from `fbank_tail + new_samples`,
+/// draining exact `num_frames * hop_len` samples so zero frames are duplicated or skipped
+/// across consecutive streaming chunks.
+fn extract_streaming_fbank_frames(
+    fbank_tail: &mut Vec<f32>,
+    new_samples: &[f32],
+) -> (Vec<f32>, usize, usize) {
+    if !new_samples.is_empty() {
+        fbank_tail.extend_from_slice(new_samples);
+    }
+    let cfg = FbankConfig {
+        snip_edges: true,
+        ..FbankConfig::default()
+    };
+    let (flat, num_frames, feat_dim) = extract_kaldi_fbank_flat(fbank_tail, &cfg);
+    if num_frames > 0 {
+        let consume = (num_frames * KALDI_HOP_SAMPLES).min(fbank_tail.len());
+        fbank_tail.drain(..consume);
+    }
+    (flat, num_frames, feat_dim)
+}
+
+#[derive(Debug, Clone)]
+struct ZipformerStateSpec {
+    input_name: String,
+    output_index: usize,
+    initial: TensorState,
+}
+
+/// Per-stream recurrent transducer state for streaming Zipformer models.
+#[derive(Debug, Clone)]
+struct ZipformerStreamState {
+    encoder_states: Vec<TensorState>,
+    hyp_tokens: Vec<i64>,
+    context_size: usize,
+    blank_id: i64,
+    last_emitted_text: String,
+    fbank_tail: Vec<f32>,
+    feature_queue: Vec<f32>,
+}
+
+impl ZipformerStreamState {
+    fn from_model(model: &ZipformerModel) -> Self {
+        Self {
+            encoder_states: model
+                .state_specs
+                .iter()
+                .map(|s| s.initial.clone())
+                .collect(),
+            hyp_tokens: Vec::new(),
+            context_size: model.context_size,
+            blank_id: 0,
+            last_emitted_text: String::new(),
+            fbank_tail: Vec::new(),
+            feature_queue: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self, model: &ZipformerModel) {
+        self.encoder_states.clear();
+        self.encoder_states
+            .extend(model.state_specs.iter().map(|s| s.initial.clone()));
+        self.hyp_tokens.clear();
+        self.last_emitted_text.clear();
+        self.fbank_tail.clear();
+        self.feature_queue.clear();
+    }
+
+    fn decoder_context(&self) -> Vec<i64> {
+        let mut ctx = vec![self.blank_id; self.context_size];
+        let take = self.hyp_tokens.len().min(self.context_size);
+        let start_src = self.hyp_tokens.len() - take;
+        let start_dst = self.context_size - take;
+        ctx[start_dst..].copy_from_slice(&self.hyp_tokens[start_src..]);
+        ctx
+    }
+}
+
+struct ZipformerModel {
+    encoder: Session,
+    decoder: Session,
+    joiner: Session,
+    tokenizer: TextTokenizer,
+    active_ep: ExecutionProvider,
+    fallback_reason: Option<String>,
+    chunk_t: usize,
+    decode_chunk_len: usize,
+    pad_length: usize,
+    context_size: usize,
+    encoder_has_x_lens: bool,
+    state_specs: Vec<ZipformerStateSpec>,
+    decoder_in_name: String,
+    joiner_in0_name: String,
+    joiner_in1_name: String,
+}
+
+impl ZipformerModel {
+    fn load(
+        model_dir: &Path,
+        encoder_file: &str,
+        decoder_file: &str,
+        joiner_file: &str,
+        tokens_file: &str,
+        plan: &ResolvedEpPlan,
+    ) -> Result<Self, InferenceError> {
+        let enc_built = build_session(&model_dir.join(encoder_file), plan)?;
+        let dec_built = build_session(&model_dir.join(decoder_file), plan)?;
+        let join_built = build_session(&model_dir.join(joiner_file), plan)?;
+        let tokenizer = TextTokenizer::from_tokens_txt(&model_dir.join(tokens_file))?;
+
+        let fallback_reason = enc_built
+            .fallback_reason
+            .or(dec_built.fallback_reason)
+            .or(join_built.fallback_reason);
+
+        let encoder = enc_built.session;
+        let decoder = dec_built.session;
+        let joiner = join_built.session;
+
+        let meta_usize = |key: &str| -> Option<usize> {
+            encoder
+                .metadata()
+                .ok()
+                .and_then(|m| m.custom(key))
+                .and_then(|raw| raw.trim().parse::<usize>().ok())
+        };
+        let static_x_t = encoder
+            .inputs()
+            .iter()
+            .find(|o| o.name() == "x")
+            .and_then(|o| match o.dtype() {
+                ValueType::Tensor { shape, .. } => shape
+                    .get(1)
+                    .copied()
+                    .and_then(|d| usize::try_from(d).ok())
+                    .filter(|&n| n > 0),
+                _ => None,
+            });
+        let left_context_len = meta_usize("left_context_len");
+        let pad_length = meta_usize("pad_length").unwrap_or(DEFAULT_ZIPFORMER_PAD_LENGTH);
+        let chunk_t = meta_usize("T")
+            .or(static_x_t)
+            .unwrap_or(DEFAULT_ZIPFORMER_T)
+            .max(1);
+        let decode_chunk_len = meta_usize("decode_chunk_len")
+            .unwrap_or_else(|| {
+                chunk_t
+                    .saturating_sub(pad_length)
+                    .max(1)
+                    .min(DEFAULT_ZIPFORMER_DECODE_CHUNK_LEN.min(chunk_t))
+            })
+            .clamp(1, chunk_t);
+
+        let encoder_has_x_lens = encoder.inputs().iter().any(|o| o.name() == "x_lens");
+        let enc_out_names: Vec<String> = encoder
+            .outputs()
+            .iter()
+            .map(|o| o.name().to_owned())
+            .collect();
+
+        let mut state_specs = Vec::new();
+        let mut positional_idx = 0_usize;
+        for outlet in encoder.inputs() {
+            let name = outlet.name();
+            if name == "x" || name == "x_lens" {
+                continue;
+            }
+            if let Some(initial) = TensorState::zeros_for_zipformer_outlet(outlet, left_context_len)
+            {
+                let new_name = format!("new_{name}");
+                let out_name = format!("{name}_out");
+                let output_index = enc_out_names
+                    .iter()
+                    .position(|n| n == &new_name || n == &out_name || n == name)
+                    .unwrap_or_else(|| {
+                        (positional_idx + 1).min(enc_out_names.len().saturating_sub(1))
+                    });
+                state_specs.push(ZipformerStateSpec {
+                    input_name: name.to_owned(),
+                    output_index,
+                    initial,
+                });
+                positional_idx += 1;
+            }
+        }
+
+        let context_size = decoder
+            .inputs()
+            .first()
+            .and_then(|o| match o.dtype() {
+                ValueType::Tensor { shape, .. } => {
+                    shape.last().copied().and_then(|d| usize::try_from(d).ok())
+                }
+                _ => None,
+            })
+            .filter(|&n| n > 0)
+            .unwrap_or(2);
+        let decoder_in_name = decoder
+            .inputs()
+            .first()
+            .map_or("y", Outlet::name)
+            .to_owned();
+        let joiner_in0_name = joiner
+            .inputs()
+            .first()
+            .map_or("encoder_out", Outlet::name)
+            .to_owned();
+        let joiner_in1_name = joiner
+            .inputs()
+            .get(1)
+            .map_or("decoder_out", Outlet::name)
+            .to_owned();
+
+        Ok(Self {
+            encoder,
+            decoder,
+            joiner,
+            tokenizer,
+            active_ep: enc_built.active_ep,
+            fallback_reason,
+            chunk_t,
+            decode_chunk_len,
+            pad_length,
+            context_size,
+            encoder_has_x_lens,
+            state_specs,
+            decoder_in_name,
+            joiner_in0_name,
+            joiner_in1_name,
+        })
+    }
+
+    fn new_stream_state(&self) -> ZipformerStreamState {
+        ZipformerStreamState::from_model(self)
+    }
+
+    fn decode_chunk(
+        &mut self,
+        state: &mut ZipformerStreamState,
+        samples_16k: &[f32],
+    ) -> Result<String, InferenceError> {
+        if !samples_16k.is_empty() {
+            let (flat, num_frames, feat_dim) =
+                extract_streaming_fbank_frames(&mut state.fbank_tail, samples_16k);
+            if num_frames > 0 && feat_dim == KALDI_FEAT_DIM {
+                state.feature_queue.extend_from_slice(&flat);
+            }
+        }
+
+        self.drain_ready_windows(state)?;
+        Ok(self.tokenizer.decode_ids(&state.hyp_tokens))
+    }
+
+    fn finalize_stream(
+        &mut self,
+        state: &mut ZipformerStreamState,
+        tail_samples: &[f32],
+    ) -> Result<String, InferenceError> {
+        if !tail_samples.is_empty() {
+            let (flat, num_frames, feat_dim) =
+                extract_streaming_fbank_frames(&mut state.fbank_tail, tail_samples);
+            if num_frames > 0 && feat_dim == KALDI_FEAT_DIM {
+                state.feature_queue.extend_from_slice(&flat);
+            }
+        }
+
+        // Append trailing silence so final syllables are flushed through the lookahead window.
+        let tail_zeros = vec![0.0_f32; self.pad_length * KALDI_HOP_SAMPLES + KALDI_WIN_SAMPLES];
+        let (flat, num_frames, feat_dim) =
+            extract_streaming_fbank_frames(&mut state.fbank_tail, &tail_zeros);
+        if num_frames > 0 && feat_dim == KALDI_FEAT_DIM {
+            state.feature_queue.extend_from_slice(&flat);
+        }
+
+        self.drain_ready_windows(state)?;
+
+        let rem_frames = state.feature_queue.len() / KALDI_FEAT_DIM;
+        if rem_frames > 0 {
+            let needed = self.chunk_t * KALDI_FEAT_DIM;
+            state.feature_queue.resize(needed, 0.0);
+            let window = std::mem::take(&mut state.feature_queue);
+            self.run_encoder_window(state, &window, self.chunk_t)?;
+        }
+
+        Ok(self.tokenizer.decode_ids(&state.hyp_tokens))
+    }
+
+    fn drain_ready_windows(
+        &mut self,
+        state: &mut ZipformerStreamState,
+    ) -> Result<(), InferenceError> {
+        let window_floats = self.chunk_t * KALDI_FEAT_DIM;
+        let stride_floats = self.decode_chunk_len * KALDI_FEAT_DIM;
+        let mut offset = 0_usize;
+
+        while offset + window_floats <= state.feature_queue.len() {
+            let window = state.feature_queue[offset..offset + window_floats].to_vec();
+            if let Err(err) = self.run_encoder_window(state, &window, self.chunk_t) {
+                if offset > 0 {
+                    state.feature_queue.drain(..offset);
+                }
+                return Err(err);
+            }
+            offset += stride_floats;
+        }
+
+        if offset > 0 {
+            state.feature_queue.drain(..offset);
+        }
+        Ok(())
+    }
+
+    fn run_encoder_window(
+        &mut self,
+        state: &mut ZipformerStreamState,
+        window_flat: &[f32],
+        num_frames: usize,
+    ) -> Result<(), InferenceError> {
+        let x_lens_arr = [i64::try_from(num_frames).unwrap_or(0)];
+        let mut enc_inputs: Vec<(Cow<'_, str>, SessionInputValue<'_>)> =
+            Vec::with_capacity(self.state_specs.len() + 2);
+        enc_inputs.push((
+            Cow::Borrowed("x"),
+            TensorRef::from_array_view(([1_usize, num_frames, KALDI_FEAT_DIM], window_flat))
+                .map_err(session_run_err("zipformer_x"))?
+                .into(),
+        ));
+        if self.encoder_has_x_lens {
+            enc_inputs.push((
+                Cow::Borrowed("x_lens"),
+                TensorRef::from_array_view(([1_usize], &x_lens_arr[..]))
+                    .map_err(session_run_err("zipformer_x_lens"))?
+                    .into(),
+            ));
+        }
+        for (spec, cached) in self.state_specs.iter().zip(state.encoder_states.iter()) {
+            enc_inputs.push((
+                Cow::Borrowed(spec.input_name.as_str()),
+                cached.as_input_value()?,
+            ));
+        }
+
+        let enc_outputs = self
+            .encoder
+            .run(enc_inputs)
+            .map_err(session_run_err("zipformer_encoder"))?;
+
+        let (enc_shape, enc_data) = enc_outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(session_run_err("zipformer_encoder_out"))?;
+        let enc_frames = usize::try_from(enc_shape.get(1).copied().unwrap_or(0)).unwrap_or(0);
+        let enc_dim = usize::try_from(enc_shape.get(2).copied().unwrap_or(0)).unwrap_or(0);
+        let enc_owned = enc_data.to_vec();
+
+        for (spec, cached) in self.state_specs.iter().zip(state.encoder_states.iter_mut()) {
+            if let Some((_, out_val)) = enc_outputs.iter().nth(spec.output_index) {
+                cached.update_from_output(&out_val)?;
+            }
+        }
+        drop(enc_outputs);
+
+        if enc_frames > 0 && enc_dim > 0 {
+            self.greedy_transducer_decode(state, &enc_owned, enc_frames, enc_dim)?;
+        }
+
+        Ok(())
+    }
+
+    fn greedy_transducer_decode(
+        &mut self,
+        state: &mut ZipformerStreamState,
+        enc_out: &[f32],
+        enc_frames: usize,
+        enc_dim: usize,
+    ) -> Result<(), InferenceError> {
+        let required = enc_frames.saturating_mul(enc_dim);
+        if enc_out.len() < required {
+            return Err(InferenceError::SessionRun {
+                stage: "zipformer_encoder_out",
+                reason: format!(
+                    "Zipformer encoder output length {} smaller than required {} ({enc_frames}x{enc_dim})",
+                    enc_out.len(),
+                    required
+                ),
+            });
+        }
+
+        let mut decoder_out = self.run_decoder(&state.decoder_context())?;
+
+        for t in 0..enc_frames {
+            let start = t * enc_dim;
+            let frame_slice = &enc_out[start..start + enc_dim];
+            let enc_tensor = TensorRef::from_array_view(([1_usize, enc_dim], frame_slice))
+                .map_err(session_run_err("zipformer_joiner_enc"))?;
+            let dec_tensor =
+                TensorRef::from_array_view(([1_usize, decoder_out.len()], decoder_out.as_slice()))
+                    .map_err(session_run_err("zipformer_joiner_dec"))?;
+
+            let join_out = self
+                .joiner
+                .run(ort::inputs![
+                    self.joiner_in0_name.as_str() => enc_tensor,
+                    self.joiner_in1_name.as_str() => dec_tensor,
+                ])
+                .map_err(session_run_err("zipformer_joiner"))?;
+            let (_, logits) = join_out[0]
+                .try_extract_tensor::<f32>()
+                .map_err(session_run_err("zipformer_joiner_out"))?;
+
+            let token_id = i64::try_from(argmax_f32(logits)).unwrap_or(0);
+            drop(join_out);
+            if token_id != state.blank_id {
+                state.hyp_tokens.push(token_id);
+                decoder_out = self.run_decoder(&state.decoder_context())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn run_decoder(&mut self, context: &[i64]) -> Result<Vec<f32>, InferenceError> {
+        let tensor = TensorRef::from_array_view(([1_usize, context.len()], context))
+            .map_err(session_run_err("zipformer_decoder_in"))?;
+        let outputs = self
+            .decoder
+            .run(ort::inputs![self.decoder_in_name.as_str() => tensor])
+            .map_err(session_run_err("zipformer_decoder"))?;
+        let (_, slice) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(session_run_err("zipformer_decoder_out"))?;
+        Ok(slice.to_vec())
+    }
+
+    fn transcribe_standalone(&mut self, audio_16k: &[f32]) -> Result<String, InferenceError> {
+        let mut temp_state = self.new_stream_state();
+        self.finalize_stream(&mut temp_state, audio_16k)
+    }
+}
+
+struct SenseVoiceModel {
+    session: Session,
+    tokenizer: TextTokenizer,
+    fbank_cfg: FbankConfig,
+    neg_mean: Vec<f32>,
+    inv_stddev: Vec<f32>,
+    input_specs: Vec<(String, TensorElementType)>,
+    active_ep: ExecutionProvider,
+    fallback_reason: Option<String>,
+}
+
+impl SenseVoiceModel {
+    fn load(model_dir: &Path, plan: &ResolvedEpPlan) -> Result<Self, InferenceError> {
+        let built = build_session(&model_dir.join("model.int8.onnx"), plan)?;
+        let tokenizer = TextTokenizer::from_tokens_txt(&model_dir.join("tokens.txt"))?;
+        let (neg_mean, inv_stddev, fbank_cfg) = read_sensevoice_metadata(&built.session);
+        let input_specs = built
+            .session
+            .inputs()
+            .iter()
+            .map(|o| {
+                let ty = match o.dtype() {
+                    ValueType::Tensor { ty, .. } => *ty,
+                    _ => TensorElementType::Float32,
+                };
+                (o.name().to_owned(), ty)
+            })
+            .collect();
+
+        Ok(Self {
+            session: built.session,
+            tokenizer,
+            fbank_cfg,
+            neg_mean,
+            inv_stddev,
+            input_specs,
+            active_ep: built.active_ep,
+            fallback_reason: built.fallback_reason,
+        })
+    }
+
+    fn transcribe(&mut self, audio_16k: &[f32]) -> Result<String, InferenceError> {
+        let (mut flat, num_frames, feat_dim) = extract_kaldi_fbank_flat(audio_16k, &self.fbank_cfg);
+        if num_frames == 0 || feat_dim == 0 {
+            return Ok(String::new());
+        }
+        if !self.neg_mean.is_empty() && !self.inv_stddev.is_empty() {
+            apply_cmvn_flat(&mut flat, feat_dim, &self.neg_mean, &self.inv_stddev);
+        }
+
+        let x_len_i64 = [i64::try_from(num_frames).unwrap_or(0)];
+        let x_len_i32 = [i32::try_from(num_frames).unwrap_or(0)];
+        let lang_i64 = [0_i64];
+        let lang_i32 = [0_i32];
+        let norm_i64 = [14_i64];
+        let norm_i32 = [14_i32];
+
+        let mut inputs: Vec<(Cow<'_, str>, SessionInputValue<'_>)> =
+            Vec::with_capacity(self.input_specs.len());
+        for (name, ty) in &self.input_specs {
+            let val: SessionInputValue<'_> = match name.as_str() {
+                "x" => TensorRef::from_array_view(([1_usize, num_frames, feat_dim], &flat[..]))
+                    .map_err(session_run_err("sensevoice_x"))?
+                    .into(),
+                "x_length" => int1_view(&x_len_i32, &x_len_i64, *ty, "sensevoice_x_length")?,
+                "language" => int1_view(&lang_i32, &lang_i64, *ty, "sensevoice_language")?,
+                "text_norm" => int1_view(&norm_i32, &norm_i64, *ty, "sensevoice_text_norm")?,
+                _ => int1_view(&lang_i32, &lang_i64, *ty, "sensevoice_aux")?,
+            };
+            inputs.push((Cow::Borrowed(name.as_str()), val));
+        }
+
+        let outputs = self
+            .session
+            .run(inputs)
+            .map_err(session_run_err("sensevoice_run"))?;
+        let (shape, logits) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(session_run_err("sensevoice_logits"))?;
+
+        let vocab = usize::try_from(*shape.last().unwrap_or(&0)).unwrap_or(0);
+        if vocab == 0 {
+            return Ok(String::new());
+        }
+
+        let mut ctc_ids = Vec::new();
+        let mut prev_id = -1_i64;
+        for frame in logits.chunks_exact(vocab) {
+            let id = i64::try_from(argmax_f32(frame)).unwrap_or(0);
+            if id != 0 && id != prev_id {
+                ctc_ids.push(id);
+            }
+            prev_id = id;
+        }
+
+        Ok(self.tokenizer.decode_ids(&ctc_ids))
+    }
+}
+
+fn read_sensevoice_metadata(session: &Session) -> (Vec<f32>, Vec<f32>, FbankConfig) {
+    let mut cfg = FbankConfig::sense_voice();
+    let Ok(meta) = session.metadata() else {
+        return (Vec::new(), Vec::new(), cfg);
+    };
+    let parse_csv = |key: &str| -> Vec<f32> {
+        meta.custom(key).map_or_default(|raw| {
+            raw.split(',')
+                .filter_map(|part| part.trim().parse::<f32>().ok())
+                .collect()
+        })
+    };
+    if let Some(norm) = meta.custom("normalize_samples") {
+        cfg.sample_scale = if norm.trim() == "1" { 1.0 } else { 32_768.0 };
+    }
+    if let Some(win) = meta.custom("window_type") {
+        cfg.window_kind = match win.trim().to_ascii_lowercase().as_str() {
+            "povey" => WindowKind::Povey,
+            "hann" | "hanning" => WindowKind::Hann,
+            _ => WindowKind::Hamming,
+        };
+    }
+    if let Some(m) = meta
+        .custom("lfr_window_size")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+    {
+        cfg.lfr_m = m;
+    }
+    if let Some(n) = meta
+        .custom("lfr_window_shift")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+    {
+        cfg.lfr_n = n;
+    }
+    (parse_csv("neg_mean"), parse_csv("inv_stddev"), cfg)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Seq2SeqKind {
+    Moonshine,
+    Whisper { n_mels: usize },
+}
+
+#[derive(Debug, Clone)]
+enum Seq2SeqInputSlot {
+    InputIds(String),
+    EncoderHiddenStates(String),
+    EncoderAttentionMask(String),
+    UseCacheBranch(String),
+    PastKv { name: String, kv_idx: usize },
+}
+
+#[derive(Debug, Clone)]
+struct KvSlotSpec {
+    initial: TensorState,
+    is_decoder_kv: bool,
+    present_out_idx: Option<usize>,
+}
+
+struct Seq2SeqModel {
+    kind: Seq2SeqKind,
+    encoder: Session,
+    decoder: Session,
+    tokenizer: TextTokenizer,
+    prompt_tokens: Vec<i64>,
+    eos_token_id: i64,
+    max_decode_tokens: usize,
+    encoder_in_name: String,
+    decoder_inputs: Vec<Seq2SeqInputSlot>,
+    kv_specs: Vec<KvSlotSpec>,
+    active_ep: ExecutionProvider,
+    fallback_reason: Option<String>,
+}
+
+/// Builds the initial multilingual Whisper decoder prompt token sequence:
+/// `[<|startoftranscript|>, <|en|>, <|transcribe|>, <|notimestamps|>]` (omitting any optional
+/// token not present in the vocabulary).
+fn build_whisper_prompt_tokens(tokenizer: &TextTokenizer, cfg: Option<&Value>) -> Vec<i64> {
+    let sot = tokenizer
+        .token_id("<|startoftranscript|>")
+        .or_else(|| json_i64(cfg, "decoder_start_token_id"))
+        .unwrap_or(50_258);
+    let mut prompt = vec![sot];
+    if let Some(lang) = tokenizer.token_id("<|en|>") {
+        prompt.push(lang);
+    }
+    if let Some(transcribe) = tokenizer.token_id("<|transcribe|>") {
+        prompt.push(transcribe);
+    }
+    if let Some(notimestamps) = tokenizer.token_id("<|notimestamps|>") {
+        prompt.push(notimestamps);
+    }
+    prompt
+}
+
+/// Scales Moonshine's maximum generated tokens with audio duration (`10 tok/s`, clamped to
+/// `16..=192`) to prevent autoregressive repetition loops on short utterances.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn moonshine_max_decode_tokens(audio_samples: usize) -> usize {
+    let duration_secs = audio_samples as f32 / 16_000.0;
+    (duration_secs * 10.0).clamp(16.0, 192.0).round() as usize
+}
+
+impl Seq2SeqModel {
+    fn build_decoder_slots(decoder: &Session) -> (Vec<Seq2SeqInputSlot>, Vec<KvSlotSpec>) {
+        let output_names: Vec<String> = decoder
+            .outputs()
+            .iter()
+            .map(|o| o.name().to_owned())
+            .collect();
+
+        let mut decoder_inputs = Vec::with_capacity(decoder.inputs().len());
+        let mut kv_specs = Vec::new();
+
+        for outlet in decoder.inputs() {
+            let name = outlet.name();
+            if name == "input_ids" {
+                decoder_inputs.push(Seq2SeqInputSlot::InputIds(name.to_owned()));
+            } else if name == "encoder_hidden_states" {
+                decoder_inputs.push(Seq2SeqInputSlot::EncoderHiddenStates(name.to_owned()));
+            } else if name == "encoder_attention_mask" {
+                decoder_inputs.push(Seq2SeqInputSlot::EncoderAttentionMask(name.to_owned()));
+            } else if name == "use_cache_branch" {
+                decoder_inputs.push(Seq2SeqInputSlot::UseCacheBranch(name.to_owned()));
+            } else if let Some(suffix) = name.strip_prefix("past_key_values.")
+                && let Some(initial) = TensorState::zeros_for_kv_cache_outlet(outlet)
+            {
+                let present_name = format!("present.{suffix}");
+                let present_out_idx = output_names.iter().position(|n| n == &present_name);
+                let kv_idx = kv_specs.len();
+                kv_specs.push(KvSlotSpec {
+                    initial,
+                    is_decoder_kv: suffix.contains(".decoder."),
+                    present_out_idx,
+                });
+                decoder_inputs.push(Seq2SeqInputSlot::PastKv {
+                    name: name.to_owned(),
+                    kv_idx,
+                });
+            }
+        }
+
+        (decoder_inputs, kv_specs)
+    }
+
+    fn load_moonshine(model_dir: &Path, plan: &ResolvedEpPlan) -> Result<Self, InferenceError> {
+        let enc_built = build_session(&model_dir.join("encoder_model_int8.onnx"), plan)?;
+        let dec_built = build_session(&model_dir.join("decoder_model_merged_int8.onnx"), plan)?;
+        let tokenizer = TextTokenizer::from_hf_tokenizer_json(&model_dir.join("tokenizer.json"))?;
+        let cfg = read_json_optional(&model_dir.join("config.json"));
+        let bos = json_i64(cfg.as_ref(), "decoder_start_token_id")
+            .or_else(|| json_i64(cfg.as_ref(), "bos_token_id"))
+            .unwrap_or(1);
+        let eos = json_i64(cfg.as_ref(), "eos_token_id").unwrap_or(2);
+        let encoder_in_name = enc_built
+            .session
+            .inputs()
+            .first()
+            .map_or("input_values", Outlet::name)
+            .to_owned();
+        let (decoder_inputs, kv_specs) = Self::build_decoder_slots(&dec_built.session);
+        let fallback_reason = enc_built.fallback_reason.or(dec_built.fallback_reason);
+
+        Ok(Self {
+            kind: Seq2SeqKind::Moonshine,
+            encoder: enc_built.session,
+            decoder: dec_built.session,
+            tokenizer,
+            prompt_tokens: vec![bos],
+            eos_token_id: eos,
+            max_decode_tokens: 192,
+            encoder_in_name,
+            decoder_inputs,
+            kv_specs,
+            active_ep: enc_built.active_ep,
+            fallback_reason,
+        })
+    }
+
+    fn load_whisper(
+        model_dir: &Path,
+        int8: bool,
+        plan: &ResolvedEpPlan,
+    ) -> Result<Self, InferenceError> {
+        let (enc_name, dec_name) = if int8 {
+            ("encoder_model_int8.onnx", "decoder_model_merged_int8.onnx")
+        } else {
+            ("encoder_model.onnx", "decoder_model_merged.onnx")
+        };
+        let enc_built = build_session(&model_dir.join(enc_name), plan)?;
+        let dec_built = build_session(&model_dir.join(dec_name), plan)?;
+        let tokenizer = TextTokenizer::from_hf_tokenizer_json(&model_dir.join("tokenizer.json"))?;
+        let cfg = read_json_optional(&model_dir.join("config.json"));
+
+        let n_mels = json_i64(cfg.as_ref(), "num_mel_bins")
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(80);
+        let eos = tokenizer
+            .token_id("<|endoftext|>")
+            .or_else(|| json_i64(cfg.as_ref(), "eos_token_id"))
+            .unwrap_or(50_257);
+        let prompt_tokens = build_whisper_prompt_tokens(&tokenizer, cfg.as_ref());
+        let encoder_in_name = enc_built
+            .session
+            .inputs()
+            .first()
+            .map_or("input_features", Outlet::name)
+            .to_owned();
+        let (decoder_inputs, kv_specs) = Self::build_decoder_slots(&dec_built.session);
+        let fallback_reason = enc_built.fallback_reason.or(dec_built.fallback_reason);
+
+        Ok(Self {
+            kind: Seq2SeqKind::Whisper { n_mels },
+            encoder: enc_built.session,
+            decoder: dec_built.session,
+            tokenizer,
+            prompt_tokens,
+            eos_token_id: eos,
+            max_decode_tokens: 224,
+            encoder_in_name,
+            decoder_inputs,
+            kv_specs,
+            active_ep: enc_built.active_ep,
+            fallback_reason,
+        })
+    }
+
+    fn transcribe(&mut self, audio_16k: &[f32]) -> Result<String, InferenceError> {
+        if audio_16k.is_empty() {
+            return Ok(String::new());
+        }
+
+        let max_tokens = match self.kind {
+            Seq2SeqKind::Moonshine => moonshine_max_decode_tokens(audio_16k.len()),
+            Seq2SeqKind::Whisper { .. } => self.max_decode_tokens,
+        };
+        let (enc_shape, enc_hidden) = self.run_encoder(audio_16k)?;
+        let generated = self.greedy_decode(&enc_shape, &enc_hidden, max_tokens)?;
+        Ok(self.tokenizer.decode_ids(&generated))
+    }
+
+    fn run_encoder(&mut self, audio_16k: &[f32]) -> Result<(Vec<usize>, Vec<f32>), InferenceError> {
+        let outputs = match self.kind {
+            Seq2SeqKind::Moonshine => {
+                let sanitized: Vec<f32> = audio_16k
+                    .iter()
+                    .map(|&s| if s.is_finite() { s } else { 0.0 })
+                    .collect();
+                let tensor =
+                    TensorRef::from_array_view(([1_usize, sanitized.len()], &sanitized[..]))
+                        .map_err(session_run_err("seq2seq_encoder_in"))?;
+                self.encoder
+                    .run(ort::inputs![self.encoder_in_name.as_str() => tensor])
+                    .map_err(session_run_err("seq2seq_encoder"))?
+            }
+            Seq2SeqKind::Whisper { n_mels } => {
+                let mel = extract_whisper_log_mel(audio_16k, n_mels);
+                let tensor = TensorRef::from_array_view((
+                    [1_usize, n_mels, crate::features::WHISPER_N_FRAMES],
+                    &mel[..],
+                ))
+                .map_err(session_run_err("seq2seq_encoder_in"))?;
+                self.encoder
+                    .run(ort::inputs![self.encoder_in_name.as_str() => tensor])
+                    .map_err(session_run_err("seq2seq_encoder"))?
+            }
+        };
+
+        let (shape, data) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(session_run_err("seq2seq_encoder_out"))?;
+        let dims = shape
+            .iter()
+            .map(|&d| usize::try_from(d).unwrap_or(1))
+            .collect();
+        Ok((dims, data.to_vec()))
+    }
+
+    fn greedy_decode(
+        &mut self,
+        enc_shape: &[usize],
+        enc_hidden: &[f32],
+        max_tokens: usize,
+    ) -> Result<Vec<i64>, InferenceError> {
+        let mut kv_cache: Vec<TensorState> = self
+            .kv_specs
+            .iter()
+            .map(|spec| spec.initial.clone())
+            .collect();
+
+        let enc_frames = enc_shape.get(1).copied().unwrap_or(1).max(1);
+        let enc_attn_mask = vec![1_i64; enc_frames];
+
+        let mut generated = Vec::new();
+        let mut step_tokens = self.prompt_tokens.clone();
+
+        for step in 0..max_tokens {
+            let use_cache = step > 0;
+            let use_cache_arr = [use_cache];
+            let mut dec_inputs: Vec<(Cow<'_, str>, SessionInputValue<'_>)> =
+                Vec::with_capacity(self.decoder_inputs.len());
+
+            for slot in &self.decoder_inputs {
+                match slot {
+                    Seq2SeqInputSlot::InputIds(name) => {
+                        dec_inputs.push((
+                            Cow::Borrowed(name.as_str()),
+                            TensorRef::from_array_view((
+                                [1_usize, step_tokens.len()],
+                                step_tokens.as_slice(),
+                            ))
+                            .map_err(session_run_err("seq2seq_input_ids"))?
+                            .into(),
+                        ));
+                    }
+                    Seq2SeqInputSlot::EncoderHiddenStates(name) => {
+                        dec_inputs.push((
+                            Cow::Borrowed(name.as_str()),
+                            TensorRef::from_array_view((enc_shape, enc_hidden))
+                                .map_err(session_run_err("seq2seq_enc_hidden"))?
+                                .into(),
+                        ));
+                    }
+                    Seq2SeqInputSlot::EncoderAttentionMask(name) => {
+                        dec_inputs.push((
+                            Cow::Borrowed(name.as_str()),
+                            TensorRef::from_array_view((
+                                [1_usize, enc_attn_mask.len()],
+                                enc_attn_mask.as_slice(),
+                            ))
+                            .map_err(session_run_err("seq2seq_enc_mask"))?
+                            .into(),
+                        ));
+                    }
+                    Seq2SeqInputSlot::UseCacheBranch(name) => {
+                        dec_inputs.push((
+                            Cow::Borrowed(name.as_str()),
+                            TensorRef::from_array_view(([1_usize], &use_cache_arr[..]))
+                                .map_err(session_run_err("seq2seq_use_cache"))?
+                                .into(),
+                        ));
+                    }
+                    Seq2SeqInputSlot::PastKv { name, kv_idx } => {
+                        dec_inputs.push((
+                            Cow::Borrowed(name.as_str()),
+                            kv_cache[*kv_idx].as_input_value()?,
+                        ));
+                    }
+                }
+            }
+
+            let outputs = self
+                .decoder
+                .run(dec_inputs)
+                .map_err(session_run_err("seq2seq_decoder"))?;
+
+            let (logits_shape, logits) = outputs[0]
+                .try_extract_tensor::<f32>()
+                .map_err(session_run_err("seq2seq_logits"))?;
+            let vocab = usize::try_from(*logits_shape.last().unwrap_or(&0)).unwrap_or(0);
+            if vocab == 0 || logits.len() < vocab {
+                break;
+            }
+            let last_logits = &logits[logits.len() - vocab..];
+            let next_token = i64::try_from(argmax_f32(last_logits)).unwrap_or(self.eos_token_id);
+
+            for (spec, cached) in self.kv_specs.iter().zip(kv_cache.iter_mut()) {
+                if let Some(out_idx) = spec.present_out_idx
+                    && (!use_cache || spec.is_decoder_kv)
+                {
+                    cached.update_from_output(&outputs[out_idx])?;
+                }
+            }
+
+            if next_token == self.eos_token_id {
+                break;
+            }
+            generated.push(next_token);
+            step_tokens.clear();
+            step_tokens.push(next_token);
+        }
+
+        Ok(generated)
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ParakeetJointSlot {
+    Encoder(String),
+    Targets {
+        name: String,
+        dtype: TensorElementType,
+    },
+    TargetLength {
+        name: String,
+        dtype: TensorElementType,
+    },
+    State {
+        name: String,
+        state_idx: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct ParakeetStateSpec {
+    initial: TensorState,
+    output_index: usize,
+}
+
+/// Computes one Token-and-Duration Transducer (TDT) greedy decoding transition.
+///
+/// Returns `(emit_token, next_t, next_emitted_at_t)`:
+/// - Blank prediction advances `t += dur_step.max(1)` and resets `emitted_at_t = 0`.
+/// - Non-blank prediction always emits the token; when `dur_step > 0` it advances `t += dur_step`
+///   and resets `emitted_at_t = 0`; when `dur_step == 0` it stays on `t` up to
+///   `MAX_TDT_SYMBOLS_PER_STEP` before forcing `t += 1`.
+fn tdt_step_transition(
+    pred_token: i64,
+    blank_id: i64,
+    dur_step: usize,
+    t: usize,
+    emitted_at_t: usize,
+) -> (bool, usize, usize) {
+    if pred_token == blank_id {
+        (false, t.saturating_add(dur_step.max(1)), 0)
+    } else if dur_step > 0 {
+        (true, t.saturating_add(dur_step), 0)
+    } else {
+        let next_emitted = emitted_at_t + 1;
+        if next_emitted >= MAX_TDT_SYMBOLS_PER_STEP {
+            (true, t.saturating_add(1), 0)
+        } else {
+            (true, t, next_emitted)
+        }
+    }
+}
+
+fn find_parakeet_state_output_index(
+    input_name: &str,
+    output_names: &[String],
+    fallback_idx: usize,
+) -> usize {
+    let candidates = [
+        input_name.replace("input_states", "output_states"),
+        input_name.replace("in_states", "out_states"),
+        input_name.replace("input_state", "output_state"),
+        format!("output_{input_name}"),
+        format!("out_{input_name}"),
+        format!("{input_name}_out"),
+    ];
+    for candidate in &candidates {
+        if let Some(pos) = output_names.iter().position(|n| n == candidate) {
+            return pos;
+        }
+    }
+    fallback_idx.min(output_names.len().saturating_sub(1))
+}
+
+struct ParakeetTdtModel {
+    preprocessor: Session,
+    encoder: Session,
+    decoder_joint: Session,
+    tokenizer: TextTokenizer,
+    pre_in0: String,
+    pre_in1: String,
+    enc_in0: String,
+    enc_in1: String,
+    joint_slots: Vec<ParakeetJointSlot>,
+    state_specs: Vec<ParakeetStateSpec>,
+    active_ep: ExecutionProvider,
+    fallback_reason: Option<String>,
+}
+
+impl ParakeetTdtModel {
+    fn load(model_dir: &Path, plan: &ResolvedEpPlan) -> Result<Self, InferenceError> {
+        let cpu_plan = ResolvedEpPlan::cpu_default("parakeet-tdt-0.6b-v3-int8");
+        let pre_built = build_session(&model_dir.join("nemo128.onnx"), &cpu_plan)?;
+        let enc_built = build_session(&model_dir.join("encoder-model.int8.onnx"), plan)?;
+        let joint_built = build_session(&model_dir.join("decoder_joint-model.int8.onnx"), plan)?;
+        let tokenizer = TextTokenizer::from_tokens_txt(&model_dir.join("vocab.txt"))?;
+
+        let pre_in0 = pre_built
+            .session
+            .inputs()
+            .first()
+            .map_or("waveforms", Outlet::name)
+            .to_owned();
+        let pre_in1 = pre_built
+            .session
+            .inputs()
+            .get(1)
+            .map_or("waveforms_lens", Outlet::name)
+            .to_owned();
+        let enc_in0 = enc_built
+            .session
+            .inputs()
+            .first()
+            .map_or("audio_signal", Outlet::name)
+            .to_owned();
+        let enc_in1 = enc_built
+            .session
+            .inputs()
+            .get(1)
+            .map_or("length", Outlet::name)
+            .to_owned();
+
+        let joint_out_names: Vec<String> = joint_built
+            .session
+            .outputs()
+            .iter()
+            .map(|o| o.name().to_owned())
+            .collect();
+        let mut joint_slots = Vec::with_capacity(joint_built.session.inputs().len());
+        let mut state_specs = Vec::new();
+        for outlet in joint_built.session.inputs() {
+            let name = outlet.name();
+            let dtype = match outlet.dtype() {
+                ValueType::Tensor { ty, .. } => *ty,
+                _ => TensorElementType::Int64,
+            };
+            if name.contains("encoder") {
+                joint_slots.push(ParakeetJointSlot::Encoder(name.to_owned()));
+            } else if name == "targets" {
+                joint_slots.push(ParakeetJointSlot::Targets {
+                    name: name.to_owned(),
+                    dtype,
+                });
+            } else if name == "target_length" {
+                joint_slots.push(ParakeetJointSlot::TargetLength {
+                    name: name.to_owned(),
+                    dtype,
+                });
+            } else if name.contains("state")
+                && let Some(initial) = TensorState::zeros_for_outlet(outlet, 1)
+            {
+                let state_idx = state_specs.len();
+                let output_index =
+                    find_parakeet_state_output_index(name, &joint_out_names, state_idx + 2);
+                state_specs.push(ParakeetStateSpec {
+                    initial,
+                    output_index,
+                });
+                joint_slots.push(ParakeetJointSlot::State {
+                    name: name.to_owned(),
+                    state_idx,
+                });
+            }
+        }
+
+        let fallback_reason = enc_built.fallback_reason.or(joint_built.fallback_reason);
+
+        Ok(Self {
+            preprocessor: pre_built.session,
+            encoder: enc_built.session,
+            decoder_joint: joint_built.session,
+            tokenizer,
+            pre_in0,
+            pre_in1,
+            enc_in0,
+            enc_in1,
+            joint_slots,
+            state_specs,
+            active_ep: enc_built.active_ep,
+            fallback_reason,
+        })
+    }
+
+    fn transcribe(&mut self, audio_16k: &[f32]) -> Result<String, InferenceError> {
+        if audio_16k.is_empty() {
+            return Ok(String::new());
+        }
+
+        let sanitized: Vec<f32> = audio_16k
+            .iter()
+            .map(|&s| if s.is_finite() { s } else { 0.0 })
+            .collect();
+        let wav_len = [i64::try_from(sanitized.len()).unwrap_or(0)];
+        let pre_out = self
+            .preprocessor
+            .run(ort::inputs![
+                self.pre_in0.as_str() => TensorRef::from_array_view(([1_usize, sanitized.len()], &sanitized[..]))
+                    .map_err(session_run_err("parakeet_wav"))?,
+                self.pre_in1.as_str() => TensorRef::from_array_view(([1_usize], &wav_len[..]))
+                    .map_err(session_run_err("parakeet_wav_len"))?,
+            ])
+            .map_err(session_run_err("parakeet_preprocessor"))?;
+
+        let (feat_shape, feat_data) = pre_out[0]
+            .try_extract_tensor::<f32>()
+            .map_err(session_run_err("parakeet_features"))?;
+        let feat_dims: Vec<usize> = feat_shape
+            .iter()
+            .map(|&d| usize::try_from(d).unwrap_or(1))
+            .collect();
+        let feat_vec = feat_data.to_vec();
+        let feat_len = [pre_out[1]
+            .try_extract_tensor::<i64>()
+            .ok()
+            .and_then(|(_, s)| s.first().copied())
+            .unwrap_or_else(|| i64::try_from(*feat_dims.last().unwrap_or(&0)).unwrap_or(0))];
+        drop(pre_out);
+
+        let enc_out = self
+            .encoder
+            .run(ort::inputs![
+                self.enc_in0.as_str() => TensorRef::from_array_view((feat_dims.as_slice(), &feat_vec[..]))
+                    .map_err(session_run_err("parakeet_enc_in"))?,
+                self.enc_in1.as_str() => TensorRef::from_array_view(([1_usize], &feat_len[..]))
+                    .map_err(session_run_err("parakeet_enc_len"))?,
+            ])
+            .map_err(session_run_err("parakeet_encoder"))?;
+
+        let (enc_shape, enc_data) = enc_out[0]
+            .try_extract_tensor::<f32>()
+            .map_err(session_run_err("parakeet_enc_out"))?;
+        // Encoder outputs [1, D, T].
+        let enc_dim = usize::try_from(enc_shape.get(1).copied().unwrap_or(0)).unwrap_or(0);
+        let enc_frames = usize::try_from(enc_shape.get(2).copied().unwrap_or(0)).unwrap_or(0);
+        let enc_owned = enc_data.to_vec();
+        drop(enc_out);
+
+        if enc_dim == 0 || enc_frames == 0 {
+            return Ok(String::new());
+        }
+
+        let tokens = self.greedy_tdt_decode(&enc_owned, enc_dim, enc_frames)?;
+        Ok(self.tokenizer.decode_ids(&tokens))
+    }
+
+    fn greedy_tdt_decode(
+        &mut self,
+        enc_out: &[f32],
+        enc_dim: usize,
+        enc_frames: usize,
+    ) -> Result<Vec<i64>, InferenceError> {
+        let required = enc_dim.saturating_mul(enc_frames);
+        if enc_out.len() < required {
+            return Err(InferenceError::SessionRun {
+                stage: "parakeet_enc_out",
+                reason: format!(
+                    "Parakeet encoder output length {} smaller than required {} ({enc_dim}x{enc_frames})",
+                    enc_out.len(),
+                    required
+                ),
+            });
+        }
+
+        let vocab_size = self.tokenizer.vocab_size();
+        let blank_id = i64::try_from(vocab_size.saturating_sub(1)).unwrap_or(0);
+        let mut states: Vec<TensorState> = self
+            .state_specs
+            .iter()
+            .map(|spec| spec.initial.clone())
+            .collect();
+
+        let mut tokens = Vec::new();
+        let mut last_token = blank_id;
+        let mut t = 0_usize;
+        let mut emitted_at_t = 0_usize;
+        let mut frame = vec![0.0_f32; enc_dim];
+
+        while t < enc_frames {
+            for (d, slot) in frame.iter_mut().enumerate() {
+                *slot = enc_out[d * enc_frames + t];
+            }
+
+            let target_i32 = [i32::try_from(last_token).unwrap_or(0)];
+            let target_i64 = [last_token];
+            let tlen_i32 = [1_i32];
+            let tlen_i64 = [1_i64];
+
+            let mut inputs: Vec<(Cow<'_, str>, SessionInputValue<'_>)> =
+                Vec::with_capacity(self.joint_slots.len());
+            for slot in &self.joint_slots {
+                match slot {
+                    ParakeetJointSlot::Encoder(name) => {
+                        inputs.push((
+                            Cow::Borrowed(name.as_str()),
+                            TensorRef::from_array_view(([1_usize, enc_dim, 1_usize], &frame[..]))
+                                .map_err(session_run_err("parakeet_joint_enc"))?
+                                .into(),
+                        ));
+                    }
+                    ParakeetJointSlot::Targets { name, dtype } => {
+                        let val: SessionInputValue<'_> = match dtype {
+                            TensorElementType::Int32 => {
+                                TensorRef::from_array_view(([1_usize, 1_usize], &target_i32[..]))
+                                    .map_err(session_run_err("parakeet_targets"))?
+                                    .into()
+                            }
+                            _ => TensorRef::from_array_view(([1_usize, 1_usize], &target_i64[..]))
+                                .map_err(session_run_err("parakeet_targets"))?
+                                .into(),
+                        };
+                        inputs.push((Cow::Borrowed(name.as_str()), val));
+                    }
+                    ParakeetJointSlot::TargetLength { name, dtype } => {
+                        let val = int1_view(&tlen_i32, &tlen_i64, *dtype, "parakeet_target_len")?;
+                        inputs.push((Cow::Borrowed(name.as_str()), val));
+                    }
+                    ParakeetJointSlot::State { name, state_idx } => {
+                        inputs.push((
+                            Cow::Borrowed(name.as_str()),
+                            states[*state_idx].as_input_value()?,
+                        ));
+                    }
+                }
+            }
+
+            let outputs = self
+                .decoder_joint
+                .run(inputs)
+                .map_err(session_run_err("parakeet_joint_run"))?;
+            let (_, logits) = outputs[0]
+                .try_extract_tensor::<f32>()
+                .map_err(session_run_err("parakeet_joint_out"))?;
+
+            let token_logits_len = vocab_size.min(logits.len());
+            let pred_token =
+                i64::try_from(argmax_f32(&logits[..token_logits_len])).unwrap_or(blank_id);
+            let dur_step = if logits.len() > token_logits_len {
+                argmax_f32(&logits[token_logits_len..])
+            } else {
+                1
+            };
+
+            let (emit, next_t, next_emitted) =
+                tdt_step_transition(pred_token, blank_id, dur_step, t, emitted_at_t);
+            if emit {
+                tokens.push(pred_token);
+                last_token = pred_token;
+                for (spec, st) in self.state_specs.iter().zip(states.iter_mut()) {
+                    if let Some((_, val)) = outputs.iter().nth(spec.output_index) {
+                        st.update_from_output(&val)?;
+                    }
+                }
+            }
+            t = next_t;
+            emitted_at_t = next_emitted;
+        }
+
+        Ok(tokens)
+    }
+}
+
+enum AsrModel {
+    Zipformer(Box<ZipformerModel>),
+    SenseVoice(Box<SenseVoiceModel>),
+    Moonshine(Box<Seq2SeqModel>),
+    Whisper(Box<Seq2SeqModel>),
+    Parakeet(Box<ParakeetTdtModel>),
+}
+
+impl AsrModel {
+    const fn active_ep(&self) -> ExecutionProvider {
+        match self {
+            Self::Zipformer(m) => m.active_ep,
+            Self::SenseVoice(m) => m.active_ep,
+            Self::Moonshine(m) | Self::Whisper(m) => m.active_ep,
+            Self::Parakeet(m) => m.active_ep,
+        }
+    }
+
+    fn fallback_reason(&self) -> Option<&str> {
+        match self {
+            Self::Zipformer(m) => m.fallback_reason.as_deref(),
+            Self::SenseVoice(m) => m.fallback_reason.as_deref(),
+            Self::Moonshine(m) | Self::Whisper(m) => m.fallback_reason.as_deref(),
+            Self::Parakeet(m) => m.fallback_reason.as_deref(),
+        }
+    }
+
+    const fn is_streaming(&self) -> bool {
+        matches!(self, Self::Zipformer(_))
+    }
+
+    fn transcribe_chunked(&mut self, audio_16k: &[f32]) -> Result<String, InferenceError> {
+        match self {
+            Self::Zipformer(m) => m.transcribe_standalone(audio_16k),
+            Self::SenseVoice(m) => m.transcribe(audio_16k),
+            Self::Moonshine(m) | Self::Whisper(m) => m.transcribe(audio_16k),
+            Self::Parakeet(m) => m.transcribe(audio_16k),
+        }
+    }
+}
+
+/// Independent per-source (`Me` or `Remote`) buffering and streaming state.
+struct SourceChannelState {
+    source: AudioSource,
+    buffer: Vec<f32>,
+    pending_stream: Vec<f32>,
+    zipformer: Option<ZipformerStreamState>,
+    utterance_start_ms: Option<u64>,
+    utterance_start_sample: usize,
+    utterance_samples: usize,
+    total_samples_seen: usize,
+    trailing_silence_samples: usize,
+    samples_since_partial: usize,
+    has_speech: bool,
+    last_partial_text: String,
+}
+
+impl SourceChannelState {
+    fn new(source: AudioSource, zipformer: Option<ZipformerStreamState>) -> Self {
+        Self {
+            source,
+            buffer: Vec::new(),
+            pending_stream: Vec::new(),
+            zipformer,
+            utterance_start_ms: None,
+            utterance_start_sample: 0,
+            utterance_samples: 0,
+            total_samples_seen: 0,
+            trailing_silence_samples: 0,
+            samples_since_partial: 0,
+            has_speech: false,
+            last_partial_text: String::new(),
+        }
+    }
+
+    fn default_speaker(&self) -> SpeakerLabel {
+        match self.source {
+            AudioSource::Me => SpeakerLabel::Me,
+            AudioSource::Remote => SpeakerLabel::Remote,
+        }
+    }
+
+    fn reset_utterance(&mut self, model: &AsrModel) {
+        self.buffer.clear();
+        self.pending_stream.clear();
+        self.utterance_start_ms = None;
+        self.utterance_samples = 0;
+        self.trailing_silence_samples = 0;
+        self.samples_since_partial = 0;
+        self.has_speech = false;
+        self.last_partial_text.clear();
+        if let (AsrModel::Zipformer(z), Some(st)) = (model, self.zipformer.as_mut()) {
+            st.reset(z);
+        }
+    }
+}
+
+/// Multi-profile ONNX Runtime ASR engine handling dual-source (`Me` and `Remote`) audio streams,
+/// optional remote diarization (`Remote 1`, `Remote 2`), and overlap-gated `Conv-TasNet`.
+pub struct ProfileAsrEngine {
+    profile_id: String,
+    model: AsrModel,
+    diarizer: RemoteDiarizer,
+    me_channel: SourceChannelState,
+    remote_channel: SourceChannelState,
+    fallback_reason: Option<String>,
+}
+
+impl ProfileAsrEngine {
+    /// Loads the catalog ASR profile from `model_dir` using the resolved execution provider policy.
+    pub fn load(
+        profile_id: &str,
+        model_dir: &Path,
+        requested_ep: ExecutionProvider,
+        diarizer: RemoteDiarizer,
+    ) -> Result<Self, InferenceError> {
+        let Some(spec) = find_profile(profile_id) else {
+            return Err(InferenceError::UnknownProfile {
+                profile_id: profile_id.to_owned(),
+            });
+        };
+        if spec.kind != ModelKind::Asr {
+            return Err(InferenceError::UnknownProfile {
+                profile_id: profile_id.to_owned(),
+            });
+        }
+
+        let plan = resolve_execution_provider(profile_id, requested_ep);
+        let model = match profile_id {
+            "streaming-bilingual-zh-en" => AsrModel::Zipformer(Box::new(ZipformerModel::load(
+                model_dir,
+                "encoder-epoch-99-avg-1.int8.onnx",
+                "decoder-epoch-99-avg-1.int8.onnx",
+                "joiner-epoch-99-avg-1.int8.onnx",
+                "tokens.txt",
+                &plan,
+            )?)),
+            "streaming-en" => AsrModel::Zipformer(Box::new(ZipformerModel::load(
+                model_dir,
+                "encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
+                "decoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
+                "joiner-epoch-99-avg-1-chunk-16-left-128.int8.onnx",
+                "tokens.txt",
+                &plan,
+            )?)),
+            "sense-voice-cjk-en" => {
+                AsrModel::SenseVoice(Box::new(SenseVoiceModel::load(model_dir, &plan)?))
+            }
+            "moonshine-base-en" => {
+                AsrModel::Moonshine(Box::new(Seq2SeqModel::load_moonshine(model_dir, &plan)?))
+            }
+            "whisper-base-int8" => AsrModel::Whisper(Box::new(Seq2SeqModel::load_whisper(
+                model_dir, true, &plan,
+            )?)),
+            "whisper-base-fp32-gpu" => AsrModel::Whisper(Box::new(Seq2SeqModel::load_whisper(
+                model_dir, false, &plan,
+            )?)),
+            "parakeet-tdt-0.6b-v3-int8" => {
+                AsrModel::Parakeet(Box::new(ParakeetTdtModel::load(model_dir, &plan)?))
+            }
+            _ => {
+                return Err(InferenceError::UnknownProfile {
+                    profile_id: profile_id.to_owned(),
+                });
+            }
+        };
+
+        let me_zip = match &model {
+            AsrModel::Zipformer(z) => Some(z.new_stream_state()),
+            _ => None,
+        };
+        let remote_zip = match &model {
+            AsrModel::Zipformer(z) => Some(z.new_stream_state()),
+            _ => None,
+        };
+
+        let fallback_reason = match (model.fallback_reason(), diarizer.fallback_reason()) {
+            (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+            (Some(a), None) => Some(a.to_owned()),
+            (None, Some(b)) => Some(b.to_owned()),
+            (None, None) => None,
+        };
+
+        debug!(
+            profile_id,
+            active_ep = %model.active_ep(),
+            streaming = model.is_streaming(),
+            diarization = diarizer.is_diarization_active(),
+            separation = diarizer.is_separation_active(),
+            fallback_reason = ?fallback_reason,
+            "ProfileAsrEngine initialized"
+        );
+
+        Ok(Self {
+            profile_id: profile_id.to_owned(),
+            model,
+            diarizer,
+            me_channel: SourceChannelState::new(AudioSource::Me, me_zip),
+            remote_channel: SourceChannelState::new(AudioSource::Remote, remote_zip),
+            fallback_reason,
+        })
+    }
+
+    /// Returns the loaded catalog ASR profile ID.
+    pub fn profile_id(&self) -> &str {
+        &self.profile_id
+    }
+
+    /// Returns the actually active ONNX Runtime execution provider.
+    pub const fn active_ep(&self) -> ExecutionProvider {
+        self.model.active_ep()
+    }
+
+    /// Returns `true` when remote multi-speaker diarization is active.
+    pub fn diarization_active(&self) -> bool {
+        self.diarizer.is_diarization_active()
+    }
+
+    /// Returns `true` when overlap-gated 2-speaker `Conv-TasNet` separation is active.
+    pub fn separation_active(&self) -> bool {
+        self.diarizer.is_separation_active()
+    }
+
+    /// Returns any GPU->CPU fallback explanation recorded while loading this engine.
+    pub fn fallback_reason(&self) -> Option<&str> {
+        self.fallback_reason.as_deref()
+    }
+
+    fn needs_audio_buffer(&self, source: AudioSource) -> bool {
+        !self.model.is_streaming()
+            || (source == AudioSource::Remote && self.diarizer.is_diarization_active())
+    }
+
+    /// Processes a single tagged 16 kHz mono audio chunk and returns any `Partial` or `Final` events.
+    pub fn process_audio(
+        &mut self,
+        chunk: &IpcAudioChunk,
+    ) -> Result<Vec<WorkerResponse>, InferenceError> {
+        if chunk.samples.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let is_streaming = self.model.is_streaming();
+        let buffer_audio = self.needs_audio_buffer(chunk.source);
+        let active_speech = compute_rms(&chunk.samples) >= SPEECH_ACTIVITY_RMS_THRESHOLD;
+
+        let channel = match chunk.source {
+            AudioSource::Me => &mut self.me_channel,
+            AudioSource::Remote => &mut self.remote_channel,
+        };
+
+        if active_speech {
+            if !channel.has_speech {
+                channel.utterance_start_ms = Some(chunk.timestamp_ms);
+                channel.utterance_start_sample = channel.total_samples_seen;
+                channel.has_speech = true;
+            }
+            channel.trailing_silence_samples = 0;
+        } else if channel.has_speech {
+            channel.trailing_silence_samples = channel
+                .trailing_silence_samples
+                .saturating_add(chunk.samples.len());
+        }
+
+        channel.total_samples_seen = channel
+            .total_samples_seen
+            .saturating_add(chunk.samples.len());
+
+        if !channel.has_speech {
+            return Ok(Vec::new());
+        }
+
+        channel.utterance_samples = channel
+            .utterance_samples
+            .saturating_add(chunk.samples.len());
+        if buffer_audio {
+            channel.buffer.extend_from_slice(&chunk.samples);
+        }
+        channel.samples_since_partial = channel
+            .samples_since_partial
+            .saturating_add(chunk.samples.len());
+        if is_streaming {
+            channel.pending_stream.extend_from_slice(&chunk.samples);
+        }
+
+        let should_finalize = channel.trailing_silence_samples >= ENDPOINT_SILENCE_SAMPLES
+            || channel.utterance_samples >= MAX_UTTERANCE_SAMPLES;
+
+        // Check finalization BEFORE running rolling partial so chunked models never run
+        // duplicate full inference on the same utterance boundary chunk.
+        if should_finalize {
+            return self.finalize_source(chunk.source);
+        }
+
+        let mut events = Vec::new();
+        let model = &mut self.model;
+        let channel = match chunk.source {
+            AudioSource::Me => &mut self.me_channel,
+            AudioSource::Remote => &mut self.remote_channel,
+        };
+
+        if is_streaming {
+            if channel.pending_stream.len() >= STREAMING_CHUNK_SAMPLES {
+                let to_decode = std::mem::take(&mut channel.pending_stream);
+                let source = channel.source;
+                let default_speaker = channel.default_speaker();
+                let ts = channel.utterance_start_ms.unwrap_or(chunk.timestamp_ms);
+
+                if let (AsrModel::Zipformer(z), Some(z_state)) = (model, channel.zipformer.as_mut())
+                {
+                    match z.decode_chunk(z_state, &to_decode) {
+                        Ok(text) => {
+                            if !text.is_empty() && text != z_state.last_emitted_text {
+                                z_state.last_emitted_text.clone_from(&text);
+                                channel.last_partial_text.clone_from(&text);
+                                events.push(WorkerResponse::Partial {
+                                    source,
+                                    speaker_label: default_speaker,
+                                    text,
+                                    timestamp_ms: ts,
+                                    overlap: false,
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            channel.reset_utterance(&self.model);
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+        } else if channel.samples_since_partial >= CHUNKED_PARTIAL_STRIDE_SAMPLES
+            && channel.buffer.len() >= MIN_UTTERANCE_SAMPLES
+        {
+            channel.samples_since_partial = 0;
+            let source = channel.source;
+            let speaker = channel.default_speaker();
+            let ts = channel.utterance_start_ms.unwrap_or(chunk.timestamp_ms);
+            match model.transcribe_chunked(&channel.buffer) {
+                Ok(text) => {
+                    if !text.is_empty() && text != channel.last_partial_text {
+                        channel.last_partial_text.clone_from(&text);
+                        events.push(WorkerResponse::Partial {
+                            source,
+                            speaker_label: speaker,
+                            text,
+                            timestamp_ms: ts,
+                            overlap: false,
+                        });
+                    }
+                }
+                Err(err) => {
+                    if channel.buffer.len() >= MAX_UTTERANCE_SAMPLES {
+                        channel.reset_utterance(&self.model);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        Ok(events)
+    }
+
+    /// Flushes any buffered partial utterances on BOTH `Me` and `Remote` channels and resets
+    /// session diarization state unconditionally, returning the first error only after both finish.
+    pub fn flush_session(&mut self) -> Result<Vec<WorkerResponse>, InferenceError> {
+        let mut events = Vec::new();
+        let mut first_err: Option<InferenceError> = None;
+
+        match self.finalize_source(AudioSource::Me) {
+            Ok(mut me_events) => events.append(&mut me_events),
+            Err(err) => first_err = Some(err),
+        }
+        match self.finalize_source(AudioSource::Remote) {
+            Ok(mut remote_events) => events.append(&mut remote_events),
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        self.diarizer.reset();
+
+        if let Some(err) = first_err {
+            Err(err)
+        } else {
+            Ok(events)
+        }
+    }
+
+    fn finalize_source(
+        &mut self,
+        source: AudioSource,
+    ) -> Result<Vec<WorkerResponse>, InferenceError> {
+        let is_streaming = self.model.is_streaming();
+        let (audio, start_sample, timestamp_ms, streaming_text) = {
+            let model = &mut self.model;
+            let ch = match source {
+                AudioSource::Me => &mut self.me_channel,
+                AudioSource::Remote => &mut self.remote_channel,
+            };
+            if !ch.has_speech || ch.utterance_samples == 0 {
+                ch.reset_utterance(model);
+                return Ok(Vec::new());
+            }
+
+            let mut final_stream_text = std::mem::take(&mut ch.last_partial_text);
+            let mut stream_err: Option<InferenceError> = None;
+            if is_streaming
+                && let (AsrModel::Zipformer(z), Some(z_state)) = (model, ch.zipformer.as_mut())
+            {
+                let rem = std::mem::take(&mut ch.pending_stream);
+                match z.finalize_stream(z_state, &rem) {
+                    Ok(text) => final_stream_text = text,
+                    Err(err) => stream_err = Some(err),
+                }
+            }
+
+            let audio = std::mem::take(&mut ch.buffer);
+            let start_sample = ch.utterance_start_sample;
+            let timestamp_ms = ch.utterance_start_ms.unwrap_or(0);
+            ch.reset_utterance(&self.model);
+
+            if let Some(err) = stream_err {
+                return Err(err);
+            }
+            (audio, start_sample, timestamp_ms, final_stream_text)
+        };
+
+        if source == AudioSource::Remote && self.diarizer.is_diarization_active() {
+            let segments = self.diarizer.process_window(start_sample, &audio)?;
+            let mut out = Vec::with_capacity(segments.len());
+            for seg in segments {
+                let text = if is_streaming && !seg.overlap && !streaming_text.is_empty() {
+                    streaming_text.clone()
+                } else if seg.audio.len() >= MIN_UTTERANCE_SAMPLES {
+                    self.model.transcribe_chunked(&seg.audio)?
+                } else {
+                    String::new()
+                };
+                if !text.is_empty() {
+                    out.push(WorkerResponse::Final {
+                        source: AudioSource::Remote,
+                        speaker_label: seg.speaker,
+                        text,
+                        timestamp_ms,
+                        overlap: seg.overlap,
+                    });
+                }
+            }
+            return Ok(out);
+        }
+
+        let text = if is_streaming {
+            streaming_text
+        } else if audio.len() >= MIN_UTTERANCE_SAMPLES {
+            self.model.transcribe_chunked(&audio)?
+        } else {
+            String::new()
+        };
+
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let speaker_label = match source {
+            AudioSource::Me => SpeakerLabel::Me,
+            AudioSource::Remote => SpeakerLabel::Remote,
+        };
+        Ok(vec![WorkerResponse::Final {
+            source,
+            speaker_label,
+            text,
+            timestamp_ms,
+            overlap: false,
+        }])
+    }
+}
+
+fn int1_view<'a>(
+    val_i32: &'a [i32; 1],
+    val_i64: &'a [i64; 1],
+    ty: TensorElementType,
+    stage: &'static str,
+) -> Result<SessionInputValue<'a>, InferenceError> {
+    match ty {
+        TensorElementType::Int32 => TensorRef::from_array_view(([1_usize], &val_i32[..]))
+            .map(Into::into)
+            .map_err(session_run_err(stage)),
+        _ => TensorRef::from_array_view(([1_usize], &val_i64[..]))
+            .map(Into::into)
+            .map_err(session_run_err(stage)),
+    }
+}
+
+fn read_json_optional(path: &Path) -> Option<Value> {
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn json_i64(root: Option<&Value>, key: &str) -> Option<i64> {
+    root?.get(key)?.as_i64()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kv_cache_shape_initializes_batch_to_one_and_past_seq_to_zero() {
+        // Standard Whisper / Moonshine 4D KV cache: [batch, num_heads, past_seq_len, head_dim]
+        assert_eq!(resolve_kv_cache_shape(&[-1, 8, -1, 64]), vec![1, 8, 0, 64]);
+        assert_eq!(resolve_kv_cache_shape(&[-1, 6, -1, 64]), vec![1, 6, 0, 64]);
+        // 3D dynamic cache [batch, past_seq, dim]
+        assert_eq!(resolve_kv_cache_shape(&[-1, -1, 512]), vec![1, 0, 512]);
+    }
+
+    #[test]
+    fn whisper_prompt_tokens_include_sot_lang_transcribe_and_notimestamps() {
+        let json = serde_json::json!({
+            "model": {
+                "vocab": {
+                    "<|startoftranscript|>": 50258,
+                    "<|en|>": 50259,
+                    "<|transcribe|>": 50359,
+                    "<|notimestamps|>": 50363
+                }
+            }
+        })
+        .to_string();
+        let tok = TextTokenizer::from_hf_json_str(&json).expect("parse whisper vocab");
+        assert_eq!(
+            build_whisper_prompt_tokens(&tok, None),
+            vec![50_258, 50_259, 50_359, 50_363]
+        );
+    }
+
+    #[test]
+    fn moonshine_max_decode_tokens_scales_with_audio_duration() {
+        // Short 0.5 s audio clamps to floor 16 (prevents repetition loops).
+        assert_eq!(moonshine_max_decode_tokens(8_000), 16);
+        // 5 s audio -> 50 tokens.
+        assert_eq!(moonshine_max_decode_tokens(80_000), 50);
+        // 30 s audio clamps to 192.
+        assert_eq!(moonshine_max_decode_tokens(480_000), 192);
+    }
+
+    #[test]
+    fn parakeet_tdt_duration_stepping_handles_blank_zero_dur_positive_dur_and_cap() {
+        let blank_id = 1024;
+        // Blank with dur=0 must still advance by 1 (never stall).
+        assert_eq!(
+            tdt_step_transition(blank_id, blank_id, 0, 5, 2),
+            (false, 6, 0)
+        );
+        // Blank with dur=3 skips 3 encoder frames.
+        assert_eq!(
+            tdt_step_transition(blank_id, blank_id, 3, 5, 1),
+            (false, 8, 0)
+        );
+        // Non-blank with dur=0 emits token and stays at t (allows multi-token per frame).
+        assert_eq!(tdt_step_transition(42, blank_id, 0, 5, 0), (true, 5, 1));
+        // Non-blank with dur=2 emits token AND advances t by 2, resetting emitted_at_t.
+        assert_eq!(tdt_step_transition(42, blank_id, 2, 5, 3), (true, 7, 0));
+        // Non-blank with dur=0 hitting MAX_TDT_SYMBOLS_PER_STEP forces advance by 1.
+        assert_eq!(
+            tdt_step_transition(42, blank_id, 0, 5, MAX_TDT_SYMBOLS_PER_STEP - 1),
+            (true, 6, 0)
+        );
+    }
+
+    #[test]
+    fn parakeet_state_output_mapping_prefers_named_outputs() {
+        let outs = vec![
+            "outputs".to_owned(),
+            "prednet_lengths".to_owned(),
+            "output_states_1".to_owned(),
+            "output_states_2".to_owned(),
+        ];
+        assert_eq!(
+            find_parakeet_state_output_index("input_states_1", &outs, 99),
+            2
+        );
+        assert_eq!(
+            find_parakeet_state_output_index("input_states_2", &outs, 99),
+            3
+        );
+    }
+
+    #[test]
+    fn zipformer_streaming_fbank_slicing_matches_batch_without_duplicate_frames() {
+        let audio: Vec<f32> = (0..16_000)
+            .map(|i| {
+                #[allow(clippy::cast_precision_loss)]
+                let t = i as f32 / 16_000.0;
+                0.3 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+            })
+            .collect();
+
+        let (batch_flat, batch_frames, batch_dim) = extract_kaldi_fbank_flat(
+            &audio,
+            &FbankConfig {
+                snip_edges: true,
+                ..FbankConfig::default()
+            },
+        );
+
+        let mut tail = Vec::new();
+        let mut streamed_flat = Vec::new();
+        let mut streamed_frames = 0_usize;
+        for chunk in audio.chunks(2_560) {
+            let (chunk_flat, n, dim) = extract_streaming_fbank_frames(&mut tail, chunk);
+            if n > 0 {
+                assert_eq!(dim, KALDI_FEAT_DIM);
+                streamed_flat.extend_from_slice(&chunk_flat);
+                streamed_frames += n;
+            }
+        }
+
+        assert_eq!(streamed_frames, batch_frames);
+        assert_eq!(batch_dim, KALDI_FEAT_DIM);
+        assert_eq!(streamed_flat.len(), batch_flat.len());
+        for (a, b) in streamed_flat.iter().zip(batch_flat.iter()) {
+            assert!((a - b).abs() < 1e-5, "frame drift: {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn profile_asr_engine_rejects_unknown_and_non_asr_profiles() {
+        let err = ProfileAsrEngine::load(
+            "nonexistent-profile",
+            Path::new("C:/nonexistent"),
+            ExecutionProvider::Auto,
+            RemoteDiarizer::disabled(),
+        )
+        .err()
+        .expect("unknown profile must fail");
+        assert!(matches!(err, InferenceError::UnknownProfile { .. }));
+
+        let vad_err = ProfileAsrEngine::load(
+            "silero-vad-v6.3",
+            Path::new("C:/nonexistent"),
+            ExecutionProvider::Auto,
+            RemoteDiarizer::disabled(),
+        )
+        .err()
+        .expect("VAD profile is not an ASR profile");
+        assert!(matches!(vad_err, InferenceError::UnknownProfile { .. }));
+    }
+
+    #[test]
+    fn profile_asr_engine_reports_missing_model_files_for_all_seven_asr_profiles() {
+        let profiles = [
+            "streaming-bilingual-zh-en",
+            "streaming-en",
+            "sense-voice-cjk-en",
+            "moonshine-base-en",
+            "whisper-base-int8",
+            "parakeet-tdt-0.6b-v3-int8",
+            "whisper-base-fp32-gpu",
+        ];
+        for profile_id in profiles {
+            let err = ProfileAsrEngine::load(
+                profile_id,
+                Path::new("C:/nonexistent_audex_models_dir"),
+                ExecutionProvider::Auto,
+                RemoteDiarizer::disabled(),
+            )
+            .err()
+            .unwrap_or_else(|| panic!("expected missing file error for {profile_id}"));
+            assert!(
+                matches!(err, InferenceError::ModelFileMissing { .. }),
+                "profile {profile_id} returned unexpected error: {err}"
+            );
+        }
+    }
+}

@@ -1,0 +1,2098 @@
+//! Session coordinator orchestrating listening state, 1.5 s pre-speech buffering,
+//! VAD gating, on-demand inference worker lifecycle, crash-safe transcript saving,
+//! floating subtitle snapshots, and system tray notifications.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+
+use jiff::ZonedDateTime;
+use thiserror::Error;
+
+use crate::catalog::{ExecutionProvider, find_profile};
+use crate::config::{AppConfig, ConfigError};
+use crate::pipeline::ring_buffer::PreSpeechRingBuffer;
+use crate::pipeline::state_machine::{
+    ListeningState, ListeningStateMachine, MISSING_MODELS_ERROR_REASON, PipelineActions,
+};
+use crate::ports::{
+    AudioDeviceEvent, AudioSource, DualAudioFrame, InferenceBackend, MAX_SUBTITLE_LINES,
+    NotificationLevel, OverlayPresenter, PortError, SpeakerLabel, SubtitleLine, SubtitleSnapshot,
+    TrayNotification, TrayNotifier, TrayState, UtteranceEvent, VoiceActivityDetector,
+};
+use crate::storage::{StorageError, TranscriptMetadata, TranscriptSessionWriter, WriteOutcome};
+
+/// Speech probability threshold matching `.docs/design/rules.md` (`prob >= 0.5`).
+pub const VAD_SPEECH_THRESHOLD: f32 = 0.5;
+
+/// Subdirectory under `%APPDATA%\Audex\` used when the user's primary output directory is unwritable.
+pub const FALLBACK_TRANSCRIPTS_SUBDIR: &str = "unsaved-transcripts";
+
+/// Errors returned by [`SessionCoordinator`] operations.
+#[derive(Debug, Error)]
+pub enum PipelineError {
+    /// Underlying audio, VAD, inference, overlay, or tray adapter error.
+    #[error(transparent)]
+    Port(#[from] PortError),
+    /// Transcript persistence error (both primary and fallback writes failed, or path unsafe).
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    /// Invalid configuration update rejected before mutating live coordinator state.
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+}
+
+/// Filesystem directory roots used by [`SessionCoordinator`] to resolve transcript paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionPaths {
+    /// User's Documents directory used when `AppConfig::output_dir` is `None`.
+    pub user_documents_dir: PathBuf,
+    /// Fallback transcript directory (typically `%APPDATA%\Audex\unsaved-transcripts\`).
+    pub fallback_output_dir: PathBuf,
+}
+
+impl SessionPaths {
+    /// Builds [`SessionPaths`] from the user's Documents directory and `%APPDATA%\Audex` config root.
+    pub fn from_app_dirs(user_documents_dir: PathBuf, app_data_dir: &Path) -> Self {
+        Self {
+            user_documents_dir,
+            fallback_output_dir: app_data_dir.join(FALLBACK_TRANSCRIPTS_SUBDIR),
+        }
+    }
+}
+
+/// Returns the human-readable display name for `config.active_model_profile`.
+pub fn active_model_display_name(config: &AppConfig) -> &str {
+    find_profile(&config.active_model_profile)
+        .map_or(config.active_model_profile.as_str(), |profile| {
+            profile.display_name
+        })
+}
+
+/// Formats the Windows system tray tooltip string for `state` and `config`.
+pub fn format_tray_tooltip(state: &ListeningState, config: &AppConfig) -> String {
+    format!(
+        "Audex — {} ({})",
+        state.tray_state(),
+        active_model_display_name(config)
+    )
+}
+
+fn record_first_error(slot: &mut Option<PipelineError>, result: Result<(), PipelineError>) {
+    if let Err(err) = result
+        && slot.is_none()
+    {
+        *slot = Some(err);
+    }
+}
+
+const fn speaker_belongs_to_source(speaker: SpeakerLabel, source: AudioSource) -> bool {
+    match source {
+        AudioSource::Me => matches!(speaker, SpeakerLabel::Me),
+        AudioSource::Remote => {
+            matches!(
+                speaker,
+                SpeakerLabel::Remote | SpeakerLabel::RemoteSpeaker(_)
+            )
+        }
+    }
+}
+
+type WallClock = Box<dyn Fn() -> ZonedDateTime + Send>;
+
+/// Coordinates the end-to-end Audex domain pipeline across decoupled port traits.
+pub struct SessionCoordinator<V, I, O, T> {
+    config: AppConfig,
+    paths: SessionPaths,
+    primary_output_dir: PathBuf,
+    state_machine: ListeningStateMachine,
+    ring_buffer: PreSpeechRingBuffer,
+    vad: V,
+    inference: I,
+    overlay: O,
+    tray: T,
+    session_started_at: Option<ZonedDateTime>,
+    session_writer: Option<TranscriptSessionWriter>,
+    fallback_notified_for_session: bool,
+    finalized_lines: VecDeque<SubtitleLine>,
+    active_partial: Option<SubtitleLine>,
+    clock: WallClock,
+}
+
+impl<V, I, O, T> SessionCoordinator<V, I, O, T>
+where
+    V: VoiceActivityDetector,
+    I: InferenceBackend,
+    O: OverlayPresenter,
+    T: TrayNotifier,
+{
+    /// Creates a new [`SessionCoordinator`] in [`ListeningState::Idle`] using the system wall clock.
+    pub fn new(
+        config: AppConfig,
+        paths: SessionPaths,
+        vad: V,
+        inference: I,
+        overlay: O,
+        tray: T,
+    ) -> Self {
+        let primary_output_dir = config.resolve_output_dir(&paths.user_documents_dir);
+        let state_machine = ListeningStateMachine::new(config.listening_mode);
+        Self {
+            config,
+            paths,
+            primary_output_dir,
+            state_machine,
+            ring_buffer: PreSpeechRingBuffer::new(),
+            vad,
+            inference,
+            overlay,
+            tray,
+            session_started_at: None,
+            session_writer: None,
+            fallback_notified_for_session: false,
+            finalized_lines: VecDeque::with_capacity(MAX_SUBTITLE_LINES),
+            active_partial: None,
+            clock: Box::new(ZonedDateTime::now),
+        }
+    }
+
+    /// Replaces the wall-clock provider (used in deterministic tests).
+    #[must_use]
+    pub fn with_clock<F>(mut self, clock: F) -> Self
+    where
+        F: Fn() -> ZonedDateTime + Send + 'static,
+    {
+        self.clock = Box::new(clock);
+        self
+    }
+
+    /// Returns the current [`ListeningState`].
+    pub const fn state(&self) -> &ListeningState {
+        self.state_machine.state()
+    }
+
+    /// Returns the active [`AppConfig`].
+    pub const fn config(&self) -> &AppConfig {
+        &self.config
+    }
+
+    /// Returns a mutable reference to the underlying [`InferenceBackend`] adapter.
+    pub const fn inference_mut(&mut self) -> &mut I {
+        &mut self.inference
+    }
+
+    /// Formats the current system tray tooltip for the coordinator's state and active model.
+    pub fn tooltip(&self) -> String {
+        format_tray_tooltip(self.state_machine.state(), &self.config)
+    }
+
+    /// Returns the currently open transcript file path, if a finalized utterance has been saved.
+    pub fn current_transcript_path(&self) -> Option<&Path> {
+        self.session_writer
+            .as_ref()
+            .and_then(TranscriptSessionWriter::current_path)
+    }
+
+    /// Returns the current [`SubtitleSnapshot`] reflecting finalized lines and any active partial line.
+    pub fn subtitle_snapshot(&self) -> SubtitleSnapshot {
+        let has_content = !self.finalized_lines.is_empty() || self.active_partial.is_some();
+        if self.state_machine.state() != &ListeningState::Transcribing || !has_content {
+            return SubtitleSnapshot::hidden(self.config.subtitle_font_size);
+        }
+
+        let max_finalized = if self.active_partial.is_some() {
+            MAX_SUBTITLE_LINES.saturating_sub(1)
+        } else {
+            MAX_SUBTITLE_LINES
+        };
+
+        let skip = self.finalized_lines.len().saturating_sub(max_finalized);
+        let mut lines: Vec<SubtitleLine> =
+            self.finalized_lines.iter().skip(skip).cloned().collect();
+        if let Some(partial) = &self.active_partial {
+            lines.push(partial.clone());
+        }
+
+        SubtitleSnapshot {
+            visible: true,
+            font_size_pt: self.config.subtitle_font_size,
+            lines,
+        }
+    }
+
+    /// Consumes the coordinator and returns the underlying port adapters.
+    pub fn into_parts(self) -> (V, I, O, T) {
+        (self.vad, self.inference, self.overlay, self.tray)
+    }
+
+    /// Starts listening in the configured mode, or transitions to [`ListeningState::Error`]
+    /// if required local models are missing.
+    pub fn start_listening(
+        &mut self,
+        models_ready: bool,
+    ) -> Result<PipelineActions, PipelineError> {
+        let was_active = self.state_machine.state().is_active();
+        let actions = self
+            .state_machine
+            .start_listening(self.config.listening_mode, models_ready);
+
+        if !models_ready {
+            return self.finish_error_transition(
+                actions,
+                "Models Required",
+                MISSING_MODELS_ERROR_REASON,
+            );
+        }
+
+        if !was_active {
+            self.vad.reset();
+            self.ring_buffer.clear();
+        }
+
+        if actions.start_worker {
+            self.ensure_worker_started_with_fallback()?;
+        }
+
+        if actions.state_changed || !was_active {
+            self.update_tray_state()?;
+        }
+        Ok(actions)
+    }
+
+    /// Stops listening, flushing any active session and shutting down the inference worker.
+    ///
+    /// Runs every teardown step unconditionally so an early I/O or IPC failure never leaks
+    /// GPU VRAM, leaves an open transcript session, or leaves the floating overlay stuck.
+    pub fn stop_listening(&mut self) -> Result<PipelineActions, PipelineError> {
+        let actions = self.state_machine.stop_listening();
+        self.apply_teardown_actions(actions, true)
+    }
+
+    /// Processes a single incoming 16 kHz mono frame from either `Me` or `Remote`.
+    pub fn on_audio_frame(&mut self, frame: DualAudioFrame) -> Result<(), PipelineError> {
+        if !self.state_machine.state().is_active() {
+            return Ok(());
+        }
+
+        let prob = self
+            .vad
+            .speech_probability_for(frame.source, &frame.samples)?;
+        let is_speech = prob >= VAD_SPEECH_THRESHOLD;
+
+        match self.state_machine.state() {
+            ListeningState::Monitoring | ListeningState::Listening => {
+                if !is_speech {
+                    self.ring_buffer.push(frame);
+                    return Ok(());
+                }
+
+                let actions = self.state_machine.on_speech_detected(frame.timestamp_ms);
+                self.session_started_at = Some((self.clock)());
+
+                if actions.start_worker {
+                    self.ensure_worker_started_with_fallback()?;
+                }
+                if actions.state_changed {
+                    self.update_tray_state()?;
+                }
+
+                if actions.replay_pre_speech {
+                    let buffered = self.ring_buffer.drain_ordered();
+                    for pre_frame in &buffered {
+                        self.process_inference_frame(pre_frame)?;
+                    }
+                }
+                self.process_inference_frame(&frame)?;
+                Ok(())
+            }
+            ListeningState::Transcribing => {
+                if is_speech {
+                    let _ = self.state_machine.on_speech_detected(frame.timestamp_ms);
+                }
+                self.process_inference_frame(&frame)?;
+                Ok(())
+            }
+            ListeningState::Idle | ListeningState::Error { .. } => Ok(()),
+        }
+    }
+
+    /// Advances silence and worker-idle timers at `now_ms`.
+    ///
+    /// Runs every teardown step unconditionally and returns the first encountered error, if any.
+    pub fn on_tick(&mut self, now_ms: u64) -> Result<PipelineActions, PipelineError> {
+        let actions = self.state_machine.on_tick(
+            now_ms,
+            self.config.session_silence_timeout_secs,
+            self.config.worker_idle_timeout_secs,
+        );
+        self.apply_teardown_actions(actions, false)
+    }
+
+    fn apply_teardown_actions(
+        &mut self,
+        actions: PipelineActions,
+        reset_capture_state: bool,
+    ) -> Result<PipelineActions, PipelineError> {
+        let mut first_err: Option<PipelineError> = None;
+
+        if actions.flush_session {
+            match self.inference.flush_session() {
+                Ok(flushed) => {
+                    record_first_error(&mut first_err, self.handle_utterances(flushed, false));
+                }
+                Err(err) => record_first_error(&mut first_err, Err(PipelineError::Port(err))),
+            }
+        }
+
+        if actions.close_session {
+            record_first_error(&mut first_err, self.close_active_session());
+        }
+
+        if reset_capture_state {
+            self.ring_buffer.clear();
+            self.vad.reset();
+            self.clear_subtitle_lines();
+        }
+
+        if actions.hide_overlay {
+            self.clear_subtitle_lines();
+            record_first_error(&mut first_err, self.present_hidden_overlay());
+        }
+
+        if actions.shutdown_worker {
+            record_first_error(
+                &mut first_err,
+                self.inference
+                    .shutdown_worker()
+                    .map_err(PipelineError::Port),
+            );
+        }
+
+        if actions.state_changed {
+            record_first_error(&mut first_err, self.update_tray_state());
+        }
+
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(actions),
+        }
+    }
+
+    /// Applies a live Settings update without interrupting an active transcript session.
+    ///
+    /// - Validates `new_config` before mutating state.
+    /// - Immediately applies `subtitle_font_size`, `output_dir`, timeouts, `listening_mode`,
+    ///   and diarization/overlap toggles.
+    /// - If `active_model_profile`, `execution_provider`, `enable_remote_diarization`, or
+    ///   `enable_overlap_separation` changed while the worker is running, flushes the current
+    ///   utterance (only when `Transcribing`), restarts the worker cleanly, and preserves the
+    ///   active transcript file.
+    pub fn apply_config_update(&mut self, new_config: AppConfig) -> Result<(), PipelineError> {
+        new_config.validate()?;
+
+        let profile_changed = self.config.active_model_profile != new_config.active_model_profile;
+        let ep_changed = self.config.execution_provider != new_config.execution_provider;
+        let diarization_changed =
+            self.config.enable_remote_diarization != new_config.enable_remote_diarization;
+        let overlap_changed =
+            self.config.enable_overlap_separation != new_config.enable_overlap_separation;
+        let font_changed = self.config.subtitle_font_size != new_config.subtitle_font_size;
+        let listening_mode_changed = self.config.listening_mode != new_config.listening_mode;
+        let worker_reload_needed =
+            profile_changed || ep_changed || diarization_changed || overlap_changed;
+
+        self.primary_output_dir = new_config.resolve_output_dir(&self.paths.user_documents_dir);
+        self.config = new_config;
+
+        let mut tray_updated = false;
+        let mut worker_just_started = false;
+        if listening_mode_changed {
+            let actions = self.state_machine.set_mode(self.config.listening_mode);
+            if actions.start_worker {
+                self.ensure_worker_started_with_fallback()?;
+                worker_just_started = true;
+            }
+            if actions.state_changed {
+                self.update_tray_state()?;
+                tray_updated = true;
+            }
+        }
+
+        if worker_reload_needed && !worker_just_started {
+            self.reload_worker()?;
+        }
+
+        if profile_changed && !tray_updated {
+            self.update_tray_state()?;
+        }
+
+        if font_changed {
+            let snapshot = self.subtitle_snapshot();
+            if snapshot.visible {
+                self.overlay.present(&snapshot)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Surfaces audio hot-plug and system sleep/resume events via tray notifications
+    /// while preserving any active transcription session.
+    pub fn on_audio_device_event(&mut self, event: AudioDeviceEvent) -> Result<(), PipelineError> {
+        let notification = match event {
+            AudioDeviceEvent::DeviceChanged {
+                source,
+                device_name,
+            } => TrayNotification {
+                level: NotificationLevel::Info,
+                title: "Audio Device Changed".to_owned(),
+                body: format!("{source} audio switched to {device_name}."),
+            },
+            AudioDeviceEvent::DeviceLost { source, reason } => TrayNotification {
+                level: NotificationLevel::Warning,
+                title: "Audio Device Disconnected".to_owned(),
+                body: format!(
+                    "{source} audio device lost ({reason}). Reconnecting automatically; active transcript preserved."
+                ),
+            },
+            AudioDeviceEvent::DeviceRecovered {
+                source,
+                device_name,
+            } => TrayNotification {
+                level: NotificationLevel::Info,
+                title: "Audio Device Recovered".to_owned(),
+                body: format!("{source} audio reconnected to {device_name}."),
+            },
+            AudioDeviceEvent::SystemSuspended => TrayNotification {
+                level: NotificationLevel::Info,
+                title: "Audio Paused for Sleep".to_owned(),
+                body: "System suspended. Audio devices will reconnect automatically on wake."
+                    .to_owned(),
+            },
+            AudioDeviceEvent::SystemResumed => TrayNotification {
+                level: NotificationLevel::Info,
+                title: "Audio Resumed".to_owned(),
+                body: "System resumed from sleep. Reconnecting audio devices.".to_owned(),
+            },
+        };
+
+        self.tray.notify(&notification)?;
+        Ok(())
+    }
+
+    /// Flushes any active utterances and restarts the running inference worker while
+    /// preserving the active transcript session.
+    ///
+    /// Does nothing if no inference worker is currently running.
+    pub fn reload_worker(&mut self) -> Result<(), PipelineError> {
+        if !self.inference.is_worker_running() {
+            return Ok(());
+        }
+        if self.state_machine.state() == &ListeningState::Transcribing {
+            let flushed = self.inference.flush_session()?;
+            self.handle_utterances(flushed, true)?;
+        }
+        self.inference.shutdown_worker()?;
+        self.ensure_worker_started_with_fallback()
+    }
+
+    /// Transitions the coordinator into [`ListeningState::Error`] with a concise English
+    /// `title` and `reason`, cleanly tearing down any active session, worker, or overlay,
+    /// updating the tray icon, and surfacing an error notification.
+    pub fn report_error(
+        &mut self,
+        title: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Result<PipelineActions, PipelineError> {
+        let reason = reason.into();
+        let actions = self.state_machine.on_error(reason.clone());
+        self.finish_error_transition(actions, title, reason)
+    }
+
+    fn finish_error_transition(
+        &mut self,
+        actions: PipelineActions,
+        title: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Result<PipelineActions, PipelineError> {
+        let mut first_err: Option<PipelineError> = None;
+
+        if actions.close_session {
+            record_first_error(&mut first_err, self.close_active_session());
+        }
+        if actions.shutdown_worker {
+            record_first_error(
+                &mut first_err,
+                self.inference
+                    .shutdown_worker()
+                    .map_err(PipelineError::Port),
+            );
+        }
+        self.ring_buffer.clear();
+        self.vad.reset();
+        self.clear_subtitle_lines();
+        if actions.hide_overlay {
+            record_first_error(&mut first_err, self.present_hidden_overlay());
+        }
+        record_first_error(&mut first_err, self.update_tray_state());
+        record_first_error(
+            &mut first_err,
+            self.tray
+                .notify(&TrayNotification {
+                    level: NotificationLevel::Error,
+                    title: title.into(),
+                    body: reason.into(),
+                })
+                .map_err(PipelineError::Port),
+        );
+
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(actions),
+        }
+    }
+
+    /// Surfaces a recoverable GPU-to-CPU execution fallback reported by the inference worker.
+    pub fn report_worker_fallback(&mut self, reason: &str) -> Result<(), PipelineError> {
+        self.tray.notify(&TrayNotification {
+            level: NotificationLevel::Warning,
+            title: "Switched Inference to CPU".to_owned(),
+            body: format!(
+                "GPU execution failed ({reason}). Continuing transcription on CPU fallback."
+            ),
+        })?;
+        Ok(())
+    }
+
+    /// Recovers from [`ListeningState::Error`] back into the standby state for the active mode.
+    pub fn on_recovered(&mut self) -> Result<PipelineActions, PipelineError> {
+        let actions = self.state_machine.on_recovered(self.config.listening_mode);
+        if actions.state_changed {
+            self.vad.reset();
+            self.ring_buffer.clear();
+        }
+        if actions.start_worker {
+            self.ensure_worker_started_with_fallback()?;
+        }
+        if actions.state_changed {
+            self.update_tray_state()?;
+        }
+        Ok(actions)
+    }
+
+    fn active_model_display_name(&self) -> &str {
+        active_model_display_name(&self.config)
+    }
+
+    fn update_tray_state(&mut self) -> Result<(), PipelineError> {
+        let tray_state: TrayState = self.state_machine.state().tray_state();
+        let tooltip = self.tooltip();
+        self.tray.set_state(tray_state, &tooltip)?;
+        Ok(())
+    }
+
+    fn present_hidden_overlay(&mut self) -> Result<(), PipelineError> {
+        let hidden = SubtitleSnapshot::hidden(self.config.subtitle_font_size);
+        self.overlay.present(&hidden)?;
+        Ok(())
+    }
+
+    fn clear_subtitle_lines(&mut self) {
+        self.finalized_lines.clear();
+        self.active_partial = None;
+    }
+
+    fn ensure_worker_started_with_fallback(&mut self) -> Result<(), PipelineError> {
+        match self.inference.ensure_started(&self.config) {
+            Ok(()) => Ok(()),
+            Err(primary_err) => self.handle_worker_failure(primary_err, false),
+        }
+    }
+
+    fn process_inference_frame(&mut self, frame: &DualAudioFrame) -> Result<(), PipelineError> {
+        match self.inference.process_frame(frame) {
+            Ok(events) => self.handle_utterances(events, true),
+            Err(primary_err) => {
+                self.handle_worker_failure(primary_err, true)?;
+                match self.inference.process_frame(frame) {
+                    Ok(retry_events) => self.handle_utterances(retry_events, true),
+                    Err(retry_err) => self.enter_fatal_error(retry_err),
+                }
+            }
+        }
+    }
+
+    fn handle_worker_failure(
+        &mut self,
+        primary_err: PortError,
+        allow_cpu_restart: bool,
+    ) -> Result<(), PipelineError> {
+        let reason = primary_err.to_string();
+
+        if self.config.execution_provider != ExecutionProvider::Cpu {
+            // Ensure any half-alive GPU worker is torn down before retrying on CPU.
+            let _ = self.inference.shutdown_worker();
+            let mut cpu_config = self.config.clone();
+            cpu_config.execution_provider = ExecutionProvider::Cpu;
+            if self.inference.ensure_started(&cpu_config).is_ok() {
+                let _ = self.report_worker_fallback(&reason);
+                return Ok(());
+            }
+        } else if allow_cpu_restart {
+            let _ = self.inference.shutdown_worker();
+            if self.inference.ensure_started(&self.config).is_ok() {
+                let _ = self.tray.notify(&TrayNotification {
+                    level: NotificationLevel::Warning,
+                    title: "Inference Worker Restarted".to_owned(),
+                    body: format!(
+                        "Local speech recognition worker stopped unexpectedly ({reason}) and was restarted on CPU."
+                    ),
+                });
+                return Ok(());
+            }
+        }
+
+        self.enter_fatal_error(primary_err)
+    }
+
+    fn enter_fatal_error(&mut self, err: PortError) -> Result<(), PipelineError> {
+        let reason = err.to_string();
+        let actions = self.state_machine.on_error(reason.clone());
+        if actions.close_session {
+            let _ = self.close_active_session();
+        }
+        if actions.shutdown_worker {
+            let _ = self.inference.shutdown_worker();
+        }
+        self.ring_buffer.clear();
+        self.clear_subtitle_lines();
+        if actions.hide_overlay {
+            let _ = self.present_hidden_overlay();
+        }
+        let _ = self.update_tray_state();
+        let _ = self.tray.notify(&TrayNotification {
+            level: NotificationLevel::Error,
+            title: "Inference Worker Error".to_owned(),
+            body: format!("Local speech recognition failed: {reason}"),
+        });
+        Err(PipelineError::Port(err))
+    }
+
+    fn handle_utterances(
+        &mut self,
+        events: Vec<UtteranceEvent>,
+        update_overlay: bool,
+    ) -> Result<(), PipelineError> {
+        let mut any_visible_change = false;
+
+        for event in events {
+            let trimmed = event.text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            let now = (self.clock)();
+            let line = SubtitleLine {
+                timestamp_hhmm: now.strftime("%H:%M").to_string(),
+                speaker: event.speaker,
+                text: trimmed.to_owned(),
+                is_final: event.is_final,
+                overlap: event.overlap,
+            };
+
+            if event.is_final {
+                // Persist before mutating visible finalized lines so disk failures never leave
+                // unsaved utterances marked as finalized in the overlay.
+                self.persist_finalized_utterance(&now, &event, trimmed)?;
+                if self.active_partial.as_ref().is_some_and(|partial| {
+                    partial.speaker == event.speaker
+                        || speaker_belongs_to_source(partial.speaker, event.source)
+                }) {
+                    self.active_partial = None;
+                }
+                if self.finalized_lines.len() >= MAX_SUBTITLE_LINES {
+                    self.finalized_lines.pop_front();
+                }
+                self.finalized_lines.push_back(line);
+            } else {
+                self.active_partial = Some(line);
+            }
+            any_visible_change = true;
+        }
+
+        if update_overlay && any_visible_change {
+            let snapshot = self.subtitle_snapshot();
+            self.overlay.present(&snapshot)?;
+        }
+
+        Ok(())
+    }
+
+    fn persist_finalized_utterance(
+        &mut self,
+        timestamp: &ZonedDateTime,
+        event: &UtteranceEvent,
+        text: &str,
+    ) -> Result<(), PipelineError> {
+        if self.session_writer.is_none() {
+            let started_at = self
+                .session_started_at
+                .clone()
+                .unwrap_or_else(|| timestamp.clone());
+            let metadata = TranscriptMetadata {
+                started_at,
+                mode_label: self.config.listening_mode.display_label().to_owned(),
+                model_name: self.active_model_display_name().to_owned(),
+            };
+            self.session_writer = Some(TranscriptSessionWriter::new(
+                self.primary_output_dir.clone(),
+                Some(self.paths.fallback_output_dir.clone()),
+                metadata,
+            ));
+        }
+
+        let speaker_str = event.speaker.to_string();
+        let outcome = self
+            .session_writer
+            .as_mut()
+            .expect("session writer initialized above")
+            .append_utterance(timestamp, &speaker_str, text, event.overlap);
+
+        match outcome {
+            Ok(WriteOutcome::Primary(_)) => Ok(()),
+            Ok(WriteOutcome::Fallback {
+                path,
+                primary_error,
+            }) => {
+                if !self.fallback_notified_for_session {
+                    self.fallback_notified_for_session = true;
+                    self.tray.notify(&TrayNotification {
+                        level: NotificationLevel::Warning,
+                        title: "Output Folder Unavailable".to_owned(),
+                        body: format!(
+                            "Could not write to the configured output folder ({primary_error}). Saved transcript to fallback path: {}",
+                            path.display()
+                        ),
+                    })?;
+                }
+                Ok(())
+            }
+            Err(storage_err) => {
+                let _ = self.tray.notify(&TrayNotification {
+                    level: NotificationLevel::Error,
+                    title: "Transcript Save Failed".to_owned(),
+                    body: format!("Failed to write transcript: {storage_err}"),
+                });
+                Err(PipelineError::Storage(storage_err))
+            }
+        }
+    }
+
+    fn close_active_session(&mut self) -> Result<(), PipelineError> {
+        self.session_started_at = None;
+        self.fallback_notified_for_session = false;
+
+        let Some(writer) = self.session_writer.take() else {
+            return Ok(());
+        };
+
+        if let Some(path) = writer.current_path() {
+            let display_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map_or_else(|| path.display().to_string(), str::to_owned);
+            self.tray.notify(&TrayNotification {
+                level: NotificationLevel::Info,
+                title: "Transcript Saved".to_owned(),
+                body: format!("Saved transcript: {display_name}"),
+            })?;
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::{Arc, Mutex};
+
+    use mockall::Sequence;
+
+    use crate::ports::{
+        AudioSource, MockInferenceBackend, MockOverlayPresenter, MockTrayNotifier,
+        MockVoiceActivityDetector, SpeakerLabel,
+    };
+
+    use super::*;
+
+    const FIXED_UTC: &str = "2026-12-25T20:31:00+00:00[UTC]";
+
+    fn fixed_clock(iso: &'static str) -> impl Fn() -> ZonedDateTime + Send + 'static {
+        move || iso.parse().expect("parse fixed zoned datetime")
+    }
+
+    fn audio_frame(source: AudioSource, timestamp_ms: u64, level: f32) -> DualAudioFrame {
+        DualAudioFrame {
+            source,
+            samples: vec![level; 512],
+            sample_rate_hz: 16_000,
+            rms_dbfs: -20.0,
+            timestamp_ms,
+        }
+    }
+
+    fn utterance(
+        source: AudioSource,
+        speaker: SpeakerLabel,
+        text: &str,
+        is_final: bool,
+        overlap: bool,
+        timestamp_ms: u64,
+    ) -> UtteranceEvent {
+        UtteranceEvent {
+            source,
+            speaker,
+            text: text.to_owned(),
+            is_final,
+            overlap,
+            timestamp_ms,
+        }
+    }
+
+    fn test_paths(root: &Path) -> SessionPaths {
+        SessionPaths {
+            user_documents_dir: root.join("Documents"),
+            fallback_output_dir: root.join("AppData").join(FALLBACK_TRANSCRIPTS_SUBDIR),
+        }
+    }
+
+    struct AutoListenFixture {
+        vad: MockVoiceActivityDetector,
+        inference: MockInferenceBackend,
+        overlay: MockOverlayPresenter,
+        tray: MockTrayNotifier,
+        processed_timestamps: Arc<Mutex<Vec<(AudioSource, u64)>>>,
+        snapshots: Arc<Mutex<Vec<SubtitleSnapshot>>>,
+        tray_states: Arc<Mutex<Vec<(TrayState, String)>>>,
+        tray_notes: Arc<Mutex<Vec<TrayNotification>>>,
+    }
+
+    fn auto_listen_frame_events(timestamp_ms: u64) -> Vec<UtteranceEvent> {
+        match timestamp_ms {
+            1_000 => vec![
+                utterance(
+                    AudioSource::Me,
+                    SpeakerLabel::Me,
+                    "Let's confirm the Q4 release checklist.",
+                    true,
+                    false,
+                    1_000,
+                ),
+                utterance(
+                    AudioSource::Remote,
+                    SpeakerLabel::RemoteSpeaker(1),
+                    "DirectML idle VRAM is zero.",
+                    true,
+                    false,
+                    1_000,
+                ),
+            ],
+            1_200 => vec![utterance(
+                AudioSource::Remote,
+                SpeakerLabel::RemoteSpeaker(2),
+                "Windows installer upgrade checks passed.",
+                true,
+                true,
+                1_200,
+            )],
+            1_400 => vec![utterance(
+                AudioSource::Me,
+                SpeakerLabel::Me,
+                "Shipping tomorrow",
+                false,
+                false,
+                1_400,
+            )],
+            _ => Vec::new(),
+        }
+    }
+
+    fn build_auto_listen_fixture() -> AutoListenFixture {
+        let mut vad = MockVoiceActivityDetector::new();
+        let mut vad_seq = Sequence::new();
+        vad.expect_reset()
+            .times(1)
+            .in_sequence(&mut vad_seq)
+            .return_const(());
+        vad.expect_speech_probability_for()
+            .times(2)
+            .in_sequence(&mut vad_seq)
+            .returning(|_, _| Ok(0.12));
+        vad.expect_speech_probability_for()
+            .times(3)
+            .in_sequence(&mut vad_seq)
+            .returning(|_, _| Ok(0.88));
+
+        let processed_timestamps = Arc::new(Mutex::new(Vec::new()));
+        let ts_log = Arc::clone(&processed_timestamps);
+        let mut inference = MockInferenceBackend::new();
+        let mut inf_seq = Sequence::new();
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .in_sequence(&mut inf_seq)
+            .returning(|_| Ok(()));
+        inference
+            .expect_process_frame()
+            .times(5)
+            .in_sequence(&mut inf_seq)
+            .returning(move |frame| {
+                ts_log
+                    .lock()
+                    .expect("lock ts_log")
+                    .push((frame.source, frame.timestamp_ms));
+                Ok(auto_listen_frame_events(frame.timestamp_ms))
+            });
+        inference
+            .expect_flush_session()
+            .times(1)
+            .in_sequence(&mut inf_seq)
+            .returning(|| {
+                Ok(vec![utterance(
+                    AudioSource::Me,
+                    SpeakerLabel::Me,
+                    "Shipping tomorrow morning.",
+                    true,
+                    false,
+                    1_500,
+                )])
+            });
+        inference
+            .expect_shutdown_worker()
+            .times(1)
+            .in_sequence(&mut inf_seq)
+            .returning(|| Ok(()));
+
+        let snapshots = Arc::new(Mutex::new(Vec::new()));
+        let snap_log = Arc::clone(&snapshots);
+        let mut overlay = MockOverlayPresenter::new();
+        overlay.expect_present().times(4).returning(move |snap| {
+            snap_log.lock().expect("lock snapshots").push(snap.clone());
+            Ok(())
+        });
+
+        let tray_states = Arc::new(Mutex::new(Vec::new()));
+        let tray_notes = Arc::new(Mutex::new(Vec::new()));
+        let state_log = Arc::clone(&tray_states);
+        let note_log = Arc::clone(&tray_notes);
+        let mut tray = MockTrayNotifier::new();
+        tray.expect_set_state().times(3).returning(move |st, tip| {
+            state_log
+                .lock()
+                .expect("lock tray states")
+                .push((st, tip.to_owned()));
+            Ok(())
+        });
+        tray.expect_notify().times(1).returning(move |note| {
+            note_log.lock().expect("lock tray notes").push(note.clone());
+            Ok(())
+        });
+
+        AutoListenFixture {
+            vad,
+            inference,
+            overlay,
+            tray,
+            processed_timestamps,
+            snapshots,
+            tray_states,
+            tray_notes,
+        }
+    }
+
+    #[test]
+    fn auto_listen_onset_replays_prespeech_updates_overlay_saves_transcript_and_releases_worker() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let output_dir = temp.path().join("Transcripts");
+        let config = AppConfig {
+            output_dir: Some(output_dir.clone()),
+            ..AppConfig::default()
+        };
+        let fixture = build_auto_listen_fixture();
+        let mut coord = SessionCoordinator::new(
+            config,
+            test_paths(temp.path()),
+            fixture.vad,
+            fixture.inference,
+            fixture.overlay,
+            fixture.tray,
+        )
+        .with_clock(fixed_clock(FIXED_UTC));
+
+        coord.start_listening(true).expect("start listening");
+        assert_eq!(coord.state(), &ListeningState::Monitoring);
+
+        // Silent pre-speech frames stay in RAM only (no output dir created yet).
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Remote, 200, 0.01))
+            .expect("silent remote");
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Me, 100, 0.01))
+            .expect("silent me");
+        assert!(coord.current_transcript_path().is_none());
+        assert!(!output_dir.exists());
+
+        // Speech onset triggers worker start, replays [100, 200] before 1_000, writes file.
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Me, 1_000, 0.5))
+            .expect("onset frame");
+        assert_eq!(coord.state(), &ListeningState::Transcribing);
+
+        let transcript_path = coord
+            .current_transcript_path()
+            .expect("transcript file created on first finalized utterance")
+            .to_path_buf();
+        let file_name = transcript_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("utf-8 filename");
+        assert!(file_name.starts_with("202612252031 "));
+        assert_eq!(
+            transcript_path.extension().and_then(|e| e.to_str()),
+            Some("txt")
+        );
+
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Remote, 1_200, 0.4))
+            .expect("overlap frame");
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Me, 1_400, 0.4))
+            .expect("partial frame");
+
+        assert_eq!(
+            *fixture.processed_timestamps.lock().expect("read ts_log"),
+            vec![
+                (AudioSource::Me, 100),
+                (AudioSource::Remote, 200),
+                (AudioSource::Me, 1_000),
+                (AudioSource::Remote, 1_200),
+                (AudioSource::Me, 1_400),
+            ]
+        );
+
+        {
+            let snaps = fixture.snapshots.lock().expect("read snapshots");
+            assert_eq!(snaps.len(), 3);
+            let active = &snaps[2];
+            assert!(active.visible);
+            assert_eq!(active.font_size_pt, 18);
+            assert_eq!(active.lines.len(), 4);
+            assert_eq!(active.lines[0].speaker, SpeakerLabel::Me);
+            assert_eq!(active.lines[1].speaker, SpeakerLabel::RemoteSpeaker(1));
+            assert_eq!(active.lines[2].speaker, SpeakerLabel::RemoteSpeaker(2));
+            assert!(active.lines[2].overlap);
+            assert!(!active.lines[3].is_final);
+            assert_eq!(active.lines[3].text, "Shipping tomorrow");
+        }
+
+        // 30 s silence closes session, flushes final line, hides overlay, notifies user.
+        let close_actions = coord.on_tick(31_400).expect("silence close tick");
+        assert!(close_actions.close_session);
+        assert!(close_actions.hide_overlay);
+        assert!(!close_actions.shutdown_worker);
+        assert_eq!(coord.state(), &ListeningState::Monitoring);
+
+        {
+            let snaps = fixture.snapshots.lock().expect("read snapshots");
+            assert_eq!(snaps.len(), 4);
+            assert!(!snaps[3].visible);
+            assert_eq!(snaps[3].lines.len(), 0);
+        }
+
+        let saved_text = fs::read_to_string(&transcript_path).expect("read saved transcript");
+        assert!(saved_text.contains("[20:31] Me: Let's confirm the Q4 release checklist.\n"));
+        assert!(saved_text.contains("[20:31] Remote 1: DirectML idle VRAM is zero.\n"));
+        assert!(
+            saved_text
+                .contains("[20:31] Remote 2 [Overlap]: Windows installer upgrade checks passed.\n")
+        );
+        assert!(saved_text.contains("[20:31] Me: Shipping tomorrow morning.\n"));
+
+        {
+            let notes = fixture.tray_notes.lock().expect("read tray notes");
+            assert_eq!(notes.len(), 1);
+            assert_eq!(notes[0].level, NotificationLevel::Info);
+            assert!(notes[0].body.contains(file_name));
+        }
+
+        // 60 s idle shuts down inference worker to release VRAM.
+        let idle_actions = coord.on_tick(61_400).expect("worker idle tick");
+        assert!(idle_actions.shutdown_worker);
+
+        let observed_states: Vec<TrayState> = fixture
+            .tray_states
+            .lock()
+            .expect("read tray states")
+            .iter()
+            .map(|(st, _)| *st)
+            .collect();
+        assert_eq!(
+            observed_states,
+            vec![
+                TrayState::Monitoring,
+                TrayState::Transcribing,
+                TrayState::Monitoring,
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_required_models_transitions_to_error_and_notifies_without_starting_worker() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut vad = MockVoiceActivityDetector::new();
+        vad.expect_reset().times(1).return_const(());
+        let mut inference = MockInferenceBackend::new();
+        let mut overlay = MockOverlayPresenter::new();
+        let mut tray = MockTrayNotifier::new();
+
+        inference.expect_ensure_started().times(0);
+        overlay.expect_present().times(1).returning(|snap| {
+            assert!(!snap.visible);
+            Ok(())
+        });
+        tray.expect_set_state()
+            .times(1)
+            .returning(|state, tooltip| {
+                assert_eq!(state, TrayState::Error);
+                assert!(tooltip.contains("Error"));
+                Ok(())
+            });
+        tray.expect_notify().times(1).returning(|note| {
+            assert_eq!(note.level, NotificationLevel::Error);
+            assert!(note.body.contains("Settings -> Models"));
+            Ok(())
+        });
+
+        let mut coord = SessionCoordinator::new(
+            AppConfig::default(),
+            test_paths(temp.path()),
+            vad,
+            inference,
+            overlay,
+            tray,
+        );
+
+        let actions = coord
+            .start_listening(false)
+            .expect("start with missing models");
+        assert!(matches!(actions.new_state, ListeningState::Error { .. }));
+        assert!(matches!(coord.state(), ListeningState::Error { .. }));
+    }
+
+    fn always_speech_vad(frames: usize) -> MockVoiceActivityDetector {
+        let mut vad = MockVoiceActivityDetector::new();
+        vad.expect_reset().times(1).return_const(());
+        vad.expect_speech_probability_for()
+            .times(frames)
+            .returning(|_, _| Ok(0.9));
+        vad
+    }
+
+    fn build_live_switch_inference_mock() -> MockInferenceBackend {
+        let mut inference = MockInferenceBackend::new();
+        let mut seq = Sequence::new();
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|cfg| {
+                assert_eq!(cfg.active_model_profile, "streaming-bilingual-zh-en");
+                Ok(())
+            });
+        inference
+            .expect_process_frame()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| {
+                Ok(vec![utterance(
+                    AudioSource::Me,
+                    SpeakerLabel::Me,
+                    "First utterance before model switch.",
+                    true,
+                    false,
+                    1_000,
+                )])
+            });
+        inference
+            .expect_is_worker_running()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|| true);
+        inference
+            .expect_flush_session()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|| {
+                Ok(vec![utterance(
+                    AudioSource::Me,
+                    SpeakerLabel::Me,
+                    "Flushed utterance during switch.",
+                    true,
+                    false,
+                    1_500,
+                )])
+            });
+        inference
+            .expect_shutdown_worker()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|| Ok(()));
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|cfg| {
+                assert_eq!(cfg.active_model_profile, "streaming-en");
+                Ok(())
+            });
+        inference
+            .expect_process_frame()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| {
+                Ok(vec![utterance(
+                    AudioSource::Remote,
+                    SpeakerLabel::Remote,
+                    "Third utterance after model switch.",
+                    true,
+                    false,
+                    2_000,
+                )])
+            });
+        inference
+    }
+
+    #[test]
+    fn live_model_profile_update_flushes_restarts_worker_and_preserves_active_transcript_session() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = AppConfig {
+            output_dir: Some(temp.path().join("Transcripts")),
+            ..AppConfig::default()
+        };
+
+        let vad = always_speech_vad(2);
+
+        let mut overlay = MockOverlayPresenter::new();
+        overlay.expect_present().times(4).returning(|_| Ok(()));
+
+        let mut tray = MockTrayNotifier::new();
+        tray.expect_set_state().times(3).returning(|_, _| Ok(()));
+
+        let mut coord = SessionCoordinator::new(
+            config.clone(),
+            test_paths(temp.path()),
+            vad,
+            build_live_switch_inference_mock(),
+            overlay,
+            tray,
+        )
+        .with_clock(fixed_clock(FIXED_UTC));
+
+        coord.start_listening(true).expect("start");
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Me, 1_000, 0.5))
+            .expect("frame 1");
+
+        let original_path = coord
+            .current_transcript_path()
+            .expect("session file open")
+            .to_path_buf();
+
+        // Invalid config update is rejected without mutating live config.
+        let invalid_cfg = AppConfig {
+            subtitle_font_size: 99,
+            ..config.clone()
+        };
+        assert!(matches!(
+            coord.apply_config_update(invalid_cfg),
+            Err(PipelineError::Config(_))
+        ));
+        assert_eq!(coord.config().subtitle_font_size, 18);
+
+        // Live update of active_model_profile + font size restarts worker cleanly.
+        let mut updated = config;
+        updated
+            .set_active_model_profile("streaming-en")
+            .expect("valid profile");
+        updated.subtitle_font_size = 24;
+        coord
+            .apply_config_update(updated)
+            .expect("apply live config update");
+
+        assert_eq!(
+            coord.current_transcript_path(),
+            Some(original_path.as_path())
+        );
+        assert_eq!(coord.subtitle_snapshot().font_size_pt, 24);
+
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Remote, 2_000, 0.5))
+            .expect("frame 2");
+        assert_eq!(
+            coord.current_transcript_path(),
+            Some(original_path.as_path())
+        );
+
+        let content = fs::read_to_string(&original_path).expect("read transcript");
+        assert!(content.contains("First utterance before model switch.\n"));
+        assert!(content.contains("Flushed utterance during switch.\n"));
+        assert!(content.contains("Third utterance after model switch.\n"));
+    }
+
+    #[test]
+    fn unwritable_primary_output_dir_uses_fallback_and_fires_warning_notification() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let blocked_primary = temp.path().join("blocked-output-dir");
+        fs::write(&blocked_primary, b"file blocking directory creation")
+            .expect("write blocker file");
+
+        let paths = test_paths(temp.path());
+        let expected_fallback_dir = paths.fallback_output_dir.clone();
+        let config = AppConfig {
+            output_dir: Some(blocked_primary),
+            ..AppConfig::default()
+        };
+
+        let vad = always_speech_vad(2);
+        let mut inference = MockInferenceBackend::new();
+        let mut overlay = MockOverlayPresenter::new();
+        let mut tray = MockTrayNotifier::new();
+
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .returning(|_| Ok(()));
+        inference
+            .expect_process_frame()
+            .times(2)
+            .returning(|frame| {
+                Ok(vec![utterance(
+                    AudioSource::Me,
+                    SpeakerLabel::Me,
+                    &format!("Sentence at {}", frame.timestamp_ms),
+                    true,
+                    false,
+                    frame.timestamp_ms,
+                )])
+            });
+        overlay.expect_present().times(2).returning(|_| Ok(()));
+        tray.expect_set_state().times(2).returning(|_, _| Ok(()));
+
+        let fallback_name = expected_fallback_dir
+            .file_name()
+            .expect("fallback dir name")
+            .to_string_lossy()
+            .into_owned();
+        tray.expect_notify().times(1).returning(move |note| {
+            assert_eq!(note.level, NotificationLevel::Warning);
+            assert!(note.body.contains(fallback_name.as_str()));
+            Ok(())
+        });
+
+        let mut coord = SessionCoordinator::new(config, paths, vad, inference, overlay, tray)
+            .with_clock(fixed_clock(FIXED_UTC));
+
+        coord.start_listening(true).expect("start");
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Me, 1_000, 0.5))
+            .expect("first fallback write");
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Me, 2_000, 0.5))
+            .expect("second fallback write");
+
+        let saved_path = coord
+            .current_transcript_path()
+            .expect("fallback transcript path")
+            .to_path_buf();
+        let canonical_fallback =
+            fs::canonicalize(&expected_fallback_dir).expect("canonical fallback dir");
+        assert_eq!(saved_path.parent(), Some(canonical_fallback.as_path()));
+        let text = fs::read_to_string(&saved_path).expect("read fallback transcript");
+        assert!(text.contains("Sentence at 1000"));
+        assert!(text.contains("Sentence at 2000"));
+    }
+
+    #[test]
+    fn audio_device_lost_and_recovered_notifies_user_without_losing_active_session() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = AppConfig {
+            output_dir: Some(temp.path().join("Transcripts")),
+            ..AppConfig::default()
+        };
+
+        let vad = always_speech_vad(2);
+        let mut inference = MockInferenceBackend::new();
+        let mut overlay = MockOverlayPresenter::new();
+        let mut tray = MockTrayNotifier::new();
+
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .returning(|_| Ok(()));
+        inference
+            .expect_process_frame()
+            .times(2)
+            .returning(|frame| {
+                let speaker = if frame.source == AudioSource::Me {
+                    SpeakerLabel::Me
+                } else {
+                    SpeakerLabel::Remote
+                };
+                Ok(vec![utterance(
+                    frame.source,
+                    speaker,
+                    &format!("Utterance {}", frame.timestamp_ms),
+                    true,
+                    false,
+                    frame.timestamp_ms,
+                )])
+            });
+        overlay.expect_present().times(2).returning(|_| Ok(()));
+        tray.expect_set_state().times(2).returning(|_, _| Ok(()));
+
+        let mut notify_seq = Sequence::new();
+        tray.expect_notify()
+            .times(1)
+            .in_sequence(&mut notify_seq)
+            .returning(|note| {
+                assert_eq!(note.level, NotificationLevel::Warning);
+                assert!(note.body.contains("Me"));
+                assert!(note.body.contains("USB headset unplugged"));
+                Ok(())
+            });
+        tray.expect_notify()
+            .times(1)
+            .in_sequence(&mut notify_seq)
+            .returning(|note| {
+                assert_eq!(note.level, NotificationLevel::Info);
+                assert!(note.body.contains("Me"));
+                assert!(note.body.contains("Built-in Microphone"));
+                Ok(())
+            });
+
+        let mut coord = SessionCoordinator::new(
+            config,
+            test_paths(temp.path()),
+            vad,
+            inference,
+            overlay,
+            tray,
+        )
+        .with_clock(fixed_clock(FIXED_UTC));
+
+        coord.start_listening(true).expect("start");
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Me, 1_000, 0.5))
+            .expect("before device loss");
+        let active_path = coord
+            .current_transcript_path()
+            .expect("active session")
+            .to_path_buf();
+
+        coord
+            .on_audio_device_event(AudioDeviceEvent::DeviceLost {
+                source: AudioSource::Me,
+                reason: "USB headset unplugged".to_owned(),
+            })
+            .expect("device lost event");
+        assert_eq!(coord.state(), &ListeningState::Transcribing);
+        assert_eq!(coord.current_transcript_path(), Some(active_path.as_path()));
+
+        coord
+            .on_audio_device_event(AudioDeviceEvent::DeviceRecovered {
+                source: AudioSource::Me,
+                device_name: "Built-in Microphone".to_owned(),
+            })
+            .expect("device recovered event");
+        assert_eq!(coord.state(), &ListeningState::Transcribing);
+
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Remote, 2_000, 0.5))
+            .expect("after device recovery");
+        assert_eq!(coord.current_transcript_path(), Some(active_path.as_path()));
+
+        let content = fs::read_to_string(&active_path).expect("read active session");
+        assert!(content.contains("Utterance 1000"));
+        assert!(content.contains("Utterance 2000"));
+    }
+
+    #[test]
+    fn gpu_worker_start_failure_falls_back_to_cpu_and_notifies_user() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = AppConfig {
+            output_dir: Some(temp.path().join("Transcripts")),
+            execution_provider: ExecutionProvider::DirectMl,
+            ..AppConfig::default()
+        };
+
+        let vad = always_speech_vad(1);
+
+        let mut inference = MockInferenceBackend::new();
+        let mut seq = Sequence::new();
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|cfg| {
+                assert_eq!(cfg.execution_provider, ExecutionProvider::DirectMl);
+                Err(PortError::Inference("DirectML device removed".to_owned()))
+            });
+        inference
+            .expect_shutdown_worker()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|| Ok(()));
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|cfg| {
+                assert_eq!(cfg.execution_provider, ExecutionProvider::Cpu);
+                Ok(())
+            });
+        inference
+            .expect_process_frame()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| {
+                Ok(vec![utterance(
+                    AudioSource::Me,
+                    SpeakerLabel::Me,
+                    "Recovered cleanly on CPU.",
+                    true,
+                    false,
+                    1_000,
+                )])
+            });
+
+        let mut overlay = MockOverlayPresenter::new();
+        overlay.expect_present().times(1).returning(|_| Ok(()));
+
+        let mut tray = MockTrayNotifier::new();
+        tray.expect_set_state().times(2).returning(|_, _| Ok(()));
+        tray.expect_notify().times(1).returning(|note| {
+            assert_eq!(note.level, NotificationLevel::Warning);
+            assert!(note.body.contains("DirectML device removed"));
+            assert!(note.body.contains("CPU"));
+            Ok(())
+        });
+
+        let mut coord = SessionCoordinator::new(
+            config,
+            test_paths(temp.path()),
+            vad,
+            inference,
+            overlay,
+            tray,
+        )
+        .with_clock(fixed_clock(FIXED_UTC));
+
+        coord.start_listening(true).expect("start");
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Me, 1_000, 0.5))
+            .expect("CPU fallback succeeds");
+        assert_eq!(coord.state(), &ListeningState::Transcribing);
+        assert!(coord.current_transcript_path().is_some());
+    }
+
+    #[test]
+    fn stop_listening_runs_full_teardown_even_when_flush_fails() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = AppConfig {
+            output_dir: Some(temp.path().join("Transcripts")),
+            ..AppConfig::default()
+        };
+
+        let mut vad = MockVoiceActivityDetector::new();
+        vad.expect_reset().times(2).return_const(());
+        vad.expect_speech_probability_for()
+            .times(1)
+            .returning(|_, _| Ok(0.9));
+
+        let mut inference = MockInferenceBackend::new();
+        let mut seq = Sequence::new();
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| Ok(()));
+        inference
+            .expect_process_frame()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| {
+                Ok(vec![utterance(
+                    AudioSource::Me,
+                    SpeakerLabel::Me,
+                    "Saved before flush error.",
+                    true,
+                    false,
+                    1_000,
+                )])
+            });
+        inference
+            .expect_flush_session()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|| Err(PortError::Inference("worker pipe broken".to_owned())));
+        inference
+            .expect_shutdown_worker()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|| Ok(()));
+
+        let mut overlay = MockOverlayPresenter::new();
+        overlay.expect_present().times(2).returning(|_| Ok(()));
+
+        let mut tray = MockTrayNotifier::new();
+        tray.expect_set_state().times(3).returning(|_, _| Ok(()));
+        tray.expect_notify().times(1).returning(|note| {
+            assert_eq!(note.title, "Transcript Saved");
+            Ok(())
+        });
+
+        let mut coord = SessionCoordinator::new(
+            config,
+            test_paths(temp.path()),
+            vad,
+            inference,
+            overlay,
+            tray,
+        )
+        .with_clock(fixed_clock(FIXED_UTC));
+
+        coord.start_listening(true).expect("start");
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Me, 1_000, 0.5))
+            .expect("frame");
+        assert!(coord.current_transcript_path().is_some());
+
+        let err = coord
+            .stop_listening()
+            .expect_err("flush error should be surfaced after full teardown");
+        assert!(err.to_string().contains("worker pipe broken"));
+        assert_eq!(coord.state(), &ListeningState::Idle);
+        assert!(coord.current_transcript_path().is_none());
+        assert!(!coord.subtitle_snapshot().visible);
+    }
+
+    #[test]
+    fn cpu_worker_crash_restarts_once_and_routes_second_failure_to_error_state() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = AppConfig {
+            output_dir: Some(temp.path().join("Transcripts")),
+            execution_provider: ExecutionProvider::Cpu,
+            ..AppConfig::default()
+        };
+
+        let vad = always_speech_vad(2);
+        let mut inference = MockInferenceBackend::new();
+        let mut seq = Sequence::new();
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| Ok(()));
+        // Frame 1 crashes once, restarts cleanly, and succeeds on retry.
+        inference
+            .expect_process_frame()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| Err(PortError::Inference("transient crash".to_owned())));
+        inference
+            .expect_shutdown_worker()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|| Ok(()));
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| Ok(()));
+        inference
+            .expect_process_frame()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| {
+                Ok(vec![utterance(
+                    AudioSource::Me,
+                    SpeakerLabel::Me,
+                    "Recovered on CPU restart.",
+                    true,
+                    false,
+                    1_000,
+                )])
+            });
+        // Frame 2 crashes twice -> enters fatal Error state and closes session/overlay.
+        inference
+            .expect_process_frame()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| Err(PortError::Inference("fatal crash 1".to_owned())));
+        inference
+            .expect_shutdown_worker()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|| Ok(()));
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| Ok(()));
+        inference
+            .expect_process_frame()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| Err(PortError::Inference("fatal crash 2".to_owned())));
+        inference
+            .expect_shutdown_worker()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|| Ok(()));
+
+        let mut overlay = MockOverlayPresenter::new();
+        overlay.expect_present().times(2).returning(|_| Ok(()));
+
+        let mut tray = MockTrayNotifier::new();
+        tray.expect_set_state().times(3).returning(|_, _| Ok(()));
+        // 1: Frame 1 restart warning, 2: Frame 2 restart warning,
+        // 3: Transcript Saved on fatal close_session, 4: Inference Worker Error.
+        tray.expect_notify().times(4).returning(|_| Ok(()));
+
+        let mut coord = SessionCoordinator::new(
+            config,
+            test_paths(temp.path()),
+            vad,
+            inference,
+            overlay,
+            tray,
+        )
+        .with_clock(fixed_clock(FIXED_UTC));
+
+        coord.start_listening(true).expect("start");
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Me, 1_000, 0.5))
+            .expect("CPU worker restart recovers frame 1");
+        assert_eq!(coord.state(), &ListeningState::Transcribing);
+
+        let err = coord
+            .on_audio_frame(audio_frame(AudioSource::Me, 2_000, 0.5))
+            .expect_err("second failure on retry must enter fatal error");
+        assert!(err.to_string().contains("fatal crash 2"));
+        assert!(matches!(coord.state(), ListeningState::Error { .. }));
+        assert!(coord.current_transcript_path().is_none());
+        assert!(!coord.subtitle_snapshot().visible);
+    }
+
+    #[test]
+    fn coordinator_routes_per_source_vad_and_preserves_other_source_partial() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = AppConfig {
+            output_dir: Some(temp.path().join("Transcripts")),
+            ..AppConfig::default()
+        };
+
+        let seen_sources = Arc::new(Mutex::new(Vec::new()));
+        let seen_log = Arc::clone(&seen_sources);
+        let mut vad = MockVoiceActivityDetector::new();
+        vad.expect_reset().times(1).return_const(());
+        vad.expect_speech_probability_for()
+            .times(2)
+            .returning(move |src, _| {
+                seen_log.lock().expect("lock seen").push(src);
+                Ok(0.9)
+            });
+
+        let mut inference = MockInferenceBackend::new();
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .returning(|_| Ok(()));
+        inference
+            .expect_process_frame()
+            .times(2)
+            .returning(|frame| {
+                if frame.source == AudioSource::Me {
+                    Ok(vec![utterance(
+                        AudioSource::Me,
+                        SpeakerLabel::Me,
+                        "I am still speaking",
+                        false,
+                        false,
+                        1_000,
+                    )])
+                } else {
+                    Ok(vec![utterance(
+                        AudioSource::Remote,
+                        SpeakerLabel::RemoteSpeaker(1),
+                        "Remote sentence finished.",
+                        true,
+                        false,
+                        1_100,
+                    )])
+                }
+            });
+
+        let mut overlay = MockOverlayPresenter::new();
+        overlay.expect_present().times(2).returning(|_| Ok(()));
+        let mut tray = MockTrayNotifier::new();
+        tray.expect_set_state().times(2).returning(|_, _| Ok(()));
+
+        let mut coord = SessionCoordinator::new(
+            config,
+            test_paths(temp.path()),
+            vad,
+            inference,
+            overlay,
+            tray,
+        )
+        .with_clock(fixed_clock(FIXED_UTC));
+
+        coord.start_listening(true).expect("start");
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Me, 1_000, 0.5))
+            .expect("me partial");
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Remote, 1_100, 0.5))
+            .expect("remote final");
+
+        assert_eq!(
+            *seen_sources.lock().expect("read seen"),
+            vec![AudioSource::Me, AudioSource::Remote]
+        );
+        let snap = coord.subtitle_snapshot();
+        assert_eq!(snap.lines.len(), 2);
+        assert_eq!(snap.lines[0].speaker, SpeakerLabel::RemoteSpeaker(1));
+        assert!(snap.lines[0].is_final);
+        assert_eq!(snap.lines[1].speaker, SpeakerLabel::Me);
+        assert!(!snap.lines[1].is_final);
+    }
+
+    #[test]
+    fn toggling_diarization_reloads_running_worker_without_flushing_in_monitoring() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = AppConfig {
+            output_dir: Some(temp.path().join("Transcripts")),
+            ..AppConfig::default()
+        };
+
+        let mut vad = MockVoiceActivityDetector::new();
+        vad.expect_reset().times(1).return_const(());
+
+        let mut inference = MockInferenceBackend::new();
+        let mut seq = Sequence::new();
+        inference
+            .expect_is_worker_running()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|| true);
+        // Must NOT call flush_session while in Monitoring!
+        inference.expect_flush_session().times(0);
+        inference
+            .expect_shutdown_worker()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|| Ok(()));
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|cfg| {
+                assert!(!cfg.enable_remote_diarization);
+                Ok(())
+            });
+
+        let overlay = MockOverlayPresenter::new();
+        let mut tray = MockTrayNotifier::new();
+        tray.expect_set_state().times(1).returning(|_, _| Ok(()));
+
+        let mut coord = SessionCoordinator::new(
+            config.clone(),
+            test_paths(temp.path()),
+            vad,
+            inference,
+            overlay,
+            tray,
+        );
+        coord.start_listening(true).expect("start");
+        assert_eq!(coord.state(), &ListeningState::Monitoring);
+
+        let updated = AppConfig {
+            enable_remote_diarization: false,
+            ..config
+        };
+        coord
+            .apply_config_update(updated)
+            .expect("diarization toggle reloads worker");
+        assert!(coord.current_transcript_path().is_none());
+    }
+
+    #[test]
+    fn report_error_transitions_to_error_and_tears_down_active_state() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = AppConfig {
+            listening_mode: crate::config::ListeningMode::AlwaysOn,
+            output_dir: Some(temp.path().join("Transcripts")),
+            ..AppConfig::default()
+        };
+
+        let mut vad = MockVoiceActivityDetector::new();
+        vad.expect_reset().times(2).return_const(());
+
+        let mut inference = MockInferenceBackend::new();
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .returning(|_| Ok(()));
+        inference
+            .expect_shutdown_worker()
+            .times(1)
+            .returning(|| Ok(()));
+
+        let mut overlay = MockOverlayPresenter::new();
+        overlay.expect_present().times(1).returning(|snap| {
+            assert!(!snap.visible);
+            Ok(())
+        });
+
+        let mut tray = MockTrayNotifier::new();
+        tray.expect_set_state().times(2).returning(|_, _| Ok(()));
+        tray.expect_notify().times(1).returning(|note| {
+            assert_eq!(note.level, NotificationLevel::Error);
+            assert_eq!(note.title, "Audio Hardware Unavailable");
+            assert!(note.body.contains("WASAPI"));
+            Ok(())
+        });
+
+        let mut coord = SessionCoordinator::new(
+            config,
+            test_paths(temp.path()),
+            vad,
+            inference,
+            overlay,
+            tray,
+        );
+        coord.start_listening(true).expect("start always-on");
+        assert_eq!(coord.state(), &ListeningState::Listening);
+
+        let actions = coord
+            .report_error("Audio Hardware Unavailable", "WASAPI init failed")
+            .expect("report audio error");
+        assert!(actions.shutdown_worker);
+        assert!(actions.hide_overlay);
+        assert_eq!(
+            coord.state(),
+            &ListeningState::Error {
+                reason: "WASAPI init failed".to_owned(),
+            }
+        );
+        assert!(coord.tooltip().contains("Error"));
+    }
+
+    #[test]
+    fn reload_worker_flushes_transcribing_session_and_restarts_worker() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = AppConfig {
+            output_dir: Some(temp.path().join("Transcripts")),
+            ..AppConfig::default()
+        };
+
+        let mut vad = MockVoiceActivityDetector::new();
+        vad.expect_reset().times(1).return_const(());
+        vad.expect_speech_probability_for()
+            .times(1)
+            .returning(|_, _| Ok(0.9));
+
+        let mut inference = MockInferenceBackend::new();
+        let mut seq = Sequence::new();
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| Ok(()));
+        inference
+            .expect_process_frame()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| {
+                Ok(vec![utterance(
+                    AudioSource::Me,
+                    SpeakerLabel::Me,
+                    "First line before reload.",
+                    true,
+                    false,
+                    1_000,
+                )])
+            });
+        inference
+            .expect_is_worker_running()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|| true);
+        inference
+            .expect_flush_session()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|| {
+                Ok(vec![utterance(
+                    AudioSource::Remote,
+                    SpeakerLabel::Remote,
+                    "Flushed before addon deletion.",
+                    true,
+                    false,
+                    1_100,
+                )])
+            });
+        inference
+            .expect_shutdown_worker()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|| Ok(()));
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| Ok(()));
+
+        let mut overlay = MockOverlayPresenter::new();
+        overlay.expect_present().times(2).returning(|_| Ok(()));
+
+        let mut tray = MockTrayNotifier::new();
+        tray.expect_set_state().times(2).returning(|_, _| Ok(()));
+
+        let mut coord = SessionCoordinator::new(
+            config,
+            test_paths(temp.path()),
+            vad,
+            inference,
+            overlay,
+            tray,
+        )
+        .with_clock(fixed_clock(FIXED_UTC));
+
+        coord.start_listening(true).expect("start");
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Me, 1_000, 0.5))
+            .expect("speech onset");
+        let path_before = coord
+            .current_transcript_path()
+            .expect("transcript file created")
+            .to_path_buf();
+
+        coord.reload_worker().expect("reload running worker");
+        assert_eq!(coord.state(), &ListeningState::Transcribing);
+        assert_eq!(coord.current_transcript_path(), Some(path_before.as_path()));
+        let content = fs::read_to_string(&path_before).expect("read transcript");
+        assert!(content.contains("Flushed before addon deletion."));
+    }
+}

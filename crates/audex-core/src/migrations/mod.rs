@@ -1,6 +1,7 @@
 //! Versioned sequential local config and state migration runner.
 
 mod v1;
+mod v2;
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -120,7 +121,7 @@ pub struct MigrationRunner {
 impl Default for MigrationRunner {
     fn default() -> Self {
         Self {
-            migrations: vec![v1::migration()],
+            migrations: vec![v1::migration(), v2::migration()],
         }
     }
 }
@@ -254,4 +255,15 @@ fn save_state(state_path: &Path, state: &SchemaState) -> Result<(), MigrationErr
     let serialized = toml::to_string_pretty(state)?;
     write_file_atomic(state_path, serialized.as_bytes())
         .map_err(|(path, source)| MigrationError::Io { path, source })
+}
+
+#[derive(Deserialize)]
+struct ConfigVersionProbe {
+    version: u32,
+}
+
+pub(super) fn probe_config_version(raw: &str) -> Result<u32, MigrationError> {
+    let probe: ConfigVersionProbe =
+        toml::from_str(raw).map_err(|err| MigrationError::Config(ConfigError::Parse(err)))?;
+    Ok(probe.version)
 }
