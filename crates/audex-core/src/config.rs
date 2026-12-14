@@ -1,16 +1,16 @@
 //! Application configuration schema (`V1` legacy and `V2` MVP) and validation.
 
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::catalog::{
-    DEFAULT_ASR_PROFILE_ID, ExecutionProvider, default_profile_for_tier, find_profile,
-    is_valid_asr_profile,
+    DEFAULT_ASR_PROFILE_ID, ExecutionProvider, ModelKind, default_profile_for_tier, find_profile,
 };
 use crate::fs_util::{is_unc_or_device_path, write_file_atomic};
+use crate::storage::is_windows_reserved_name;
 
 /// Current configuration schema version.
 pub const CURRENT_CONFIG_VERSION: u32 = 2;
@@ -171,6 +171,11 @@ pub enum ConfigError {
     InvalidOutputDir { reason: &'static str },
     #[error("Unknown model profile '{id}'.")]
     UnknownModelProfile { id: String },
+    #[error("Invalid model tier.")]
+    InvalidModelTier {
+        found: ModelTier,
+        expected: ModelTier,
+    },
     #[error("Subtitle font size must be between 14 and 32 pt.")]
     InvalidSubtitleFontSize { found: u16 },
     #[error("Session silence timeout must be between 10 and 300 seconds.")]
@@ -180,15 +185,51 @@ pub enum ConfigError {
 }
 
 fn validate_output_dir(output_dir: Option<&Path>) -> Result<(), ConfigError> {
-    if let Some(dir) = output_dir
-        && (dir.as_os_str().is_empty()
-            || is_unc_or_device_path(dir)
-            || dir.components().any(|c| matches!(c, Component::ParentDir)))
-    {
-        return Err(ConfigError::InvalidOutputDir {
-            reason: INVALID_OUTPUT_DIR_MESSAGE,
-        });
+    let Some(dir) = output_dir else {
+        return Ok(());
+    };
+
+    let invalid = || ConfigError::InvalidOutputDir {
+        reason: INVALID_OUTPUT_DIR_MESSAGE,
+    };
+
+    if dir.as_os_str().is_empty() || is_unc_or_device_path(dir) || !dir.is_absolute() {
+        return Err(invalid());
     }
+
+    if let Some(raw) = dir.to_str()
+        && (raw.trim().is_empty() || raw.chars().any(|c| c == '\0' || c.is_control()))
+    {
+        return Err(invalid());
+    }
+
+    let mut has_disk_prefix = false;
+    for component in dir.components() {
+        match component {
+            Component::ParentDir => return Err(invalid()),
+            Component::Prefix(prefix) => {
+                if matches!(prefix.kind(), Prefix::Disk(_)) {
+                    has_disk_prefix = true;
+                } else {
+                    return Err(invalid());
+                }
+            }
+            Component::Normal(seg) => {
+                if let Some(s) = seg.to_str()
+                    && (s.chars().any(|c| c == '\0' || c.is_control())
+                        || is_windows_reserved_name(s))
+                {
+                    return Err(invalid());
+                }
+            }
+            Component::RootDir | Component::CurDir => {}
+        }
+    }
+
+    if cfg!(windows) && !has_disk_prefix {
+        return Err(invalid());
+    }
+
     Ok(())
 }
 
@@ -249,7 +290,7 @@ impl AppConfig {
         profile_id: impl Into<String>,
     ) -> Result<(), ConfigError> {
         let id = profile_id.into();
-        let Some(profile) = find_profile(&id).filter(|p| is_valid_asr_profile(p.id)) else {
+        let Some(profile) = find_profile(&id).filter(|p| p.kind == ModelKind::Asr) else {
             return Err(ConfigError::UnknownModelProfile { id });
         };
         if let Some(tier) = profile.tier {
@@ -279,9 +320,20 @@ impl AppConfig {
 
         validate_output_dir(self.output_dir.as_deref())?;
 
-        if !is_valid_asr_profile(&self.active_model_profile) {
+        let Some(profile) =
+            find_profile(&self.active_model_profile).filter(|p| p.kind == ModelKind::Asr)
+        else {
             return Err(ConfigError::UnknownModelProfile {
                 id: self.active_model_profile.clone(),
+            });
+        };
+
+        if let Some(expected_tier) = profile.tier
+            && self.model_tier != expected_tier
+        {
+            return Err(ConfigError::InvalidModelTier {
+                found: self.model_tier,
+                expected: expected_tier,
             });
         }
 
@@ -411,12 +463,19 @@ mod tests {
 
     #[rstest]
     #[case("")]
+    #[case("   ")]
+    #[case("relative/transcripts")]
     #[case("../outside")]
     #[case("transcripts/../escape")]
     #[case("\\\\server\\share\\transcripts")]
     #[case("\\\\?\\UNC\\server\\share\\transcripts")]
+    #[case("\\\\?\\C:\\Transcripts")]
     #[case("\\\\.\\PhysicalDrive0")]
     #[case("//server/share/transcripts")]
+    #[case("C:\\Transcripts\\CON\\out")]
+    #[case("C:\\Transcripts\\nul")]
+    #[case("C:\\Transcripts\\bad\0dir")]
+    #[case("C:\\Transcripts\\bad\x07dir")]
     fn rejects_invalid_output_dirs(#[case] raw_dir: &str) {
         let cfg = AppConfig {
             output_dir: Some(PathBuf::from(raw_dir)),
@@ -425,6 +484,24 @@ mod tests {
         let err = cfg.validate().expect_err("expected invalid output_dir");
         assert!(matches!(err, ConfigError::InvalidOutputDir { .. }));
         assert_eq!(err.to_string(), INVALID_OUTPUT_DIR_MESSAGE);
+    }
+
+    #[test]
+    fn rejects_mismatched_model_tier_and_profile() {
+        let cfg = AppConfig {
+            model_tier: ModelTier::HighAccuracy,
+            active_model_profile: "streaming-bilingual-zh-en".to_owned(),
+            ..AppConfig::default()
+        };
+        let err = cfg.validate().expect_err("expected model tier mismatch");
+        assert!(matches!(
+            err,
+            ConfigError::InvalidModelTier {
+                found: ModelTier::HighAccuracy,
+                expected: ModelTier::UltraLight,
+            }
+        ));
+        assert_eq!(err.to_string(), "Invalid model tier.");
     }
 
     #[rstest]

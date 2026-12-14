@@ -24,6 +24,14 @@ pub enum ListeningState {
 }
 
 impl ListeningState {
+    /// Returns `true` when listening is active (`Monitoring`, `Listening`, or `Transcribing`).
+    pub const fn is_active(&self) -> bool {
+        matches!(
+            self,
+            Self::Monitoring | Self::Listening | Self::Transcribing
+        )
+    }
+
     /// Maps this domain state to its corresponding [`TrayState`].
     pub const fn tray_state(&self) -> TrayState {
         match self {
@@ -144,21 +152,36 @@ impl ListeningStateMachine {
         }
     }
 
+    /// Transitions into the standby state for `self.mode`, requesting a warm worker in `AlwaysOn`.
+    fn enter_standby(&mut self) -> PipelineActions {
+        let target = self.standby_state();
+        let mut actions = self.transition_to(target);
+        if self.mode == ListeningMode::AlwaysOn && !self.worker_running {
+            self.worker_running = true;
+            actions.start_worker = true;
+        }
+        actions
+    }
+
     /// Handles turning master listening ON.
     ///
     /// - When `models_ready` is `false`, transitions to [`ListeningState::Error`] without
-    ///   requesting a worker start.
+    ///   requesting a worker start (and closes any open session cleanly).
+    /// - When already active (`Monitoring`, `Listening`, or `Transcribing`), updates the mode
+    ///   without orphaning an active session or overlay.
     /// - In `VoiceActivated` (Auto-listen), transitions to [`ListeningState::Monitoring`].
     /// - In `AlwaysOn`, transitions to [`ListeningState::Listening`] and requests a warm worker.
     pub fn start_listening(&mut self, mode: ListeningMode, models_ready: bool) -> PipelineActions {
         self.mode = mode;
 
         if !models_ready {
+            let was_transcribing = self.state == ListeningState::Transcribing;
             self.speech_onset_ms = None;
             self.last_speech_ms = None;
             let mut actions = self.transition_to(ListeningState::Error {
                 reason: MISSING_MODELS_ERROR_REASON.to_owned(),
             });
+            actions.close_session = was_transcribing;
             actions.hide_overlay = true;
             if self.worker_running {
                 self.worker_running = false;
@@ -167,13 +190,11 @@ impl ListeningStateMachine {
             return actions;
         }
 
-        let target = self.standby_state();
-        let mut actions = self.transition_to(target);
-        if mode == ListeningMode::AlwaysOn && !self.worker_running {
-            self.worker_running = true;
-            actions.start_worker = true;
+        if self.state.is_active() {
+            return self.set_mode(mode);
         }
-        actions
+
+        self.enter_standby()
     }
 
     /// Updates the listening mode live (for example, after saving Settings).
@@ -324,13 +345,7 @@ impl ListeningStateMachine {
             return PipelineActions::noop(self.state.clone());
         }
 
-        let target = self.standby_state();
-        let mut actions = self.transition_to(target);
-        if mode == ListeningMode::AlwaysOn && !self.worker_running {
-            self.worker_running = true;
-            actions.start_worker = true;
-        }
-        actions
+        self.enter_standby()
     }
 }
 
@@ -518,5 +533,24 @@ mod tests {
         assert!(close.close_session);
         assert!(close.shutdown_worker);
         assert_eq!(close.new_state, ListeningState::Monitoring);
+    }
+
+    #[test]
+    fn start_listening_while_transcribing_does_not_orphan_active_session() {
+        let mut sm = ListeningStateMachine::new(ListeningMode::VoiceActivated);
+        assert!(!sm.state().is_active());
+        let _ = sm.start_listening(ListeningMode::VoiceActivated, true);
+        assert!(sm.state().is_active());
+        let _ = sm.on_speech_detected(1_000);
+        assert_eq!(sm.state(), &ListeningState::Transcribing);
+        assert!(sm.state().is_active());
+
+        // Calling start_listening again while Transcribing must preserve Transcribing state.
+        let repeat = sm.start_listening(ListeningMode::VoiceActivated, true);
+        assert!(!repeat.state_changed);
+        assert_eq!(repeat.new_state, ListeningState::Transcribing);
+        assert_eq!(sm.state(), &ListeningState::Transcribing);
+        assert!(!repeat.hide_overlay);
+        assert!(!repeat.close_session);
     }
 }

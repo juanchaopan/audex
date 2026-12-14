@@ -2,12 +2,15 @@
 
 use std::collections::VecDeque;
 
+use audex_core::pipeline::SAMPLE_RATE_16K_HZ;
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
-use rubato::{Fft, FixedSync, ResampleError, Resampler, ResamplerConstructionError};
+use rubato::{
+    Fft, FixedSync, ResampleError, Resampler, ResamplerConstructionError, WindowFunction,
+};
 use thiserror::Error;
 
 /// Target sample rate expected by Silero VAD and all downstream speech recognizers.
-pub const TARGET_SAMPLE_RATE_HZ: u32 = 16_000;
+pub const TARGET_SAMPLE_RATE_HZ: u32 = SAMPLE_RATE_16K_HZ;
 
 /// Exact frame size delivered to Silero VAD and inference workers (`32 ms` at `16 kHz`).
 pub const VAD_FRAME_SAMPLES: usize = 512;
@@ -185,14 +188,15 @@ pub fn decode_pcm_to_mono_into(
     }
 
     #[allow(clippy::cast_precision_loss)]
-    let inv_channels = 1.0_f32 / (channels as f32);
+    let inv_channels = 1.0_f64 / (channels as f64);
     out.reserve(frames);
     for frame_bytes in bytes[..expected_bytes].chunks_exact(frame_stride) {
-        let mut sum = 0.0_f32;
+        let mut sum = 0.0_f64;
         for sample_bytes in frame_bytes[..min_frame_bytes].chunks_exact(width) {
-            sum += decode_scalar_sample(sample_bytes, format);
+            sum += f64::from(decode_scalar_sample(sample_bytes, format));
         }
-        out.push(sum * inv_channels);
+        #[allow(clippy::cast_possible_truncation)]
+        out.push((sum * inv_channels) as f32);
     }
     Ok(())
 }
@@ -209,15 +213,16 @@ pub fn downmix_to_mono(interleaved: &[f32], channels: usize) -> Vec<f32> {
 
     let frame_count = interleaved.len() / channels;
     #[allow(clippy::cast_precision_loss)]
-    let inv_channels = 1.0_f32 / (channels as f32);
+    let inv_channels = 1.0_f64 / (channels as f64);
     let mut mono = Vec::with_capacity(frame_count);
 
     for frame in interleaved.chunks_exact(channels) {
-        let mut sum = 0.0_f32;
+        let mut sum = 0.0_f64;
         for &sample in frame {
-            sum += sanitize_sample(sample);
+            sum += f64::from(sanitize_sample(sample));
         }
-        mono.push(sum * inv_channels);
+        #[allow(clippy::cast_possible_truncation)]
+        mono.push((sum * inv_channels) as f32);
     }
     mono
 }
@@ -254,15 +259,24 @@ pub fn compute_rms_dbfs(samples: &[f32]) -> f32 {
 }
 
 /// Constructs a synchronous FFT resampler converting mono audio to [`TARGET_SAMPLE_RATE_HZ`].
+///
+/// Sizes `sub_chunks` against the **output** sample count (targeting `fft_size_out >= 512` for
+/// 32 ms chunks) so high native capture rates (96–192 kHz) preserve full 16 kHz speech bandwidth
+/// up to ~7.5 kHz instead of shrinking the output FFT block and rolling off high frequencies.
 pub fn build_mono_resampler(
     input_sample_rate_hz: usize,
     chunk_size: usize,
 ) -> Result<Fft<f32>, ResamplerConstructionError> {
-    Fft::<f32>::new(
+    let approx_out =
+        chunk_size.saturating_mul(TARGET_SAMPLE_RATE_HZ as usize) / input_sample_rate_hz.max(1);
+    let sub_chunks = (approx_out / VAD_FRAME_SAMPLES).max(1);
+    Fft::<f32>::new_custom(
         input_sample_rate_hz,
         TARGET_SAMPLE_RATE_HZ as usize,
         chunk_size,
+        sub_chunks,
         1,
+        WindowFunction::BlackmanHarris2,
         FixedSync::Input,
     )
 }
@@ -375,35 +389,91 @@ impl MonoResampler {
             state
                 .input_buffer
                 .extend(mono_samples.iter().copied().map(sanitize_sample));
-            while state.input_buffer.len() >= state.input_chunk_size {
-                let in_len = state.input_chunk_size;
-                let out_max = state.output_scratch.len();
-                let input_adapter = InterleavedSlice::new(&state.input_buffer[..in_len], 1, in_len)
+            let in_len = state.input_chunk_size;
+            let out_max = state.output_scratch.len();
+            let mut consumed = 0_usize;
+            while state.input_buffer.len().saturating_sub(consumed) >= in_len {
+                let input_slice = &state.input_buffer[consumed..consumed + in_len];
+                let input_adapter = InterleavedSlice::new(input_slice, 1, in_len)
                     .map_err(|err| ResamplerError::BufferLayout(err.to_string()))?;
                 let mut output_adapter =
                     InterleavedSlice::new_mut(&mut state.output_scratch[..out_max], 1, out_max)
                         .map_err(|err| ResamplerError::BufferLayout(err.to_string()))?;
 
-                let (frames_read, frames_written) = state.resampler.process_into_buffer(
-                    &input_adapter,
-                    &mut output_adapter,
-                    None,
-                )?;
-                state.input_buffer.drain(..frames_read);
-                self.output_queue
-                    .extend(state.output_scratch[..frames_written].iter().copied());
+                let res =
+                    state
+                        .resampler
+                        .process_into_buffer(&input_adapter, &mut output_adapter, None);
+                match res {
+                    Ok((frames_read, frames_written)) => {
+                        consumed = consumed.saturating_add(frames_read);
+                        self.output_queue
+                            .extend(state.output_scratch[..frames_written].iter().copied());
+                    }
+                    Err(err) => {
+                        if consumed > 0 {
+                            state.input_buffer.drain(..consumed);
+                        }
+                        return Err(err.into());
+                    }
+                }
+            }
+            if consumed > 0 {
+                state.input_buffer.drain(..consumed);
             }
         } else {
             self.output_queue
                 .extend(mono_samples.iter().copied().map(sanitize_sample));
         }
 
+        self.drain_complete_frames(out_frames);
+        Ok(())
+    }
+
+    /// Flushes any buffered partial input/output samples by zero-padding to complete
+    /// `512`-sample `16 kHz` frames (used when loopback playback goes idle so trailing speech
+    /// reaches downstream ASR endpointing without waiting for the next playback packet).
+    pub fn flush_tail_zero_padded(
+        &mut self,
+        out_frames: &mut Vec<Vec<f32>>,
+    ) -> Result<(), ResamplerError> {
+        let has_buffered_input = self
+            .fft_state
+            .as_ref()
+            .is_some_and(|state| !state.input_buffer.is_empty());
+        if !has_buffered_input && self.output_queue.is_empty() {
+            return Ok(());
+        }
+
+        if let Some(state) = &mut self.fft_state
+            && !state.input_buffer.is_empty()
+        {
+            // Zero-pad the partial input chunk and push one silent chunk to flush FFT overlap delay.
+            let pad_needed = state
+                .input_chunk_size
+                .saturating_sub(state.input_buffer.len())
+                .saturating_add(state.input_chunk_size);
+            let zeros = vec![0.0_f32; pad_needed];
+            self.push_mono_into(&zeros, out_frames)?;
+        }
+
+        if !self.output_queue.is_empty() {
+            let rem = self.output_queue.len() % VAD_FRAME_SAMPLES;
+            if rem != 0 {
+                let pad = VAD_FRAME_SAMPLES - rem;
+                self.output_queue.extend(std::iter::repeat_n(0.0_f32, pad));
+            }
+            self.drain_complete_frames(out_frames);
+        }
+
+        Ok(())
+    }
+
+    fn drain_complete_frames(&mut self, out_frames: &mut Vec<Vec<f32>>) {
         while self.output_queue.len() >= VAD_FRAME_SAMPLES {
             let frame: Vec<f32> = self.output_queue.drain(..VAD_FRAME_SAMPLES).collect();
             out_frames.push(frame);
         }
-
-        Ok(())
     }
 
     /// Downmixes interleaved multi-channel samples and resamples them into `512`-sample `16 kHz`
@@ -599,6 +669,27 @@ mod tests {
             assert!(
                 (steady_db - (-3.0103_f32)).abs() < 0.35,
                 "rate {sample_rate}: expected ~-3.01 dBFS, got {steady_db}"
+            );
+        }
+    }
+
+    #[test]
+    fn mono_resampler_high_rates_preserve_6khz_speech_bandwidth() {
+        for sample_rate in [48_000_u32, 96_000, 192_000] {
+            let mut resampler = MonoResampler::new(sample_rate).expect("construct resampler");
+            let input = generate_sine(sample_rate, 6_000.0, 1.0);
+            let frames = resampler.push_mono(&input).expect("resample 6 kHz tone");
+            assert!(
+                frames.len() >= 28,
+                "rate {sample_rate}: expected >= 28 frames, got {}",
+                frames.len()
+            );
+
+            let steady: Vec<f32> = frames[3..].iter().flat_map(|f| f.iter().copied()).collect();
+            let steady_db = compute_rms_dbfs(&steady);
+            assert!(
+                (steady_db - (-3.0103_f32)).abs() < 0.5,
+                "rate {sample_rate}: 6 kHz tone attenuated unexpectedly to {steady_db} dBFS"
             );
         }
     }

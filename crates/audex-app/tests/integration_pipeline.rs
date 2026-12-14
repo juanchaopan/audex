@@ -12,7 +12,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use audex_audio::DualStubAudioCapture;
-use audex_core::catalog::{ExecutionProvider, find_profile};
+use audex_core::catalog::{ExecutionProvider, ModelFileSpec, ModelProfileSpec, find_profile};
 use audex_core::config::{AppConfig, CONFIG_FILE_NAME, ListeningMode};
 use audex_core::migrations::MigrationRunner;
 use audex_core::pipeline::{ListeningState, SessionCoordinator, SessionPaths};
@@ -21,7 +21,7 @@ use audex_core::ports::{
     TrayNotifier, TrayState, UtteranceEvent,
 };
 use audex_inference::{
-    ChildWorkerBackend, ENV_SYNTHETIC_WORKER, EnergyVad, WorkerLaunchSpec,
+    ChildWorkerBackend, DownloadError, ENV_SYNTHETIC_WORKER, EnergyVad, WorkerLaunchSpec,
     delete_installed_profile, import_offline_profile, is_profile_installed,
 };
 use audex_ui::{PNG_MAGIC, WarpOverlayPresenter};
@@ -380,22 +380,49 @@ fn real_inference_worker_subprocess_round_trips_via_child_worker_backend() {
 
 #[test]
 fn offline_model_import_installs_verifies_and_deletes_with_zero_network() {
+    const TOKENS_BYTES: &[u8] = b"offline-streaming-en-tokens";
+    const MODEL_BYTES: &[u8] = b"offline-streaming-en-model";
+    const SYNTHETIC_FILES: &[ModelFileSpec] = &[
+        ModelFileSpec {
+            relative_path: "tokens.txt",
+            download_path: "tokens.txt",
+            sha256: "525f44fbc9441aa95c633a2f2078faed8fd84673bca6803257d336693601e554",
+            size_bytes: 27,
+        },
+        ModelFileSpec {
+            relative_path: "encoder.int8.onnx",
+            download_path: "encoder.int8.onnx",
+            sha256: "9fb93c3909ba6e327328f58f9d0c28fa02a4767bc4cb18e910dddfde4ee91a79",
+            size_bytes: 26,
+        },
+    ];
+
     let temp = tempfile::tempdir().expect("tempdir");
     let source_dir = temp.path().join("offline-bundle");
     let cache_dir = temp.path().join("models");
     fs::create_dir_all(&source_dir).expect("create offline source dir");
 
-    let profile = find_profile("streaming-en").expect("streaming-en in catalog");
-    for (idx, file_spec) in profile.files.iter().enumerate() {
-        let payload = format!("offline-model-artifact-{idx}-{}", file_spec.relative_path);
-        fs::write(source_dir.join(file_spec.relative_path), payload.as_bytes())
-            .expect("write offline file");
+    let pinned_profile = find_profile("streaming-en").expect("streaming-en in catalog");
+    for file_spec in pinned_profile.files {
+        fs::write(source_dir.join(file_spec.relative_path), TOKENS_BYTES)
+            .expect("write synthetic file for pinned check");
     }
+    fs::write(source_dir.join("encoder.int8.onnx"), MODEL_BYTES).expect("write model");
 
+    // Pinned catalog profile rejects unverified synthetic bytes via SHA-256 verification.
+    assert!(matches!(
+        import_offline_profile(pinned_profile, &source_dir, &cache_dir),
+        Err(DownloadError::ChecksumMismatch { .. })
+    ));
+
+    let profile = ModelProfileSpec {
+        files: SYNTHETIC_FILES,
+        ..*pinned_profile
+    };
     assert!(!is_profile_installed(&cache_dir, profile.id));
 
     let manifest =
-        import_offline_profile(profile, &source_dir, &cache_dir).expect("import offline profile");
+        import_offline_profile(&profile, &source_dir, &cache_dir).expect("import offline profile");
     assert_eq!(manifest.profile_id, profile.id);
     assert_eq!(manifest.files.len(), profile.files.len());
     assert!(is_profile_installed(&cache_dir, profile.id));

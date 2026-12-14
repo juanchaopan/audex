@@ -147,6 +147,9 @@ fn summarizer_neutralizes_reserved_names_and_traversal_payloads(#[case] maliciou
 #[case(&format!("{VALID_V2_PREFIX}output_dir = \"\\\\\\\\server\\\\share\\\\transcripts\"\n"))]
 #[case(&format!("{VALID_V2_PREFIX}output_dir = \"\\\\\\\\?\\\\UNC\\\\server\\\\share\\\\transcripts\"\n"))]
 #[case(&format!("{VALID_V2_PREFIX}output_dir = \"\\\\\\\\.\\\\PhysicalDrive0\"\n"))]
+#[case(
+    "version = 2\nlistening_mode = \"voice_activated\"\nmodel_tier = \"high_accuracy\"\nactive_model_profile = \"streaming-bilingual-zh-en\"\nexecution_provider = \"auto\"\nsubtitle_font_size = 18\nlaunch_at_signin = false\nsession_silence_timeout_secs = 30\nworker_idle_timeout_secs = 60\nenable_remote_diarization = true\nenable_overlap_separation = true\n"
+)]
 fn malformed_v2_config_returns_typed_error_without_panicking(#[case] raw_toml: &str) {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("config.toml");
@@ -159,6 +162,7 @@ fn malformed_v2_config_returns_typed_error_without_panicking(#[case] raw_toml: &
             | ConfigError::UnsupportedVersion { .. }
             | ConfigError::InvalidOutputDir { .. }
             | ConfigError::UnknownModelProfile { .. }
+            | ConfigError::InvalidModelTier { .. }
             | ConfigError::InvalidSubtitleFontSize { .. }
             | ConfigError::InvalidSessionSilenceTimeout { .. }
             | ConfigError::InvalidWorkerIdleTimeout { .. }

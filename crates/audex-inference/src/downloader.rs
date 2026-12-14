@@ -1141,12 +1141,30 @@ mod tests {
             assert!(!is_profile_installed(&cache_dir, bad_id));
         }
 
-        // Import a valid profile, verify listing, then safely delete it.
+        // Pinned catalog profile rejects mismatched bytes cleanly.
         let source_dir = temp.path().join("src");
         fs::create_dir_all(&source_dir).expect("create src");
-        fs::write(source_dir.join("silero_vad_16k_op15.onnx"), b"vad-bytes").expect("write vad");
-        let vad_profile = find_profile("silero-vad-v6.3").expect("vad profile");
-        import_offline_profile(vad_profile, &source_dir, &cache_dir).expect("import vad");
+        let vad_bytes = b"vad-bytes";
+        fs::write(source_dir.join("silero_vad_16k_op15.onnx"), vad_bytes).expect("write vad");
+        let pinned_vad = find_profile("silero-vad-v6.3").expect("vad profile");
+        assert!(matches!(
+            import_offline_profile(pinned_vad, &source_dir, &cache_dir),
+            Err(DownloadError::ChecksumMismatch { .. })
+        ));
+
+        // Import a valid profile with matching SHA-256, verify listing, then safely delete it.
+        let vad_sha: &'static str = Box::leak(sha256_hex(vad_bytes).into_boxed_str());
+        let vad_files: &'static [ModelFileSpec] = Box::leak(Box::new([ModelFileSpec {
+            relative_path: "silero_vad_16k_op15.onnx",
+            download_path: "silero_vad_16k_op15.onnx",
+            sha256: vad_sha,
+            size_bytes: vad_bytes.len() as u64,
+        }]));
+        let vad_profile = ModelProfileSpec {
+            files: vad_files,
+            ..*pinned_vad
+        };
+        import_offline_profile(&vad_profile, &source_dir, &cache_dir).expect("import vad");
 
         assert_eq!(
             list_installed_profiles(&cache_dir),

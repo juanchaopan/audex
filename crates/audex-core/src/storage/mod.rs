@@ -3,6 +3,7 @@
 
 pub mod summarizer;
 
+use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
@@ -109,7 +110,7 @@ pub fn sanitize_filename_segment(input: &str) -> String {
     bounded
 }
 
-fn sanitize_summary_segment(input: &str) -> String {
+pub(super) fn sanitize_summary_segment(input: &str) -> String {
     let bounded = clean_segment_raw(input, MAX_SUMMARY_CHARS);
     if bounded.is_empty() || is_windows_reserved_name(&bounded) {
         FALLBACK_SUMMARY.to_owned()
@@ -222,14 +223,28 @@ pub fn format_utterance_line(
     text: &str,
     overlap: bool,
 ) -> String {
-    let ts = format_utterance_timestamp(timestamp);
-    let normalized_text: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let clean_speaker = speaker.trim();
+    let overlap_extra = if overlap { " [Overlap]".len() } else { 0 };
+    let mut out = String::with_capacity(11 + clean_speaker.len() + overlap_extra + text.len());
+    let _ = write!(
+        &mut out,
+        "{} {clean_speaker}",
+        timestamp.strftime("[%H:%M]")
+    );
     if overlap {
-        format!("{ts} {clean_speaker} [Overlap]: {normalized_text}\n")
-    } else {
-        format!("{ts} {clean_speaker}: {normalized_text}\n")
+        out.push_str(" [Overlap]");
     }
+    out.push_str(": ");
+    let mut first = true;
+    for word in text.split_whitespace() {
+        if !first {
+            out.push(' ');
+        }
+        out.push_str(word);
+        first = false;
+    }
+    out.push('\n');
+    out
 }
 
 /// Metadata written to the header of a plain-text transcript file.
@@ -276,11 +291,20 @@ impl WriteOutcome {
     }
 }
 
-struct ActiveTranscriptFile {
-    path: PathBuf,
-    file: File,
-    using_fallback: bool,
-    fallback_reason: Option<String>,
+enum WriterState {
+    Pending,
+    Primary {
+        path: PathBuf,
+        file: File,
+        summary: String,
+        persisted_buffer: Option<String>,
+    },
+    Fallback {
+        path: PathBuf,
+        file: File,
+        summary: String,
+        primary_error: String,
+    },
 }
 
 /// Crash-safe per-sentence plain-text transcript writer.
@@ -295,9 +319,7 @@ pub struct TranscriptSessionWriter {
     primary_dir: PathBuf,
     fallback_dir: Option<PathBuf>,
     metadata: TranscriptMetadata,
-    summary: Option<String>,
-    active: Option<ActiveTranscriptFile>,
-    persisted_buffer: String,
+    state: WriterState,
 }
 
 impl TranscriptSessionWriter {
@@ -312,25 +334,33 @@ impl TranscriptSessionWriter {
             primary_dir,
             fallback_dir,
             metadata,
-            summary: None,
-            active: None,
-            persisted_buffer: String::new(),
+            state: WriterState::Pending,
         }
     }
 
     /// Returns the path of the currently open transcript file, or `None` before the first utterance.
     pub fn current_path(&self) -> Option<&Path> {
-        self.active.as_ref().map(|a| a.path.as_path())
+        match &self.state {
+            WriterState::Pending => None,
+            WriterState::Primary { path, .. } | WriterState::Fallback { path, .. } => {
+                Some(path.as_path())
+            }
+        }
     }
 
     /// Returns the generated filename summary once the first finalized utterance has been written.
     pub fn summary(&self) -> Option<&str> {
-        self.summary.as_deref()
+        match &self.state {
+            WriterState::Pending => None,
+            WriterState::Primary { summary, .. } | WriterState::Fallback { summary, .. } => {
+                Some(summary.as_str())
+            }
+        }
     }
 
     /// Returns `true` if this session is currently writing to the fallback directory.
-    pub fn is_using_fallback(&self) -> bool {
-        self.active.as_ref().is_some_and(|a| a.using_fallback)
+    pub const fn is_using_fallback(&self) -> bool {
+        matches!(self.state, WriterState::Fallback { .. })
     }
 
     /// Persists a finalized utterance immediately and syncs it to disk.
@@ -343,119 +373,148 @@ impl TranscriptSessionWriter {
     ) -> Result<WriteOutcome, StorageError> {
         let line = format_utterance_line(timestamp, speaker, text, overlap);
 
-        if self.active.is_none() {
-            let summary = summarize_for_filename(text);
-            let mut initial_content = self.metadata.format_header();
-            initial_content.push_str(&line);
+        match &mut self.state {
+            WriterState::Pending => {
+                let summary = summarize_for_filename(text);
+                let mut initial_content = self.metadata.format_header();
+                initial_content.push_str(&line);
 
-            match create_unique_session_file(
-                &self.primary_dir,
-                &self.metadata.started_at,
-                &summary,
-                &initial_content,
-            ) {
-                Ok((path, file)) => {
-                    self.summary = Some(summary);
-                    self.persisted_buffer = initial_content;
-                    self.active = Some(ActiveTranscriptFile {
-                        path: path.clone(),
-                        file,
-                        using_fallback: false,
-                        fallback_reason: None,
-                    });
-                    return Ok(WriteOutcome::Primary(path));
-                }
-                Err(primary_err @ StorageError::Io { .. }) => {
-                    let Some(fallback_dir) = &self.fallback_dir else {
-                        return Err(primary_err);
-                    };
-                    let primary_error = primary_err.to_string();
-                    let (path, file) = create_unique_session_file(
-                        fallback_dir,
-                        &self.metadata.started_at,
-                        &summary,
-                        &initial_content,
-                    )?;
-                    self.summary = Some(summary);
-                    self.persisted_buffer = initial_content;
-                    self.active = Some(ActiveTranscriptFile {
-                        path: path.clone(),
-                        file,
-                        using_fallback: true,
-                        fallback_reason: Some(primary_error.clone()),
-                    });
-                    return Ok(WriteOutcome::Fallback {
-                        path,
-                        primary_error,
-                    });
-                }
-                Err(security_err) => return Err(security_err),
-            }
-        }
-
-        let active = self
-            .active
-            .as_mut()
-            .expect("active transcript file initialized above");
-
-        let write_result = (|| -> std::io::Result<()> {
-            active.file.write_all(line.as_bytes())?;
-            active.file.flush()?;
-            active.file.sync_data()?;
-            Ok(())
-        })();
-
-        match write_result {
-            Ok(()) => {
-                self.persisted_buffer.push_str(&line);
-                if active.using_fallback {
-                    Ok(WriteOutcome::Fallback {
-                        path: active.path.clone(),
-                        primary_error: active.fallback_reason.clone().unwrap_or_default(),
-                    })
-                } else {
-                    Ok(WriteOutcome::Primary(active.path.clone()))
-                }
-            }
-            Err(io_err) => {
-                let err_path = active.path.clone();
-                if !active.using_fallback
-                    && let Some(fallback_dir) = &self.fallback_dir
-                {
-                    let primary_error = StorageError::Io {
-                        path: err_path,
-                        source: io_err,
+                match create_unique_session_file(
+                    &self.primary_dir,
+                    &self.metadata.started_at,
+                    &summary,
+                    &initial_content,
+                ) {
+                    Ok((path, file)) => {
+                        let persisted_buffer = self.fallback_dir.as_ref().map(|_| initial_content);
+                        self.state = WriterState::Primary {
+                            path: path.clone(),
+                            file,
+                            summary,
+                            persisted_buffer,
+                        };
+                        Ok(WriteOutcome::Primary(path))
                     }
-                    .to_string();
-                    let summary = self.summary.as_deref().unwrap_or(FALLBACK_SUMMARY);
-                    let mut recovered = self.persisted_buffer.clone();
-                    recovered.push_str(&line);
-                    let (path, file) = create_unique_session_file(
-                        fallback_dir,
-                        &self.metadata.started_at,
-                        summary,
-                        &recovered,
-                    )?;
-                    self.persisted_buffer = recovered;
-                    self.active = Some(ActiveTranscriptFile {
-                        path: path.clone(),
-                        file,
-                        using_fallback: true,
-                        fallback_reason: Some(primary_error.clone()),
-                    });
-                    return Ok(WriteOutcome::Fallback {
-                        path,
-                        primary_error,
-                    });
+                    Err(primary_err @ StorageError::Io { .. }) => {
+                        let Some(fallback_dir) = &self.fallback_dir else {
+                            return Err(primary_err);
+                        };
+                        let primary_error = primary_err.to_string();
+                        let (path, file) = create_unique_session_file(
+                            fallback_dir,
+                            &self.metadata.started_at,
+                            &summary,
+                            &initial_content,
+                        )?;
+                        self.state = WriterState::Fallback {
+                            path: path.clone(),
+                            file,
+                            summary,
+                            primary_error: primary_error.clone(),
+                        };
+                        Ok(WriteOutcome::Fallback {
+                            path,
+                            primary_error,
+                        })
+                    }
+                    Err(security_err) => Err(security_err),
                 }
-
-                Err(StorageError::Io {
-                    path: err_path,
-                    source: io_err,
+            }
+            WriterState::Primary {
+                path,
+                file,
+                summary,
+                persisted_buffer,
+            } => {
+                match write_and_sync(file, line.as_bytes()) {
+                    Ok(()) => {
+                        if let Some(buf) = persisted_buffer {
+                            buf.push_str(&line);
+                        }
+                        Ok(WriteOutcome::Primary(path.clone()))
+                    }
+                    Err(io_err) => {
+                        let err_path = path.clone();
+                        let Some(fallback_dir) = &self.fallback_dir else {
+                            return Err(StorageError::Io {
+                                path: err_path,
+                                source: io_err,
+                            });
+                        };
+                        let primary_error = StorageError::Io {
+                            path: err_path,
+                            source: io_err,
+                        }
+                        .to_string();
+                        let mut recovered = persisted_buffer
+                            .take()
+                            .unwrap_or_else(|| self.metadata.format_header());
+                        recovered.push_str(&line);
+                        let summary_owned = summary.clone();
+                        let (fb_path, fb_file) = create_unique_session_file(
+                            fallback_dir,
+                            &self.metadata.started_at,
+                            &summary_owned,
+                            &recovered,
+                        )?;
+                        // Drop `persisted_buffer` immediately upon transitioning into Fallback.
+                        self.state = WriterState::Fallback {
+                            path: fb_path.clone(),
+                            file: fb_file,
+                            summary: summary_owned,
+                            primary_error: primary_error.clone(),
+                        };
+                        Ok(WriteOutcome::Fallback {
+                            path: fb_path,
+                            primary_error,
+                        })
+                    }
+                }
+            }
+            WriterState::Fallback {
+                path,
+                file,
+                primary_error,
+                ..
+            } => {
+                write_and_sync(file, line.as_bytes()).map_err(|source| StorageError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+                Ok(WriteOutcome::Fallback {
+                    path: path.clone(),
+                    primary_error: primary_error.clone(),
                 })
             }
         }
     }
+}
+
+fn write_and_sync(file: &mut File, bytes: &[u8]) -> std::io::Result<()> {
+    file.write_all(bytes)?;
+    file.flush()?;
+    file.sync_data()
+}
+
+fn ensure_canonical_dir(output_dir: &Path) -> Result<PathBuf, StorageError> {
+    fs::create_dir_all(output_dir).map_err(|source| StorageError::Io {
+        path: output_dir.to_path_buf(),
+        source,
+    })?;
+
+    fs::canonicalize(output_dir).map_err(|source| StorageError::Io {
+        path: output_dir.to_path_buf(),
+        source,
+    })
+}
+
+fn resolve_contained_path(canonical_dir: &Path, filename: &str) -> Result<PathBuf, StorageError> {
+    validate_filename(filename)?;
+    let target = canonical_dir.join(filename);
+    if target.parent() != Some(canonical_dir) {
+        return Err(StorageError::PathEscape);
+    }
+    Ok(target)
 }
 
 fn create_unique_session_file(
@@ -464,24 +523,11 @@ fn create_unique_session_file(
     summary: &str,
     initial_content: &str,
 ) -> Result<(PathBuf, File), StorageError> {
-    fs::create_dir_all(output_dir).map_err(|source| StorageError::Io {
-        path: output_dir.to_path_buf(),
-        source,
-    })?;
-
-    let canonical_dir = fs::canonicalize(output_dir).map_err(|source| StorageError::Io {
-        path: output_dir.to_path_buf(),
-        source,
-    })?;
+    let canonical_dir = ensure_canonical_dir(output_dir)?;
 
     for collision_index in 1..=MAX_COLLISION_ATTEMPTS {
         let filename = build_transcript_filename(started_at, summary, collision_index);
-        validate_filename(&filename)?;
-
-        let target = canonical_dir.join(&filename);
-        if target.parent() != Some(canonical_dir.as_path()) {
-            return Err(StorageError::PathEscape);
-        }
+        let target = resolve_contained_path(&canonical_dir, &filename)?;
 
         match OpenOptions::new()
             .write(true)
@@ -489,13 +535,7 @@ fn create_unique_session_file(
             .open(&target)
         {
             Ok(mut file) => {
-                let write_res = (|| -> std::io::Result<()> {
-                    file.write_all(initial_content.as_bytes())?;
-                    file.flush()?;
-                    file.sync_data()?;
-                    Ok(())
-                })();
-                if let Err(source) = write_res {
+                if let Err(source) = write_and_sync(&mut file, initial_content.as_bytes()) {
                     drop(file);
                     let _ = fs::remove_file(&target);
                     return Err(StorageError::Io {
@@ -534,21 +574,8 @@ pub fn write_transcript_atomic(
     content: &str,
 ) -> Result<PathBuf, StorageError> {
     validate_filename(filename)?;
-
-    fs::create_dir_all(output_dir).map_err(|source| StorageError::Io {
-        path: output_dir.to_path_buf(),
-        source,
-    })?;
-
-    let canonical_dir = fs::canonicalize(output_dir).map_err(|source| StorageError::Io {
-        path: output_dir.to_path_buf(),
-        source,
-    })?;
-
-    let target = canonical_dir.join(filename);
-    if target.parent() != Some(canonical_dir.as_path()) {
-        return Err(StorageError::PathEscape);
-    }
+    let canonical_dir = ensure_canonical_dir(output_dir)?;
+    let target = resolve_contained_path(&canonical_dir, filename)?;
 
     write_file_atomic(&target, content.as_bytes())
         .map_err(|(path, source)| StorageError::Io { path, source })?;

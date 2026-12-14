@@ -250,8 +250,63 @@ pub trait VoiceActivityDetector: Send {
     /// speech probability in `0.0..=1.0`.
     fn speech_probability(&mut self, samples_16k: &[f32]) -> Result<f32, PortError>;
 
-    /// Resets internal recurrent VAD state between sessions or after audio discontinuities.
+    /// Processes 16 kHz mono PCM samples for a specific [`AudioSource`] (`Me` or `Remote`),
+    /// allowing stateful recurrent VADs (such as Silero VAD) to maintain independent per-source
+    /// hidden states without cross-channel interference.
+    fn speech_probability_for(
+        &mut self,
+        source: AudioSource,
+        samples_16k: &[f32],
+    ) -> Result<f32, PortError> {
+        let _ = source;
+        self.speech_probability(samples_16k)
+    }
+
+    /// Resets internal recurrent VAD state across all sources between sessions or after audio
+    /// discontinuities.
     fn reset(&mut self);
+}
+
+/// Combines two independent [`VoiceActivityDetector`] instances so `Me` and `Remote` channels
+/// never share recurrent hidden state.
+#[derive(Debug)]
+pub struct DualChannelVad<V> {
+    me: V,
+    remote: V,
+}
+
+impl<V> DualChannelVad<V> {
+    /// Wraps dedicated `me` and `remote` VAD instances into one [`VoiceActivityDetector`].
+    pub const fn new(me: V, remote: V) -> Self {
+        Self { me, remote }
+    }
+
+    /// Consumes the wrapper and returns `(me, remote)`.
+    pub fn into_inner(self) -> (V, V) {
+        (self.me, self.remote)
+    }
+}
+
+impl<V: VoiceActivityDetector> VoiceActivityDetector for DualChannelVad<V> {
+    fn speech_probability(&mut self, samples_16k: &[f32]) -> Result<f32, PortError> {
+        self.me.speech_probability(samples_16k)
+    }
+
+    fn speech_probability_for(
+        &mut self,
+        source: AudioSource,
+        samples_16k: &[f32],
+    ) -> Result<f32, PortError> {
+        match source {
+            AudioSource::Me => self.me.speech_probability(samples_16k),
+            AudioSource::Remote => self.remote.speech_probability(samples_16k),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.me.reset();
+        self.remote.reset();
+    }
 }
 
 /// Local speech recognition port implemented by `audex-inference`.

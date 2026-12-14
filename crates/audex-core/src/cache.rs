@@ -102,10 +102,7 @@ pub fn rebuild_model_cache(cache_dir: &Path) -> Result<PathBuf, CacheError> {
                     });
                 }
 
-                fs::remove_dir_all(cache_dir).map_err(|source| CacheError::Io {
-                    path: cache_dir.to_path_buf(),
-                    source,
-                })?;
+                clear_directory_contents(cache_dir)?;
             }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -127,6 +124,37 @@ pub fn rebuild_model_cache(cache_dir: &Path) -> Result<PathBuf, CacheError> {
         .map_err(|(path, source)| CacheError::Io { path, source })?;
 
     Ok(marker_path)
+}
+
+fn clear_directory_contents(dir: &Path) -> Result<(), CacheError> {
+    let entries = fs::read_dir(dir).map_err(|source| CacheError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+
+    for entry in entries {
+        let entry = entry.map_err(|source| CacheError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(|source| CacheError::Io {
+            path: path.clone(),
+            source,
+        })?;
+
+        if file_type.is_dir() && !file_type.is_symlink() {
+            fs::remove_dir_all(&path).map_err(|source| CacheError::Io { path, source })?;
+        } else if let Err(err) = fs::remove_file(&path) {
+            if file_type.is_symlink() {
+                fs::remove_dir(&path).map_err(|source| CacheError::Io { path, source })?;
+            } else {
+                return Err(CacheError::Io { path, source: err });
+            }
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]

@@ -38,7 +38,7 @@ impl SourceQueue {
             return;
         }
 
-        self.total_samples += frame.samples.len();
+        self.total_samples = self.total_samples.saturating_add(frame.samples.len());
         self.frames.push_back(frame);
 
         while self.total_samples > max_samples {

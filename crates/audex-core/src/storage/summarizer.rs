@@ -1,8 +1,9 @@
 //! Pure-Rust zero-VRAM extractive keyphrase summarizer for safe transcript filenames.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use super::{is_windows_reserved_name, sanitize_filename_segment};
+use super::sanitize_summary_segment;
 
 /// Maximum character length of the generated `<summary>` filename segment.
 pub const MAX_SUMMARY_CHARS: usize = 48;
@@ -181,8 +182,13 @@ const ENGLISH_STOPWORDS: &[&str] = &[
 
 const CJK_STOPWORDS: &[&str] = &[
     "我们", "你们", "他们", "这个", "那个", "一个", "可以", "已经", "就是", "一下", "然后", "但是",
-    "因为", "所以", "一下", "如果", "没有", "还是", "什么",
+    "因为", "所以", "如果", "没有", "还是", "什么",
 ];
+
+#[inline]
+fn is_english_stopword(word: &str) -> bool {
+    ENGLISH_STOPWORDS.binary_search(&word).is_ok()
+}
 
 fn is_cjk(c: char) -> bool {
     matches!(
@@ -206,29 +212,74 @@ fn strip_leading_timestamp(mut line: &str) -> &str {
     line
 }
 
-fn strip_speaker_prefix(line: &str) -> String {
+const OVERLAP_TAG: &str = "[overlap]";
+
+fn strip_trailing_overlap(candidate: &str) -> &str {
+    let trimmed = candidate.trim_end();
+    if trimmed.len() >= OVERLAP_TAG.len() {
+        let split = trimmed.len() - OVERLAP_TAG.len();
+        if trimmed.is_char_boundary(split) && trimmed[split..].eq_ignore_ascii_case(OVERLAP_TAG) {
+            return trimmed[..split].trim_end();
+        }
+    }
+    candidate
+}
+
+fn strip_overlap_tags(input: &str) -> Cow<'_, str> {
+    let bytes = input.as_bytes();
+    let tag_len = OVERLAP_TAG.len();
+    if bytes.len() < tag_len {
+        return Cow::Borrowed(input);
+    }
+
+    let mut out: Option<String> = None;
+    let mut last_copied = 0_usize;
+    let mut i = 0_usize;
+
+    while i + tag_len <= bytes.len() {
+        if input.is_char_boundary(i)
+            && input.is_char_boundary(i + tag_len)
+            && input[i..i + tag_len].eq_ignore_ascii_case(OVERLAP_TAG)
+        {
+            let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+            buf.push_str(&input[last_copied..i]);
+            buf.push(' ');
+            i += tag_len;
+            last_copied = i;
+        } else {
+            i += 1;
+        }
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&input[last_copied..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(input),
+    }
+}
+
+fn strip_speaker_prefix(line: &str) -> Cow<'_, str> {
     let mut rest = strip_leading_timestamp(line);
     if let Some(colon_idx) = rest.find(':') {
         let candidate = rest[..colon_idx].trim();
-        let without_overlap = candidate
-            .strip_suffix("[Overlap]")
-            .or_else(|| candidate.strip_suffix("[overlap]"))
-            .map_or(candidate, str::trim);
+        let without_overlap = strip_trailing_overlap(candidate).trim();
 
         let is_speaker_label = without_overlap.eq_ignore_ascii_case("me")
             || without_overlap.eq_ignore_ascii_case("remote")
-            || without_overlap
-                .strip_prefix("Remote ")
-                .or_else(|| without_overlap.strip_prefix("remote "))
-                .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
-            || (without_overlap.is_empty() && candidate.eq_ignore_ascii_case("[Overlap]"));
+            || (without_overlap.len() > 7
+                && without_overlap.is_char_boundary(7)
+                && without_overlap[..7].eq_ignore_ascii_case("remote ")
+                && without_overlap[7..].chars().all(|c| c.is_ascii_digit()))
+            || (without_overlap.is_empty() && candidate.eq_ignore_ascii_case(OVERLAP_TAG));
 
         if is_speaker_label {
             rest = rest[colon_idx + 1..].trim_start();
         }
     }
 
-    rest.replace("[Overlap]", " ").replace("[overlap]", " ")
+    strip_overlap_tags(rest)
 }
 
 fn push_cjk_ngrams(run: &str, out: &mut Vec<String>) {
@@ -310,9 +361,16 @@ fn truncate_to_summary_limit(input: &str) -> String {
 /// Falls back to [`FALLBACK_SUMMARY`] (`"Transcript"`) when the input has no meaningful content
 /// or sanitizes to an empty or Windows-reserved device name.
 pub fn summarize_for_filename(text: &str) -> String {
-    let stops: HashSet<&'static str> = ENGLISH_STOPWORDS.iter().copied().collect();
-    let cleaned_lines: Vec<String> = text.lines().map(strip_speaker_prefix).collect();
-    let cleaned = cleaned_lines.join(" ");
+    let mut cleaned = String::with_capacity(text.len());
+    for line in text.lines() {
+        let stripped = strip_speaker_prefix(line);
+        if !stripped.is_empty() {
+            if !cleaned.is_empty() {
+                cleaned.push(' ');
+            }
+            cleaned.push_str(&stripped);
+        }
+    }
     let tokens = tokenize_for_summary(&cleaned);
     if tokens.is_empty() {
         return FALLBACK_SUMMARY.to_owned();
@@ -326,7 +384,7 @@ pub fn summarize_for_filename(text: &str) -> String {
         let trimmed = tok.trim_matches('-');
         let is_cjk_tok = trimmed.chars().any(is_cjk);
         let char_len = trimmed.chars().count();
-        if (!is_cjk_tok && char_len < 3) || stops.contains(trimmed) {
+        if (!is_cjk_tok && char_len < 3) || is_english_stopword(trimmed) {
             continue;
         }
         let pos_ratio = f64::from(u32::try_from(idx).unwrap_or(u32::MAX)) / total;
@@ -348,8 +406,8 @@ pub fn summarize_for_filename(text: &str) -> String {
         let second = tokens[idx + 1].trim_matches('-');
         if first.is_empty()
             || second.is_empty()
-            || stops.contains(first)
-            || stops.contains(second)
+            || is_english_stopword(first)
+            || is_english_stopword(second)
             || first.chars().any(is_cjk)
             || second.chars().any(is_cjk)
             || first.chars().count() < 3
@@ -425,17 +483,8 @@ pub fn summarize_for_filename(text: &str) -> String {
         return FALLBACK_SUMMARY.to_owned();
     }
 
-    let raw_joined = truncate_to_summary_limit(&chosen_words.join(" "));
-    if raw_joined.is_empty() || is_windows_reserved_name(&raw_joined) {
-        return FALLBACK_SUMMARY.to_owned();
-    }
-
-    let sanitized = truncate_to_summary_limit(&sanitize_filename_segment(&raw_joined));
-    if sanitized.is_empty() || is_windows_reserved_name(&sanitized) {
-        FALLBACK_SUMMARY.to_owned()
-    } else {
-        sanitized
-    }
+    let joined = truncate_to_summary_limit(&chosen_words.join(" "));
+    sanitize_summary_segment(&joined)
 }
 
 #[cfg(test)]
@@ -443,7 +492,10 @@ mod tests {
     use proptest::prelude::*;
     use rstest::rstest;
 
-    use crate::storage::{WINDOWS_FORBIDDEN_CHARS, build_transcript_filename, validate_filename};
+    use crate::storage::{
+        WINDOWS_FORBIDDEN_CHARS, build_transcript_filename, is_windows_reserved_name,
+        validate_filename,
+    };
 
     use super::*;
 
@@ -517,6 +569,20 @@ mod tests {
     }
 
     #[test]
+    fn stopwords_tables_are_sorted_and_deduplicated() {
+        assert!(
+            ENGLISH_STOPWORDS.windows(2).all(|w| w[0] < w[1]),
+            "ENGLISH_STOPWORDS must be strictly sorted for binary_search"
+        );
+        let unique_cjk: HashSet<&str> = CJK_STOPWORDS.iter().copied().collect();
+        assert_eq!(
+            unique_cjk.len(),
+            CJK_STOPWORDS.len(),
+            "CJK_STOPWORDS must not contain duplicates"
+        );
+    }
+
+    #[test]
     fn strips_numbered_remote_and_overlap_prefixes() {
         let summary = summarize_for_filename(
             "[20:31] Remote 2 [Overlap]: Verify Windows installer upgrade path tonight.",
@@ -524,6 +590,13 @@ mod tests {
         assert!(!summary.contains("Remote"));
         assert!(!summary.contains("Overlap"));
         assert!(summary.contains("Windows") || summary.contains("Installer"));
+
+        let uppercase_overlap = summarize_for_filename(
+            "[20:31] REMOTE 3 [OVERLAP]: Confirm DirectML [OVERLAP] memory budget.",
+        );
+        assert!(!uppercase_overlap.contains("Remote"));
+        assert!(!uppercase_overlap.contains("Overlap"));
+        assert!(uppercase_overlap.contains("Directml") || uppercase_overlap.contains("Memory"));
     }
 
     proptest! {
