@@ -1,12 +1,22 @@
 //! Local speech-to-text inference adapter crate (ONNX Runtime: CUDA / `DirectML` / CPU).
 //!
-//! Houses the CPU Silero VAD runtime, parent↔worker stdio IPC protocol ([`ipc`]),
-//! parent-side child worker supervisor ([`worker_client`]), FFT spectrogram feature
-//! utilities, and the isolated user-initiated [`downloader`] module.
+//! Houses dynamic ONNX Runtime initialization and per-profile EP routing ([`runtime`]),
+//! pure-Rust DSP feature extraction and tokenizers ([`features`]), CPU Silero VAD v6.3
+//! and deterministic energy VAD ([`vad`]), two-stage remote speaker diarization and
+//! overlap-gated `Conv-TasNet` ([`diarization`]), multi-profile ONNX ASR runners ([`asr`]),
+//! the `--inference-worker` stdio server loop ([`worker_server`]), parent↔worker stdio IPC
+//! protocol ([`ipc`]), parent-side child worker supervisor ([`worker_client`]), and the
+//! isolated user-initiated [`downloader`] module.
 
+pub mod asr;
+pub mod diarization;
 pub mod downloader;
+pub mod features;
 pub mod ipc;
+pub mod runtime;
+pub mod vad;
 pub mod worker_client;
+pub mod worker_server;
 
 use std::sync::Arc;
 
@@ -15,15 +25,34 @@ use ort::ep::{CPU, CUDA, DirectML, ExecutionProviderDispatch};
 use rustfft::{Fft, FftPlanner};
 use serde::{Deserialize, Serialize};
 
+pub use asr::ProfileAsrEngine;
+pub use diarization::{
+    CONVTASNET_CHUNK_SAMPLES, DEFAULT_SPEAKER_SIMILARITY_THRESHOLD, OverlapSeparator, OverlapState,
+    RemoteDiarizer, RemoteSegment, SpeakerClusterer, SpeakerEmbedder, SpeakerSegmenter,
+    cosine_similarity,
+};
 pub use downloader::{
     DownloadError, DownloadProgress, ModelDownloader, delete_installed_profile,
     import_offline_profile, is_profile_installed, list_installed_profiles,
+};
+pub use features::{
+    FbankConfig, TextTokenizer, WHISPER_CHUNK_SAMPLES, WHISPER_HOP_LENGTH, WHISPER_N_FFT,
+    WHISPER_N_FRAMES, apply_cmvn, extract_kaldi_fbank, extract_whisper_log_mel,
 };
 pub use ipc::{
     FRAME_KIND_JSON, FRAME_KIND_PCM_AUDIO, IpcAudioChunk, IpcError, MAX_IPC_FRAME_BYTES,
     ParentMessage, WorkerRequest, WorkerResponse,
 };
+pub use runtime::{
+    ENV_AUDEX_ORT_DYLIB_PATH, ENV_ORT_DYLIB_PATH, InferenceError, ResolvedEpPlan, build_session,
+    ensure_ort_initialized, resolve_execution_provider,
+};
+pub use vad::{EnergyVad, SILERO_CONTEXT_SAMPLES, SILERO_FRAME_SAMPLES, SileroVad};
 pub use worker_client::{ActiveWorkerInfo, ChildWorkerBackend, WorkerLaunchSpec};
+pub use worker_server::{
+    ENV_SYNTHETIC_WORKER, ProductionWorkerFactory, SyntheticWorkerFactory, WorkerEngineFactory,
+    WorkerInitConfig, WorkerSession, run_stdio_worker_from_env, run_worker_stdio_loop,
+};
 
 /// Execution provider preference for ONNX Runtime sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
