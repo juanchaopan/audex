@@ -1,0 +1,275 @@
+{
+  "real_speech_refs": {
+    "real_en_1": "After early nightfall, the yellow lamps would light up here and there. the squalid quarter of the brothels.",
+    "real_en_2": "God, as a direct consequence of the sin, which man thus punished, had given her a lovely child whose place was on that same dishonoured bosom to connect her parent for ever with the race and descent of mortals and to be finally a blessed soul in heaven."
+  },
+  "direct_asr_on_overlap": {
+    "sapi_50pct_0db": {
+      "direct_hyp": "Good morning everyone Let's review the quarterly In migration timeline and confirm whether the database over to the payment gateway latency spiked during peak traffic and we need to adjust the connection pool limits before Friday.",
+      "recall_a": 0.688,
+      "recall_b": 0.778,
+      "mean_recall": 0.733
+    },
+    "sapi_100pct_0db": {
+      "direct_hyp": "Good morning everyone Let's review the quarterly In migration timeline and confirm whether the database failover tests passed yesterday.",
+      "recall_a": 0.938,
+      "recall_b": 0.0,
+      "mean_recall": 0.469
+    },
+    "real_50pct_0db": {
+      "direct_hyp": "After early nightfall, the yellow lamps would light up here in the God as a direct consequence of the sin, which man thus punished, had given her a lovely child whose place was on that same dishonoured bosom to connect her parent for ever with the race and descent of mortals and to be finally a blessed soul in heaven.",
+      "recall_a": 0.667,
+      "recall_b": 1.0,
+      "mean_recall": 0.833
+    },
+    "real_100pct_0db": {
+      "direct_hyp": "God, as a direct consequence of the sin, Which man thus punished, had given her a lovely child whose place was on that same dishonoured bosom to connect her parent for ever with the race and descent of mortals and to be finally a blessed soul in heaven.",
+      "recall_a": 0.0,
+      "recall_b": 1.0,
+      "mean_recall": 0.5
+    }
+  },
+  "speech_separation": {
+    "convtasnet": {
+      "sapi_50pct_0db": {
+        "meta": {
+          "model": "welcomyou/convtasnet-libri2mix-16k-onnx",
+          "disk_mb": 19.2,
+          "in_shape": "['batch', 'time']",
+          "active_ep": "CUDAExecutionProvider",
+          "load_ms": 589.1,
+          "latency_ms": 283.1,
+          "audio_dur_s": 13.78,
+          "rtf": 0.0206,
+          "vram_before": {
+            "proc_vram_mb": 0.0,
+            "gpu_total_vram_mb": 2265.0
+          },
+          "vram_peak": {
+            "proc_vram_mb": null,
+            "gpu_total_vram_mb": 3502.0
+          },
+          "vram_after_drop": {
+            "proc_vram_mb": null,
+            "gpu_total_vram_mb": 2454.0
+          }
+        },
+        "asr_eval": {
+          "speaker_a_hyp": "Good morning everyone, Let's review the quarterly infrastructure migration timeline and confirm whether the database fail over tests passed yesterday.",
+          "speaker_b_hyp": "Thanks for joining I wanted to flag that the payment gateway latency spiked during peak traffic and we need to adjust the connection pool limits before Friday.",
+          "speaker_a_wer": 0.105,
+          "speaker_b_wer": 0.0,
+          "speaker_a_recall": 0.938,
+          "speaker_b_recall": 1.0,
+          "mean_recall": 0.969
+        }
+      },
+      "sapi_100pct_0db": {
+        "meta": {
+          "model": "welcomyou/convtasnet-libri2mix-16k-onnx",
+          "disk_mb": 19.2,
+          "in_shape": "['batch', 'time']",
+          "active_ep": "CUDAExecutionProvider",
+          "load_ms": 282.9,
+          "latency_ms": 236.0,
+          "audio_dur_s": 9.19,
+          "rtf": 0.0257,
+          "vram_before": {
+            "proc_vram_mb": null,
+            "gpu_total_vram_mb": 2454.0
+          },
+          "vram_peak": {
+            "proc_vram_mb": null,
+            "gpu_total_vram_mb": 3502.0
+          },
+          "vram_after_drop": {
+            "proc_vram_mb": null,
+            "gpu_total_vram_mb": 2454.0
+          }
+        },
+        "asr_eval": {
+          "speaker_a_hyp": "Good morning everyone Let's review the quarterly infrastructure migration timeline and confirm whether the database fail over tests passed yesterday.",
+          "speaker_b_hyp": "Thanks for joining, I wanted to flag that the payment gateway latency spikes during peak traffic and we need to adjust the connection pool limits before Friday.",
+          "speaker_a_wer": 0.105,
+          "speaker_b_wer": 0.037,
+          "speaker_a_recall": 0.938,
+          "speaker_b_recall": 0.944,
+          "mean_recall": 0.941
+        }
+      },
+      "real_50pct_0db": {
+        "meta": {
+          "model": "welcomyou/convtasnet-libri2mix-16k-onnx",
+          "disk_mb": 19.2,
+          "in_shape": "['batch', 'time']",
+          "active_ep": "CUDAExecutionProvider",
+          "load_ms": 273.9,
+          "latency_ms": 420.6,
+          "audio_dur_s": 20.03,
+          "rtf": 0.021,
+          "vram_before": {
+            "proc_vram_mb": null,
+            "gpu_total_vram_mb": 2454.0
+          },
+          "vram_peak": {
+            "proc_vram_mb": null,
+            "gpu_total_vram_mb": 4526.0
+          },
+          "vram_after_drop": {
+            "proc_vram_mb": null,
+            "gpu_total_vram_mb": 2454.0
+          }
+        },
+        "asr_eval": {
+          "speaker_a_hyp": "After early nightfall, the yellow lamps would light up here and there. the squalid quarter of the brothels.",
+          "speaker_b_hyp": "God, as a direct consequence of the sin, which man thus punished, had given her a lovely child whose place was on that same dishonoured bosom to connect her parent for ever with the race and descent of mortals and to be finally a blessed soul in heaven.",
+          "speaker_a_wer": 0.0,
+          "speaker_b_wer": 0.0,
+          "speaker_a_recall": 1.0,
+          "speaker_b_recall": 1.0,
+          "mean_recall": 1.0
+        }
+      },
+      "real_100pct_0db": {
+        "meta": {
+          "model": "welcomyou/convtasnet-libri2mix-16k-onnx",
+          "disk_mb": 19.2,
+          "in_shape": "['batch', 'time']",
+          "active_ep": "CUDAExecutionProvider",
+          "load_ms": 272.3,
+          "latency_ms": 371.4,
+          "audio_dur_s": 16.71,
+          "rtf": 0.0222,
+          "vram_before": {
+            "proc_vram_mb": null,
+            "gpu_total_vram_mb": 2454.0
+          },
+          "vram_peak": {
+            "proc_vram_mb": null,
+            "gpu_total_vram_mb": 3502.0
+          },
+          "vram_after_drop": {
+            "proc_vram_mb": null,
+            "gpu_total_vram_mb": 2454.0
+          }
+        },
+        "asr_eval": {
+          "speaker_a_hyp": "After early nightfall, the yellow lamps would light up here and there. the squalid quarter of the brothels.",
+          "speaker_b_hyp": "God, as a direct consequence of the sin, which man thus punished, had given her a lovely child whose place was on that same dishonoured bosom to connect her parent for ever with the race and descent of mortals and to be finally a blessed soul in heaven.",
+          "speaker_a_wer": 0.0,
+          "speaker_b_wer": 0.0,
+          "speaker_a_recall": 1.0,
+          "speaker_b_recall": 1.0,
+          "mean_recall": 1.0
+        }
+      }
+    },
+    "mossformer2": {
+      "sapi_50pct_0db": {
+        "error": "RuntimeException: [ONNXRuntimeError] : 6 : RUNTIME_EXCEPTION : Non-zero status code returned while running Reshape node. Name:'/m/mask_net/mdl/intra_mdl/mossformerM/layers.0/Reshape_18' Status Message: E:\\_work\\1\\s\\onnxruntime\\core/providers/cpu/tensor/reshape_helper.h:47 onnxruntime::ReshapeHelper::ReshapeHelper input_shape_size == size was false. The input tensor cannot be reshaped to the requested shape. Input shape:{1,3999,1024}, requested shape:{1,15,256,1024}\n"
+      },
+      "sapi_100pct_0db": {
+        "error": "RuntimeException: [ONNXRuntimeError] : 6 : RUNTIME_EXCEPTION : Non-zero status code returned while running Reshape node. Name:'/m/mask_net/mdl/intra_mdl/mossformerM/layers.0/Reshape_18' Status Message: E:\\_work\\1\\s\\onnxruntime\\core/providers/cpu/tensor/reshape_helper.h:47 onnxruntime::ReshapeHelper::ReshapeHelper input_shape_size == size was false. The input tensor cannot be reshaped to the requested shape. Input shape:{1,3999,1024}, requested shape:{1,15,256,1024}\n"
+      },
+      "real_50pct_0db": {
+        "error": "RuntimeException: [ONNXRuntimeError] : 6 : RUNTIME_EXCEPTION : Non-zero status code returned while running Reshape node. Name:'/m/mask_net/mdl/intra_mdl/mossformerM/layers.0/Reshape_18' Status Message: E:\\_work\\1\\s\\onnxruntime\\core/providers/cpu/tensor/reshape_helper.h:47 onnxruntime::ReshapeHelper::ReshapeHelper input_shape_size == size was false. The input tensor cannot be reshaped to the requested shape. Input shape:{1,3999,1024}, requested shape:{1,15,256,1024}\n"
+      },
+      "real_100pct_0db": {
+        "error": "RuntimeException: [ONNXRuntimeError] : 6 : RUNTIME_EXCEPTION : Non-zero status code returned while running Reshape node. Name:'/m/mask_net/mdl/intra_mdl/mossformerM/layers.0/Reshape_18' Status Message: E:\\_work\\1\\s\\onnxruntime\\core/providers/cpu/tensor/reshape_helper.h:47 onnxruntime::ReshapeHelper::ReshapeHelper input_shape_size == size was false. The input tensor cannot be reshaped to the requested shape. Input shape:{1,3999,1024}, requested shape:{1,15,256,1024}\n"
+      }
+    }
+  },
+  "diarization_pyannote_3dspeaker": {
+    "name": "pyannote-seg-3.0-int8 + 3dspeaker-eres2net (CPU)",
+    "disk_mb": 39.2,
+    "load_ms": 466.1,
+    "ram_before_mb": 1194.7,
+    "ram_peak_mb": 1384.3,
+    "results": {
+      "dialogue_turns": {
+        "dur_s": 26.45,
+        "latency_ms": 4174.5,
+        "rtf": 0.1578,
+        "num_speakers_found": 2,
+        "segments": [
+          {
+            "start": 0.64,
+            "end": 1.8,
+            "speaker": 0
+          },
+          {
+            "start": 2.22,
+            "end": 5.57,
+            "speaker": 0
+          },
+          {
+            "start": 6.95,
+            "end": 7.44,
+            "speaker": 1
+          },
+          {
+            "start": 7.81,
+            "end": 8.81,
+            "speaker": 1
+          },
+          {
+            "start": 9.19,
+            "end": 12.67,
+            "speaker": 1
+          },
+          {
+            "start": 14.0,
+            "end": 14.37,
+            "speaker": 0
+          },
+          {
+            "start": 14.76,
+            "end": 18.85,
+            "speaker": 0
+          },
+          {
+            "start": 20.18,
+            "end": 25.19,
+            "speaker": 1
+          }
+        ]
+      },
+      "mix_50pct": {
+        "dur_s": 13.78,
+        "latency_ms": 1033.0,
+        "rtf": 0.075,
+        "num_speakers_found": 2,
+        "segments": [
+          {
+            "start": 0.03,
+            "end": 8.4,
+            "speaker": 0
+          },
+          {
+            "start": 4.74,
+            "end": 13.09,
+            "speaker": 1
+          }
+        ]
+      },
+      "mix_100pct": {
+        "dur_s": 9.19,
+        "latency_ms": 56.7,
+        "rtf": 0.0062,
+        "num_speakers_found": 2,
+        "segments": [
+          {
+            "start": 0.03,
+            "end": 8.42,
+            "speaker": 0
+          },
+          {
+            "start": 0.03,
+            "end": 8.42,
+            "speaker": 1
+          }
+        ]
+      }
+    }
+  }
+}

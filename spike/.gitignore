@@ -1,0 +1,15 @@
+.cache/
+.venv/
+.venv-gpu/
+.venv-dml/
+target/
+audio_cache/
+results/*.wav
+__pycache__/
+*.onnx
+*.onnx_data
+*.onnx.data
+*.bin
+*.dll
+*.lib
+*.tar.bz2

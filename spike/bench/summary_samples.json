@@ -1,0 +1,34 @@
+[
+  {
+    "id": "standup_infra",
+    "transcript": "[09:00] Me: Morning team, quick standup update. I finished the Kubernetes ingress migration in staging yesterday.\n[09:01] Remote: Nice, did the TLS certificate renewal pass?\n[09:01] Me: Yes, automated renewal worked cleanly. Today I am fixing the Redis connection pool timeout before Friday's release.\n[09:02] Remote: Sounds good, I will review your pull request right after this call."
+  },
+  {
+    "id": "incident_payment",
+    "transcript": "[14:12] Remote: We are seeing elevated 502 errors on the Stripe payment gateway checkout endpoint since 2 PM.\n[14:13] Me: Checking Datadog now. Latency jumped from 120ms to 4 seconds right after the webhook worker deploy.\n[14:14] Remote: Let's roll back the webhook worker deployment immediately and inspect the Postgres lock table.\n[14:15] Me: Rollback triggered. Error rate is dropping back to zero, I will draft the postmortem document."
+  },
+  {
+    "id": "arch_review",
+    "transcript": "[11:00] Me: For Audex audio capture we should use native Windows WASAPI loopback and microphone capture via the windows crate.\n[11:01] Remote: What about resampling to 16 kilohertz for ONNX Runtime inference?\n[11:02] Me: We can run rubato on a dedicated OS thread with bounded crossbeam channels so the Win32 Direct2D subtitle overlay never blocks.\n[11:03] Remote: That keeps resident memory under 150 megabytes and guarantees zero raw audio files on disk."
+  },
+  {
+    "id": "product_roadmap",
+    "transcript": "[15:30] Remote: For Q3 enterprise onboarding, customers are asking for single sign-on with Okta SAML and audit log exports.\n[15:31] Me: Audit log CSV export is small, maybe one sprint. Okta SAML plus SCIM provisioning will take three weeks.\n[15:32] Remote: Let's prioritize Okta SAML for the July milestone and move billing invoice customization to August."
+  },
+  {
+    "id": "bilingual_zh_en",
+    "transcript": "[10:00] Remote: 今天我们讨论一下移动端视频渲染性能优化和内存泄漏的问题。\n[10:01] Me: 我用 profiler 看了一下，Direct2D 纹理缓存没有及时释放，导致长时间会议后显存缓慢增长。\n[10:02] Remote: 好的，那这周先把显存释放和纹理回收机制修好，下周再测端到端延迟。"
+  },
+  {
+    "id": "short_one_liner",
+    "transcript": "[16:45] Remote: Hey quick reminder to send the signed NDA to legal before five o'clock today."
+  },
+  {
+    "id": "noisy_fragment",
+    "transcript": "[13:02] Remote: Uh yeah okay um can you hear me? Testing testing one two three."
+  },
+  {
+    "id": "empty_or_reserved",
+    "transcript": "[17:00] Remote: CON"
+  }
+]
