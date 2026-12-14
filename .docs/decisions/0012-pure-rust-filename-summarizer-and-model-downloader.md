@@ -20,11 +20,11 @@ Issue `#4` requires:
 ### Supporting Crates
 - **`rustfft`** (MIT OR Apache-2.0): Pure-Rust zero-`unsafe` FFT for Mel/STFT feature extraction.
 - **`serde_json`** (MIT OR Apache-2.0): Standard JSON parser for Hugging Face `tokenizer.json` / vocab configs and parent↔worker IPC control messages.
-- **`chrono`** (MIT OR Apache-2.0): Local wall-clock timestamps for transcript filenames and `[HH:MM]` utterance prefixes.
+- **`jiff`** (MIT OR Unlicense): Actively maintained pure-Rust local wall-clock timestamps for transcript filenames and `[HH:MM]` utterance prefixes (chosen over `chrono`, which is flagged unmaintained under `RUSTSEC-2026-0543`).
 
 ## Decision
 
-Adopt the **pure-Rust extractive keyphrase filename summarizer** in `audex-core`, and add **`ureq`** (isolated strictly to `audex-inference::downloader` for explicit user-initiated model downloads), **`rustfft`**, **`serde_json`**, and **`chrono`** as direct workspace dependencies.
+Adopt the **pure-Rust extractive keyphrase filename summarizer** in `audex-core`, and add **`ureq`** (isolated strictly to `audex-inference::downloader` for explicit user-initiated model downloads), **`rustfft`**, **`serde_json`**, and **`jiff`** as direct workspace dependencies.
 
 ## Reasons
 
@@ -35,7 +35,7 @@ Adopt the **pure-Rust extractive keyphrase filename summarizer** in `audex-core`
 ## Costs
 
 - Extractive summaries produce concise keyword phrases rather than abstractive prose sentences.
-- Adds four well-maintained MIT/Apache-2.0 crates to `Cargo.toml` and `Cargo.lock`.
+- Adds four well-maintained permissive crates (`MIT`/`Apache-2.0`/`Unlicense`) to `Cargo.toml` and `Cargo.lock`.
 
 ## When to Revisit
 

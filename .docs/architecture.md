@@ -111,7 +111,7 @@ Generated with `cargo init` / Cargo workspace manifests. Direct runtime and test
 - `rustfft` — Pure-Rust FFT for Mel filterbank and spectrogram feature extraction in `audex-inference` — MIT OR Apache-2.0
 - `serde_json` — JSON parsing and serialization for model tokenizers, catalog manifests, and worker IPC messages — MIT OR Apache-2.0
 - `ureq` — Synchronous HTTPS client isolated in `audex-inference::downloader` for explicit user-initiated model downloads only — MIT OR Apache-2.0
-- `chrono` — Local wall-clock date/time formatting for `<date> <time> <summary>.txt` filenames and `[HH:MM]` utterance timestamps — MIT OR Apache-2.0
+- `jiff` — Local wall-clock date/time formatting for `<date> <time> <summary>.txt` filenames and `[HH:MM]` utterance timestamps — MIT OR Unlicense
 - `rstest` (dev) — Parameterized tests and fixtures — MIT OR Apache-2.0
 - `mockall` (dev) — Trait mock generation for unit tests — MIT OR Apache-2.0
 - `proptest` (dev) — Property-based testing for filename sanitization, state transitions, and parsers — MIT OR Apache-2.0
