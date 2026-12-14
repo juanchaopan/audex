@@ -53,12 +53,18 @@ stateDiagram-v2
   - When `enable_overlap_separation` is on, `overlap-convtasnet` is installed, and `pyannote` detects a 2-speaker overlap window, that window is separated into two streams via `Conv-TasNet` (4 s chunks) and transcribed independently, tagged with `[Overlap]`.
   - If `overlap-convtasnet` is not installed or >2 remote speakers overlap simultaneously, Audex degrades cleanly to single-stream ASR annotated with `[Overlap]`.
 
-## 5. Concurrent Changes & Single-Instance Rules
+## 5. Concurrent Changes, Settings Models Rules & Single-Instance Rules
 
 - **Duplicate app launch**: Startup acquires a per-user Windows named mutex (`Local\AudexSingleInstance`). A second launch signals the existing instance to bring its Settings window to the foreground and exits immediately without opening duplicate audio streams.
-- **Live Settings edits**:
-  - `subtitle_font_size`, `output_dir`, `launch_at_signin`, `session_silence_timeout_secs`, `worker_idle_timeout_secs`, and diarization/overlap toggles apply immediately upon clicking `Save`.
-  - Changing `active_model_profile` or `execution_provider` while transcribing flushes the current utterance, restarts `--inference-worker` with the new profile/EP, and keeps the active transcript session uninterrupted.
+- **Settings window icon**: The native `Audex Settings` window sets both `ICON_BIG` and `ICON_SMALL` to the Audex `"A"` icon so the title bar, taskbar button, and Alt+Tab switcher match the system tray branding.
+- **`Settings -> Models` status & `Set Active` rules**:
+  - The active ASR profile always displays both its active marker and its real install state: `[Active · Installed]`, `[Active · Not installed]`, `[Active · Downloading (N%)]`, or `[Active · Error: ...]`.
+  - Installed non-ASR entries (`Silero VAD v6.3`, `Remote Speaker Diarization`, `2-Speaker Overlap Separation`) display `[Installed · Auto-used]` when installed (and normal `Not installed` / `Downloading (N%)` / `Error: ...` otherwise) so users immediately understand they are automatically used once installed and do not need `Set Active`.
+  - `Set Active` is enabled ONLY when the selected row is an **installed ASR profile** that is **not already active** and **not currently downloading**.
+  - Clicking `Set Active` immediately persists `active_model_profile` into `config.toml` and applies the live model switch without requiring a click on `Save`. If the user has unsaved draft edits on `General` or `Audio & Subtitles` (valid or invalid), `Set Active` updates only `active_model_profile` in persisted `config.toml` and in the form state without overwriting or committing those unsaved edits.
+- **Live Settings edits (`Save`)**:
+  - `subtitle_font_size`, `output_dir`, `launch_at_signin`, `session_silence_timeout_secs`, `worker_idle_timeout_secs`, `execution_provider`, and diarization/overlap toggles apply immediately upon clicking `Save`.
+  - Changing `active_model_profile` (via `Set Active`) or `execution_provider` (via `Save`) while transcribing flushes the current utterance, restarts `--inference-worker` with the new profile/EP, and keeps the active transcript session uninterrupted.
 - **External `config.toml` edits**: `Save` validates all fields and writes atomically (last-write-wins) via temp-file rename.
 
 ## 6. Error Handling Matrix
@@ -68,14 +74,15 @@ stateDiagram-v2
 | Invalid Settings input (UNC path, `..`, out-of-range font/timeout) | Red inline error banner in Settings; `Save` disabled | Previous valid `config.toml` remains unchanged |
 | Missing VAD or active ASR model when enabling listening | Tray switches to `Error`; tray notification prompts `Settings -> Models` (Download or Import Offline) | Zero automatic network calls; no transcript lost |
 | Audio device unplugged or Windows sleep/wake | Tray notification of device change/recovery; Settings meter shows reconnecting status | Surviving audio stream (e.g., loopback without mic) keeps transcribing; `IMMNotificationClient` / `WM_POWERBROADCAST` rebinds automatically; active transcript preserved |
-| Model download network drop, HTTP error, SHA-256 mismatch, or Cancel | Clear English error message in Models tab with `Retry`; notification on failure | Partial `.part` file deleted immediately; previously installed models untouched |
+| Model download network drop, TLS/certificate or proxy error, HTTP error, SHA-256 mismatch, or Cancel | Clear, actionable English diagnostic in Models tab with `Retry` (never exposing proxy credentials); notification on failure | Partial `.part` file deleted immediately; TLS verification is never bypassed; previously installed models untouched |
+| `Set Active` fails because profile is no longer installed on disk or `config.toml` cannot be written | Concise English error notification; Models list refreshes install statuses | Previous valid `config.toml` and active model remain unchanged |
 | Worker crash / DirectML or CUDA GPU error | Tray notification naming fallback reason | Finalized utterances already flushed on disk; parent stays alive and restarts worker on CPU fallback |
 | Output folder missing or unwritable during transcript write | Tray warning naming the fallback path under `%APPDATA%\Audex\unsaved-transcripts\` | Transcript is atomically written to the fallback folder instead of being lost |
 | Unexpected internal bug | Concise English error dialog/tray alert + structured local log | Active transcript lines already flushed to disk |
 
 ## 7. Notifications & Permissions
 
-- **Permissions**: Runs strictly under the signed-in Windows user account with zero elevation/admin requirements. Writes only inside `%APPDATA%\Audex\`, `%LOCALAPPDATA%\Audex\models\`, `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Audex` (only when `launch_at_signin` is enabled), and the user-configured output folder.
+- **Permissions**: Runs strictly under the signed-in Windows user account with zero elevation/admin requirements. Writes only inside `%APPDATA%\Audex\`, `%LOCALAPPDATA%\Audex\models\`, `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Audex` (only when `launch_at_signin` is enabled), and the user-configured output folder. Windows system proxy discovery reads the current user's WinHTTP/Internet Settings only.
 - **Notifications**: Tray tooltip always shows current state and active model. Non-blocking Windows tray balloon/toast notifications fire for: transcript saved (session end), audio device lost/recovered, model download finished/failed, missing model prompt, and worker/storage errors.
 
 ## 8. Animations
@@ -83,4 +90,4 @@ stateDiagram-v2
 - Floating subtitle overlay fade-in / fade-out on idle auto-hide and live WASAPI audio meter smoothing are lightweight visual polish only.
 - Because Direct2D WARP offscreen component tests render deterministic static frames, screenshot baselines capture **start and end states only** (overlay visible with sample utterances vs. idle auto-hidden state; static meter levels), not intermediate animation frames.
 
-Last changed: #4 (2026-12-14)
+Last changed: #7 (2026-12-14)

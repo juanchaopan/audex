@@ -2,9 +2,15 @@
 
 ## 1. CLI Entrypoint (`audex.exe`)
 
+`audex.exe` is compiled with the Windows GUI subsystem (`IMAGE_SUBSYSTEM_WINDOWS_GUI`) so launching it from Windows Explorer, the Start Menu, or `HKCU Run` sign-in autostart never opens a persistent console window.
+
+- When invoked with redirected/piped stdio (for example `--inference-worker`, `assert_cmd`, or shell redirection), `audex.exe` uses the inherited pipes directly without modifying console attachment.
+- When invoked interactively from a terminal with an explicit CLI action flag (`--version`, `--migrate`, `--rebuild-cache`, `--smoke`) and no redirected stdout/stderr handle, `audex.exe` attaches to the parent console (`AttachConsole(ATTACH_PARENT_PROCESS)`) so diagnostic output and exit behavior remain visible.
+- Normal resident tray launches (no action flag) never attach or allocate a console window.
+
 | Flag | Purpose | Exit Behavior |
 |---|---|---|
-| *(no action flag)* | Launch resident Windows tray application (single-instance guarded via named mutex) | Runs until user clicks `Exit` in tray menu |
+| *(no action flag)* | Launch resident Windows tray application with zero console window (single-instance guarded via named mutex) | Runs until user clicks `Exit` in tray menu |
 | `--inference-worker` | Internal child worker process spawned by parent on speech onset / Always-on start; reads IPC commands from stdin and writes events to stdout | Exits cleanly on `Shutdown` command or parent EOF, releasing 100% GPU VRAM |
 | `--version` | Print `audex <version>` | Exits `0` |
 | `--migrate` | Run sequential local config migrations (`V1 -> V2`) and exit | Exits `0` on success, non-zero on error |
@@ -40,7 +46,7 @@ Worker -> Parent (`WorkerResponse`):
 - `Error { code, message, recoverable, fallback_ep }`
 - `ShutdownAck`
 
-## 3. Core Port Traits (`audex-core/src/ports.rs`)
+## 3. Core Port Traits (`audex-core/src/ports.rs`) & Desktop UI Contracts
 
 - `AudioSource` (`Me` | `Remote`) and `SpeakerLabel` (`Me` | `Remote` | `RemoteSpeaker(u8)`).
 - `DualAudioFrame { source: AudioSource, samples: Vec<f32>, sample_rate_hz: u32, rms_dbfs: f32, timestamp_ms: u64 }`.
@@ -51,12 +57,19 @@ Worker -> Parent (`WorkerResponse`):
 - `SubtitleRenderer`: renders active subtitle lines (finalized + partial, speaker pills, `[Overlap]` badge, configurable font size, CJK/HiDPI support) or clears/hides when idle.
 - `TrayNotifier`: updates tray icon state (`Idle`, `Monitoring`, `Listening`, `Transcribing`, `Error`), tooltip text, and non-blocking Windows tray notifications.
 - `AutostartManager`: reads and writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Audex`.
+- **Desktop Settings Window (`audex-ui`)**:
+  - Attaches the programmatic Audex `"A"` icon (`ICON_BIG` and `ICON_SMALL`) to the Settings window so `WM_GETICON`, title bar, taskbar button, and Alt+Tab display the Audex icon.
+  - Emits `UiEvent::SetActiveModel(profile_id)` immediately when clicking `Set Active` in `Settings -> Models`, allowing `audex-app` to persist `active_model_profile` to `config.toml` and switch the live model without requiring `Save` or overwriting unsaved draft edits on other tabs.
 
 ## 4. Explicit Model Download & Offline Import (`audex-inference::downloader`)
 
-- **Network isolation**: `ureq` is used exclusively inside `audex-inference::downloader` and invoked ONLY when the user clicks `Download` in `Settings -> Models`. No background update checks, telemetry, or audio/transcript HTTP requests exist anywhere in the codebase.
+- **Network isolation**: `ureq` + `rustls` (`ring`) + `rustls-platform-verifier` + Windows WinHTTP proxy discovery live exclusively inside `audex-inference::downloader` and are invoked ONLY when the user clicks `Download` or `Retry` in `Settings -> Models`. No background update checks, telemetry, or audio/transcript HTTP requests exist anywhere in the codebase.
+- **TLS & proxy contract**:
+  - Uses `rustls` (`ring` crypto provider) with `rustls-platform-verifier` so server certificates are strictly verified against the Windows OS certificate store (including corporate root CAs installed in Windows) without ever disabling TLS verification.
+  - Resolves proxies in priority order: standard environment variables (`ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`) first, then Windows user system proxy configuration via `Win32_Networking_WinHttp` (manual `ProxyServer`, per-protocol `https=`/`http=`/`socks=`, `ProxyOverride` bypass list, and PAC/WPAD auto-configuration) with HTTP CONNECT and SOCKS4/SOCKS5 support.
+  - Reports clear, concise English diagnostics for TLS handshake/certificate and proxy errors without leaking proxy credentials in logs or UI messages.
 - **Download contract**:
-  - Downloads pinned revision files from Hugging Face Hub over HTTPS using streaming chunked reads.
+  - Downloads pinned revision files from GitHub / Hugging Face Hub over HTTPS using streaming chunked reads.
   - Emits progress callbacks (`bytes_downloaded`, `total_bytes`, `file_index`, `file_count`) to the Settings UI.
   - Checks an `AtomicBool` cancel flag on every chunk; cancellation aborts immediately and deletes partial `.part` files.
   - Computes streaming SHA-256 and refuses installation if the digest does not match the pinned catalog manifest.
@@ -64,4 +77,4 @@ Worker -> Parent (`WorkerResponse`):
   - User selects a local folder via `Import Offline Folder…`.
   - Importer validates required filenames and SHA-256 digests against the pinned catalog entry, copies verified files atomically into `%LOCALAPPDATA%\Audex\models\<profile-id>\`, writes `manifest.json`, and makes the zero-network profile immediately selectable.
 
-Last changed: #4 (2026-12-14)
+Last changed: #7 (2026-12-14)
