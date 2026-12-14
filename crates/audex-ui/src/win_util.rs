@@ -1,22 +1,30 @@
-//! Shared Win32, COM, Direct2D, WIC, and GDI utilities and RAII guards for `audex-ui`.
+//! Shared Win32, COM, Direct2D, DirectWrite, WIC, and GDI utilities and RAII guards for `audex-ui`.
 
+use std::cell::RefCell;
 use std::ffi::c_void;
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 use thiserror::Error;
-use windows::Win32::Foundation::{HGLOBAL, HINSTANCE, HMODULE, HWND, RPC_E_CHANGED_MODE};
+use windows::Win32::Foundation::{HGLOBAL, HINSTANCE, HMODULE, HWND, RECT, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE,
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Factory, ID2D1RenderTarget,
+    ID2D1SolidColorBrush,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-    HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteDC, DeleteObject, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
@@ -31,10 +39,12 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, DestroyMenu, GetWindowTextLengthW, GetWindowTextW, HICON, HMENU, RegisterClassExW,
-    SetWindowTextW, WM_APP, WNDCLASSEXW, WNDPROC,
+    DestroyIcon, DestroyMenu, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW,
+    GetWindowTextLengthW, GetWindowTextW, HCURSOR, HICON, HMENU, RegisterClassExW, SPI_GETWORKAREA,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetWindowLongPtrW, SetWindowTextW, SystemParametersInfoW,
+    WM_APP, WNDCLASSEXW, WNDPROC,
 };
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, w};
 
 /// Standard 8-byte PNG file signature.
 pub const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'];
@@ -65,6 +75,9 @@ pub enum UiError {
     /// DPI value was non-finite or outside `48.0..=480.0`.
     #[error("invalid DPI value {dpi} (expected finite {MIN_DPI}..={MAX_DPI})")]
     InvalidDpi { dpi: f32 },
+    /// Path failed security or directory validation before a shell operation.
+    #[error("invalid local folder path: {0}")]
+    InvalidPath(String),
     /// Underlying Windows COM / Direct2D / DirectWrite / WIC / Win32 call failed.
     #[error("{context}: {source}")]
     Windows {
@@ -101,20 +114,38 @@ pub(crate) fn validate_dpi(dpi: f32) -> Result<(), UiError> {
     Ok(())
 }
 
+/// Computes `(stride_bytes, total_bytes)` for a 32bpp RGBA/BGRA image with overflow checks.
+pub(crate) fn checked_rgba_layout(width: u32, height: u32) -> Result<(u32, usize), UiError> {
+    let stride = width.checked_mul(4).ok_or(UiError::StreamOverflow)?;
+    let total_bytes = usize::try_from(stride)
+        .ok()
+        .and_then(|s| usize::try_from(height).ok().and_then(|h| s.checked_mul(h)))
+        .ok_or(UiError::StreamOverflow)?;
+    Ok((stride, total_bytes))
+}
+
 /// Encodes a Rust string slice as a null-terminated UTF-16 buffer for Win32 `W` APIs.
 pub(crate) fn to_wide_null(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Copies a Rust string into a fixed-length UTF-16 buffer, guaranteeing null termination.
+/// Copies a Rust string into a fixed-length UTF-16 buffer, guaranteeing null termination and
+/// never splitting a UTF-16 surrogate pair across the buffer boundary.
 pub(crate) fn copy_wide_fixed<const N: usize>(dest: &mut [u16; N], text: &str) {
     dest.fill(0);
-    if N == 0 {
+    if N <= 1 {
         return;
     }
     let max_units = N - 1;
-    for (slot, unit) in dest.iter_mut().take(max_units).zip(text.encode_utf16()) {
-        *slot = unit;
+    let mut written = 0_usize;
+    let mut pair_buf = [0_u16; 2];
+    for ch in text.chars() {
+        let encoded = ch.encode_utf16(&mut pair_buf);
+        if written + encoded.len() > max_units {
+            break;
+        }
+        dest[written..written + encoded.len()].copy_from_slice(encoded);
+        written += encoded.len();
     }
 }
 
@@ -123,6 +154,22 @@ pub(crate) fn current_hinstance() -> Result<HINSTANCE, UiError> {
     // SAFETY: Passing `None` queries the module handle of the current process image.
     let module: HMODULE = unsafe { GetModuleHandleW(None) }.map_err(win_err("GetModuleHandleW"))?;
     Ok(HINSTANCE(module.0))
+}
+
+/// Queries the primary monitor work area rectangle (excluding the Windows taskbar).
+pub(crate) fn primary_work_area() -> Result<RECT, UiError> {
+    let mut rect = RECT::default();
+    // SAFETY: `SPI_GETWORKAREA` expects a pointer to a writable `RECT`.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some((&raw mut rect).cast::<c_void>()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .map_err(win_err("SystemParametersInfoW(SPI_GETWORKAREA)"))?;
+    Ok(rect)
 }
 
 /// Reads the UTF-8 text of a Win32 window or control.
@@ -160,6 +207,8 @@ pub(crate) fn register_window_class_once(
     class_name: &str,
     hinstance: HINSTANCE,
     wnd_proc: WNDPROC,
+    hcursor: HCURSOR,
+    hbr_background: HBRUSH,
 ) -> Result<(), UiError> {
     let result = guard.get_or_init(|| {
         let class_wide = to_wide_null(class_name);
@@ -167,6 +216,8 @@ pub(crate) fn register_window_class_once(
             cbSize: u32::try_from(size_of::<WNDCLASSEXW>()).unwrap_or(80),
             lpfnWndProc: wnd_proc,
             hInstance: hinstance,
+            hCursor: hcursor,
+            hbrBackground: hbr_background,
             lpszClassName: PCWSTR(class_wide.as_ptr()),
             ..WNDCLASSEXW::default()
         };
@@ -186,23 +237,101 @@ pub(crate) fn register_window_class_once(
     }
 }
 
-/// Creates a 32bpp top-down DIB section in `mem_dc` and copies `bgra_pixels` into it.
+/// Stores a strong `Rc<RefCell<T>>` clone in `GWLP_USERDATA` for `hwnd`.
+///
+/// Must be balanced by [`reclaim_window_context`] (typically in `WM_NCDESTROY` and/or
+/// [`detach_userdata_and_destroy`]).
+pub(crate) fn attach_window_context<T>(hwnd: HWND, ctx: &Rc<RefCell<T>>) {
+    let raw = Rc::into_raw(Rc::clone(ctx)) as isize;
+    // SAFETY: `hwnd` is a valid UI-thread window handle; `raw` is a leaked `Rc` pointer
+    // that will be reclaimed exactly once via `reclaim_window_context`.
+    let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw) };
+    if prev != 0 {
+        let prev_ptr = prev as *const RefCell<T>;
+        // SAFETY: If an earlier `Rc<RefCell<T>>` was attached to this `hwnd`, reclaim it once.
+        drop(unsafe { Rc::from_raw(prev_ptr) });
+    }
+}
+
+/// Clones the `Rc<RefCell<T>>` attached to `hwnd` without transferring ownership away from
+/// `GWLP_USERDATA`, keeping the allocation alive even if a re-entrant message destroys `hwnd`.
+pub(crate) fn clone_window_context<T>(hwnd: HWND) -> Option<Rc<RefCell<T>>> {
+    // SAFETY: `GWLP_USERDATA` holds either `0` or a pointer produced by `attach_window_context`
+    // on this UI thread.
+    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+    if raw == 0 {
+        return None;
+    }
+    let ptr = raw as *const RefCell<T>;
+    // SAFETY: `GWLP_USERDATA` owns at least one strong count on this single UI thread;
+    // incrementing the strong count before `Rc::from_raw` produces an independent `Rc` clone.
+    unsafe {
+        Rc::increment_strong_count(ptr);
+        Some(Rc::from_raw(ptr))
+    }
+}
+
+/// Atomically clears `GWLP_USERDATA` on `hwnd` and reclaims the stored `Rc<RefCell<T>>` once.
+pub(crate) fn reclaim_window_context<T>(hwnd: HWND) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    // SAFETY: Clearing `GWLP_USERDATA` returns its previous value; if non-zero, it was stored by
+    // `attach_window_context` and has not yet been reclaimed.
+    let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) };
+    if prev != 0 {
+        let ptr = prev as *const RefCell<T>;
+        // SAFETY: `prev` came from `Rc::into_raw` in `attach_window_context` and is reclaimed once.
+        drop(unsafe { Rc::from_raw(ptr) });
+    }
+}
+
+/// Detaches and reclaims `GWLP_USERDATA` before destroying `hwnd` so no destruction message
+/// observes a dangling context or leaks the window's `Rc` reference.
+pub(crate) fn detach_userdata_and_destroy<T>(hwnd: HWND) {
+    if !hwnd.is_invalid() {
+        reclaim_window_context::<T>(hwnd);
+        // SAFETY: `hwnd` is a valid UI-thread window owned by the caller; `GWLP_USERDATA` is already `0`.
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
+}
+
+/// RAII guard that destroys an `HWND` if window initialization fails before handing off ownership.
+pub(crate) struct PendingWindowGuard(Option<HWND>);
+
+impl PendingWindowGuard {
+    pub(crate) const fn new(hwnd: HWND) -> Self {
+        Self(Some(hwnd))
+    }
+
+    pub(crate) const fn disarm(&mut self) -> HWND {
+        match self.0.take() {
+            Some(hwnd) => hwnd,
+            None => HWND(std::ptr::null_mut()),
+        }
+    }
+}
+
+impl Drop for PendingWindowGuard {
+    fn drop(&mut self) {
+        if let Some(hwnd) = self.0.take()
+            && !hwnd.is_invalid()
+        {
+            // SAFETY: Destroying a partially initialized window that was never returned to caller.
+            let _ = unsafe { DestroyWindow(hwnd) };
+        }
+    }
+}
+
+/// Creates a 32bpp top-down DIB section in `mem_dc` and returns `(bitmap, bits_ptr, byte_len)`.
 #[allow(clippy::cast_possible_wrap)]
-pub(crate) fn create_top_down_dib_section(
+pub(crate) fn create_top_down_dib_section_raw(
     mem_dc: HDC,
     width: u32,
     height: u32,
-    bgra_pixels: &[u8],
     context: &'static str,
-) -> Result<OwnedBitmap, UiError> {
-    let expected_len = usize::try_from(width)
-        .ok()
-        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
-        .and_then(|px| px.checked_mul(4))
-        .ok_or(UiError::StreamOverflow)?;
-    if bgra_pixels.len() != expected_len {
-        return Err(UiError::StreamOverflow);
-    }
+) -> Result<(OwnedBitmap, *mut u8, usize), UiError> {
+    let (_, expected_len) = checked_rgba_layout(width, height)?;
 
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -236,9 +365,26 @@ pub(crate) fn create_top_down_dib_section(
         return Err(UiError::StreamOverflow);
     }
 
+    Ok((dib, bits_ptr.cast::<u8>(), expected_len))
+}
+
+/// Creates a 32bpp top-down DIB section in `mem_dc` and copies `bgra_pixels` into it.
+pub(crate) fn create_top_down_dib_section(
+    mem_dc: HDC,
+    width: u32,
+    height: u32,
+    bgra_pixels: &[u8],
+    context: &'static str,
+) -> Result<OwnedBitmap, UiError> {
+    let (dib, bits_ptr, expected_len) =
+        create_top_down_dib_section_raw(mem_dc, width, height, context)?;
+    if bgra_pixels.len() != expected_len {
+        return Err(UiError::StreamOverflow);
+    }
+
     // SAFETY: `CreateDIBSection` allocated `expected_len` writable bytes at `bits_ptr`.
     unsafe {
-        std::ptr::copy_nonoverlapping(bgra_pixels.as_ptr(), bits_ptr.cast::<u8>(), expected_len);
+        std::ptr::copy_nonoverlapping(bgra_pixels.as_ptr(), bits_ptr, expected_len);
     }
 
     Ok(dib)
@@ -317,6 +463,7 @@ impl Drop for OwnedIcon {
 }
 
 /// RAII wrapper around a Win32 `HBITMAP` that calls `DeleteObject` on drop.
+#[derive(Debug)]
 pub(crate) struct OwnedBitmap(pub(crate) HBITMAP);
 
 impl Drop for OwnedBitmap {
@@ -329,7 +476,23 @@ impl Drop for OwnedBitmap {
 }
 
 /// RAII wrapper around a memory `HDC` that calls `DeleteDC` on drop.
+#[derive(Debug)]
 pub(crate) struct OwnedMemoryDc(pub(crate) HDC);
+
+impl OwnedMemoryDc {
+    /// Creates a memory DC compatible with the primary screen.
+    pub(crate) fn create_screen_compatible() -> Result<Self, UiError> {
+        // SAFETY: Passing `None` creates a screen-compatible memory DC.
+        let dc = Self(unsafe { CreateCompatibleDC(None) });
+        if dc.0.is_invalid() {
+            return Err(UiError::Windows {
+                context: "CreateCompatibleDC",
+                source: windows::core::Error::from_thread(),
+            });
+        }
+        Ok(dc)
+    }
+}
 
 impl Drop for OwnedMemoryDc {
     fn drop(&mut self) {
@@ -376,20 +539,77 @@ impl Drop for OwnedMenu {
     }
 }
 
-/// Creates a WIC imaging factory, a PBGRA WIC bitmap, and a Direct2D software (WARP) render target.
-pub(crate) fn create_software_render_target(
+/// Creates a WIC imaging factory on a COM-initialized thread.
+pub(crate) fn create_wic_factory() -> Result<IWICImagingFactory, UiError> {
+    // SAFETY: COM is initialized on this thread; `CLSID_WICImagingFactory` is an in-proc
+    // system COM class implementing `IWICImagingFactory`.
+    unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
+        .map_err(win_err("CoCreateInstance(CLSID_WICImagingFactory)"))
+}
+
+/// Creates a single-threaded Direct2D factory.
+pub(crate) fn create_d2d_factory() -> Result<ID2D1Factory, UiError> {
+    // SAFETY: `D2D1CreateFactory` creates a standalone single-threaded Direct2D factory.
+    unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
+        .map_err(win_err("D2D1CreateFactory"))
+}
+
+/// Creates a shared DirectWrite factory.
+pub(crate) fn create_dwrite_factory() -> Result<IDWriteFactory, UiError> {
+    // SAFETY: `DWriteCreateFactory` initializes a shared DirectWrite factory.
+    unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
+        .map_err(win_err("DWriteCreateFactory"))
+}
+
+/// Creates a solid-color Direct2D brush on `render_target`.
+pub(crate) fn create_solid_brush(
+    render_target: &ID2D1RenderTarget,
+    color: D2D1_COLOR_F,
+    label: &'static str,
+) -> Result<ID2D1SolidColorBrush, UiError> {
+    // SAFETY: `render_target` is valid and `color` contains finite sRGB float components.
+    unsafe { render_target.CreateSolidColorBrush(&raw const color, None) }.map_err(win_err(label))
+}
+
+/// Creates a centered `Segoe UI` semi-bold DirectWrite text format.
+pub(crate) fn create_centered_semibold_text_format(
+    dwrite: &IDWriteFactory,
+    size_dip: f32,
+) -> Result<IDWriteTextFormat, UiError> {
+    // SAFETY: `dwrite` is valid and font family / locale strings are null-terminated UTF-16.
+    let fmt = unsafe {
+        dwrite.CreateTextFormat(
+            w!("Segoe UI"),
+            None,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            size_dip,
+            w!("en-US"),
+        )
+    }
+    .map_err(win_err("IDWriteFactory::CreateTextFormat"))?;
+
+    // SAFETY: `fmt` is a valid `IDWriteTextFormat`.
+    unsafe {
+        fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)
+            .map_err(win_err("IDWriteTextFormat::SetTextAlignment"))?;
+        fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)
+            .map_err(win_err("IDWriteTextFormat::SetParagraphAlignment"))?;
+    }
+    Ok(fmt)
+}
+
+/// Creates a PBGRA WIC bitmap and software (WARP) Direct2D render target from existing factories.
+pub(crate) fn create_software_render_target_with_factories(
+    wic_factory: &IWICImagingFactory,
+    d2d_factory: &ID2D1Factory,
     width: u32,
     height: u32,
     dpi: f32,
-) -> Result<(IWICImagingFactory, IWICBitmap, ID2D1RenderTarget), UiError> {
+) -> Result<(IWICBitmap, ID2D1RenderTarget), UiError> {
     validate_dimensions(width, height)?;
     validate_dpi(dpi)?;
-
-    // SAFETY: COM is initialized on this thread; `CLSID_WICImagingFactory` is an in-proc
-    // system COM class implementing `IWICImagingFactory`.
-    let wic_factory: IWICImagingFactory =
-        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
-            .map_err(win_err("CoCreateInstance(CLSID_WICImagingFactory)"))?;
 
     // SAFETY: `wic_factory` is a valid COM interface pointer and dimensions were validated.
     let wic_bitmap = unsafe {
@@ -401,11 +621,6 @@ pub(crate) fn create_software_render_target(
         )
     }
     .map_err(win_err("IWICImagingFactory::CreateBitmap"))?;
-
-    // SAFETY: `D2D1CreateFactory` creates a standalone single-threaded Direct2D factory.
-    let d2d_factory: ID2D1Factory =
-        unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
-            .map_err(win_err("D2D1CreateFactory"))?;
 
     let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
         r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
@@ -430,25 +645,29 @@ pub(crate) fn create_software_render_target(
         render_target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     }
 
-    Ok((wic_factory, wic_bitmap, render_target))
+    Ok((wic_bitmap, render_target))
 }
 
-/// Copies premultiplied 32bpp PBGRA pixels out of a WIC bitmap into a contiguous `Vec<u8>`.
-pub(crate) fn copy_wic_bitmap_pbgra(
-    wic_bitmap: &IWICBitmap,
+/// Creates a WIC imaging factory, a PBGRA WIC bitmap, and a Direct2D software (WARP) render target.
+pub(crate) fn create_software_render_target(
     width: u32,
     height: u32,
-) -> Result<Vec<u8>, UiError> {
-    let stride = width.checked_mul(4).ok_or(UiError::StreamOverflow)?;
-    let total_bytes = usize::try_from(stride)
-        .ok()
-        .and_then(|s| usize::try_from(height).ok().and_then(|h| s.checked_mul(h)))
-        .ok_or(UiError::StreamOverflow)?;
-    let mut pixels = vec![0_u8; total_bytes];
-    // SAFETY: `pixels` has exact capacity `stride * height` bytes and null rect copies the full bitmap.
-    unsafe { wic_bitmap.CopyPixels(std::ptr::null(), stride, &mut pixels) }
-        .map_err(win_err("IWICBitmap::CopyPixels"))?;
-    Ok(pixels)
+    dpi: f32,
+) -> Result<(IWICImagingFactory, IWICBitmap, ID2D1RenderTarget), UiError> {
+    validate_dimensions(width, height)?;
+    validate_dpi(dpi)?;
+
+    let wic_factory = create_wic_factory()?;
+    let d2d_factory = create_d2d_factory()?;
+    let (wic_bitmap, render_target) = create_software_render_target_with_factories(
+        &wic_factory,
+        &d2d_factory,
+        width,
+        height,
+        dpi,
+    )?;
+
+    Ok((wic_factory, wic_bitmap, render_target))
 }
 
 /// Encodes an `IWICBitmap` into PNG bytes in memory using WIC.
@@ -554,12 +773,7 @@ pub fn decode_png_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), UiError>
     }
 
     let _com = ComGuard::init_mta()?;
-
-    // SAFETY: COM is initialized on this thread; `CLSID_WICImagingFactory` is an in-proc
-    // system COM class implementing `IWICImagingFactory`.
-    let wic_factory: IWICImagingFactory =
-        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
-            .map_err(win_err("CoCreateInstance(CLSID_WICImagingFactory)"))?;
+    let wic_factory = create_wic_factory()?;
 
     // SAFETY: `wic_factory` is a valid COM interface pointer.
     let wic_stream = unsafe { wic_factory.CreateStream() }
@@ -608,11 +822,7 @@ pub fn decode_png_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), UiError>
     }
     .map_err(win_err("IWICFormatConverter::Initialize"))?;
 
-    let stride = width.checked_mul(4).ok_or(UiError::StreamOverflow)?;
-    let total_bytes = usize::try_from(stride)
-        .ok()
-        .and_then(|s| usize::try_from(height).ok().and_then(|h| s.checked_mul(h)))
-        .ok_or(UiError::StreamOverflow)?;
+    let (stride, total_bytes) = checked_rgba_layout(width, height)?;
 
     let mut pixels = vec![0_u8; total_bytes];
     // SAFETY: `pixels` has exact capacity `stride * height` bytes and `std::ptr::null()` copies the full image.
@@ -620,4 +830,39 @@ pub fn decode_png_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), UiError>
         .map_err(win_err("IWICFormatConverter::CopyPixels"))?;
 
     Ok((width, height, pixels))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_wide_fixed_never_splits_surrogate_pair_at_boundary() {
+        // '😀' (U+1F600) encodes to a 2-unit UTF-16 surrogate pair [0xD83D, 0xDE00].
+        // With buffer size 4 (3 usable units + 1 NUL), "ab😀" must truncate before the emoji
+        // rather than emitting an orphaned high surrogate 0xD83D.
+        let mut buf4 = [0xFFFF_u16; 4];
+        copy_wide_fixed(&mut buf4, "ab😀");
+        assert_eq!(buf4, [u16::from(b'a'), u16::from(b'b'), 0, 0]);
+        assert!(String::from_utf16(&buf4[..2]).is_ok());
+
+        // With buffer size 5 (4 usable units + 1 NUL), the entire surrogate pair fits cleanly.
+        let mut buf5 = [0xFFFF_u16; 5];
+        copy_wide_fixed(&mut buf5, "ab😀");
+        assert_eq!(buf5, [u16::from(b'a'), u16::from(b'b'), 0xD83D, 0xDE00, 0]);
+        assert_eq!(
+            String::from_utf16(&buf5[..4]).expect("valid UTF-16"),
+            "ab😀"
+        );
+
+        // Edge case: buffer size 2 (1 usable unit + 1 NUL) with leading surrogate pair writes empty string.
+        let mut buf2 = [0xFFFF_u16; 2];
+        copy_wide_fixed(&mut buf2, "😀x");
+        assert_eq!(buf2, [0, 0]);
+
+        // Edge case: buffer size 1 only writes NUL.
+        let mut buf1 = [0xFFFF_u16; 1];
+        copy_wide_fixed(&mut buf1, "hello");
+        assert_eq!(buf1, [0]);
+    }
 }

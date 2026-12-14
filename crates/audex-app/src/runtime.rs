@@ -256,7 +256,7 @@ pub fn run_desktop_runtime(config_dir: &Path, cache_dir: &Path) -> Result<()> {
     let worker_spec = WorkerLaunchSpec::current_exe(cache_dir)
         .context("failed to configure inference worker launch spec")?;
 
-    let (ui_handle, ui_cmd_rx, ui_event_tx, ui_event_rx) =
+    let (ui_handle, ui_loop_rx, ui_event_tx, ui_event_rx) =
         UiHandle::create_channels(UI_CHANNEL_CAPACITY);
 
     let initial_tooltip = format_tray_tooltip(TrayState::Idle, &config.active_model_profile);
@@ -279,7 +279,6 @@ pub fn run_desktop_runtime(config_dir: &Path, cache_dir: &Path) -> Result<()> {
         );
     }
 
-    let worker_ui_handle = ui_handle.clone();
     let cache_dir_owned = cache_dir.to_path_buf();
     let coordinator_thread = thread::Builder::new()
         .name("audex-coordinator".to_owned())
@@ -292,7 +291,7 @@ pub fn run_desktop_runtime(config_dir: &Path, cache_dir: &Path) -> Result<()> {
                 session_paths,
                 worker_spec,
                 autostart,
-                worker_ui_handle,
+                ui_handle,
                 &ui_event_rx,
             );
         })
@@ -303,7 +302,7 @@ pub fn run_desktop_runtime(config_dir: &Path, cache_dir: &Path) -> Result<()> {
         schema_version = report.current_version,
         "starting Audex resident desktop UI loop"
     );
-    let ui_result = run_desktop_ui_loop(ui_config, &ui_handle, &ui_cmd_rx, ui_event_tx);
+    let ui_result = run_desktop_ui_loop(ui_config, ui_loop_rx, ui_event_tx);
 
     // Ensure the coordinator thread exits and flushes active transcripts/worker even if the
     // UI loop exited via an OS WM_QUIT message rather than the tray Exit item.
@@ -479,10 +478,21 @@ fn handle_ui_event(
             push_model_statuses(ctx);
             let _ = ctx.ui_handle.show_settings();
         }
-        UiEvent::OpenOutputFolder => {
-            let output_dir = coordinator
-                .config()
-                .resolve_output_dir(&ctx.user_documents_dir);
+        UiEvent::OpenOutputFolder(override_dir) => {
+            let output_dir = override_dir
+                .filter(|dir| {
+                    AppConfig {
+                        output_dir: Some(dir.clone()),
+                        ..AppConfig::default()
+                    }
+                    .validate()
+                    .is_ok()
+                })
+                .unwrap_or_else(|| {
+                    coordinator
+                        .config()
+                        .resolve_output_dir(&ctx.user_documents_dir)
+                });
             if let Err(err) = fs::create_dir_all(&output_dir) {
                 warn!(error = %err, path = %output_dir.display(), "failed to create output folder");
                 send_notification(

@@ -1,9 +1,13 @@
 //! Native Win32 3-tab Settings dialog (`General`, `Models`, `Audio & Subtitles`) and
 //! pure-Rust, unit-testable [`SettingsFormState`] + [`SettingsValidation`].
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::path::{Component, Path, PathBuf};
+use std::fs;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf, Prefix};
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 use audex_core::catalog::{
@@ -18,11 +22,12 @@ use audex_core::config::{
 use crossbeam_channel::Sender;
 use tracing::warn;
 use windows::Win32::Foundation::{
-    COLORREF, ERROR_CANCELLED, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    COLORREF, ERROR_CANCELLED, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, CreateSolidBrush, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION,
-    FONT_QUALITY, FW_NORMAL, HDC, OPAQUE, SetBkColor, SetBkMode, SetTextColor,
+    COLOR_BTNFACE, CreateFontW, CreateSolidBrush, FONT_CHARSET, FONT_CLIP_PRECISION,
+    FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_NORMAL, GetSysColorBrush, HBRUSH, HDC, InvalidateRect,
+    OPAQUE, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Controls::{
@@ -39,26 +44,28 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON,
     BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST,
-    CreateWindowExW, DefWindowProcW, DestroyWindow, EN_CHANGE, ES_AUTOHSCROLL, GWLP_USERDATA,
-    GetWindowLongPtrW, HMENU, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL,
-    LBN_SELCHANGE, LBS_NOTIFY, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    ShowWindow, SystemParametersInfoW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLORSTATIC, WM_HSCROLL, WM_NOTIFY, WM_SETFONT, WM_USER, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_CLIENTEDGE, WS_GROUP, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
-    WS_VSCROLL,
+    CreateWindowExW, DefWindowProcW, EN_CHANGE, ES_AUTOHSCROLL, HMENU, IDC_ARROW, IDCANCEL,
+    IsIconic, IsWindowVisible, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL,
+    LB_SETHORIZONTALEXTENT, LBN_SELCHANGE, LBS_NOTIFY, LoadCursorW, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNORMAL, SendMessageW, SetForegroundWindow, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_HSCROLL, WM_NCDESTROY, WM_NOTIFY, WM_SETFONT,
+    WM_USER, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_GROUP, WS_HSCROLL,
+    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
 use crate::UiEvent;
 use crate::win_util::{
-    OwnedBrush, OwnedFont, UiError, current_hinstance, get_window_text, register_window_class_once,
-    set_window_text, to_wide_null, win_err,
+    OwnedBrush, OwnedFont, PendingWindowGuard, UiError, attach_window_context,
+    clone_window_context, current_hinstance, detach_userdata_and_destroy, get_window_text,
+    primary_work_area, reclaim_window_context, register_window_class_once, set_window_text,
+    to_wide_null, win_err,
 };
 
 const SETTINGS_CLASS_NAME: &str = "AudexSettingsWindowClass";
 const SETTINGS_WIDTH: i32 = 760;
 const SETTINGS_HEIGHT: i32 = 660;
+const MODEL_LIST_HORIZONTAL_EXTENT_PX: usize = 1200;
 
 // Child control IDs
 const IDC_TAB_CONTROL: isize = 2000;
@@ -102,6 +109,7 @@ const IDC_CLOSE_BTN: isize = 2303;
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
 const TBM_GETPOS: u32 = WM_USER;
+const IDLE_DOWNLOAD_STATUS: &str = "Idle — zero automatic network calls";
 
 /// Install and download state for one catalog model profile.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -266,6 +274,43 @@ impl CatalogRowView {
     }
 }
 
+/// State of the primary Download/Retry button in `Settings -> Models`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadButtonState {
+    /// Disabled (selected profile is already installed, actively downloading, or missing).
+    Disabled,
+    /// Enabled with `"Download"` label for a not-yet-installed profile.
+    Download,
+    /// Enabled with `"Retry"` label after a failed download or offline import.
+    Retry,
+}
+
+impl DownloadButtonState {
+    /// Returns the concise English Win32 button caption.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Retry => "Retry",
+            Self::Disabled | Self::Download => "Download",
+        }
+    }
+
+    /// Returns `true` when the button should be enabled.
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+}
+
+/// Pure-Rust view model for the `Settings -> Models` action buttons and download status area.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelsSelectionView {
+    pub can_set_active: bool,
+    pub download_button: DownloadButtonState,
+    pub can_cancel: bool,
+    pub can_delete: bool,
+    pub progress_pct: u32,
+    pub status_text: String,
+}
+
 /// Pure-Rust, unit-testable draft state for all three Settings tabs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SettingsFormState {
@@ -311,6 +356,26 @@ impl SettingsFormState {
             selected_catalog_index: 1, // Default ASR profile row (after Silero VAD).
             active_tab: SettingsTab::General,
         }
+    }
+
+    /// Applies an updated persisted [`AppConfig`] onto the draft form while preserving transient
+    /// UI state (`selected_catalog_index`, `model_statuses`, `audio_levels`, and `active_tab`).
+    pub fn apply_config(&mut self, config: &AppConfig) {
+        self.output_dir_text = match &config.output_dir {
+            Some(path) => path.to_string_lossy().into_owned(),
+            None => self.default_output_dir.to_string_lossy().into_owned(),
+        };
+        self.listening_mode = config.listening_mode;
+        self.launch_at_signin = config.launch_at_signin;
+        self.session_silence_timeout_text = config.session_silence_timeout_secs.to_string();
+        self.worker_idle_timeout_text = config.worker_idle_timeout_secs.to_string();
+        self.execution_provider = config.execution_provider;
+        config
+            .active_model_profile
+            .clone_into(&mut self.active_model_profile);
+        self.subtitle_font_size = config.subtitle_font_size;
+        self.enable_remote_diarization = config.enable_remote_diarization;
+        self.enable_overlap_separation = config.enable_overlap_separation;
     }
 
     /// Validates all draft fields identically to [`AppConfig::validate`].
@@ -423,6 +488,58 @@ impl SettingsFormState {
             .collect()
     }
 
+    /// Computes action button enablement, Download/Retry label, and progress/error status text for
+    /// the `Settings -> Models` tab.
+    pub fn models_selection_view(&self) -> ModelsSelectionView {
+        let rows = self.catalog_rows();
+        let selected = rows.get(self.selected_catalog_index);
+        let is_asr = selected.is_some_and(|r| r.kind == ModelKind::Asr);
+        let is_downloading =
+            selected.is_some_and(|r| matches!(r.status, ModelInstallStatus::Downloading { .. }));
+        let is_installed =
+            selected.is_some_and(|r| matches!(r.status, ModelInstallStatus::Installed));
+        let selected_error = selected.and_then(|r| match &r.status {
+            ModelInstallStatus::Error(reason) => Some(reason.as_str()),
+            _ => None,
+        });
+
+        let download_button = if selected.is_none() || is_downloading || is_installed {
+            DownloadButtonState::Disabled
+        } else if selected_error.is_some() {
+            DownloadButtonState::Retry
+        } else {
+            DownloadButtonState::Download
+        };
+
+        let active_dl = rows.iter().find_map(|r| match r.status {
+            ModelInstallStatus::Downloading {
+                bytes_downloaded,
+                total_bytes,
+            } => Some((
+                r.display_name,
+                progress_percent(bytes_downloaded, total_bytes),
+            )),
+            _ => None,
+        });
+
+        let (progress_pct, status_text) = if let Some((name, pct)) = active_dl {
+            (pct, format!("{name}: {pct}%"))
+        } else if let Some(reason) = selected_error {
+            (0, format!("Download failed: {reason}"))
+        } else {
+            (0, IDLE_DOWNLOAD_STATUS.to_owned())
+        };
+
+        ModelsSelectionView {
+            can_set_active: is_asr && !is_downloading,
+            download_button,
+            can_cancel: is_downloading,
+            can_delete: is_installed,
+            progress_pct,
+            status_text,
+        }
+    }
+
     fn build_catalog_row(&self, spec: &'static ModelProfileSpec) -> CatalogRowView {
         let status = self
             .model_statuses
@@ -455,12 +572,21 @@ impl SettingsFormState {
     }
 
     /// Updates download progress for `profile_id` without modifying other profiles.
+    /// Returns `true` when the displayed integer percentage or status variant changed.
     pub fn set_download_progress(
         &mut self,
         profile_id: &str,
         bytes_downloaded: u64,
         total_bytes: u64,
-    ) {
+    ) -> bool {
+        let new_pct = progress_percent(bytes_downloaded, total_bytes);
+        let pct_unchanged = matches!(
+            self.model_statuses.get(profile_id),
+            Some(ModelInstallStatus::Downloading {
+                bytes_downloaded: prev_dl,
+                total_bytes: prev_total,
+            }) if progress_percent(*prev_dl, *prev_total) == new_pct
+        );
         self.model_statuses.insert(
             profile_id.to_owned(),
             ModelInstallStatus::Downloading {
@@ -468,37 +594,30 @@ impl SettingsFormState {
                 total_bytes,
             },
         );
+        !pct_unchanged
     }
 
-    /// Resolves the currently configured output directory for `Open Folder` actions.
+    /// Resolves the currently configured output directory for `Open Folder` actions, falling back
+    /// to `default_output_dir` whenever the draft text is empty or fails local-path validation.
     pub fn resolved_output_dir(&self) -> PathBuf {
         let trimmed = self.output_dir_text.trim();
-        if trimmed.is_empty() {
-            self.default_output_dir.clone()
-        } else {
+        if !trimmed.is_empty() && is_safe_local_output_dir(trimmed) {
             PathBuf::from(trimmed)
+        } else {
+            self.default_output_dir.clone()
         }
     }
 }
 
-/// Checks whether a candidate output directory string satisfies the same local-only rules as
-/// [`AppConfig::validate`].
+/// Checks whether a candidate output directory string satisfies [`AppConfig::validate`] (single
+/// source of truth for local-path, UNC/device, traversal, control-character, and reserved-name rules).
 fn is_safe_local_output_dir(raw: &str) -> bool {
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with("\\\\")
-        || trimmed.starts_with("//")
-        || trimmed.starts_with(r"\\?\")
-        || trimmed.starts_with(r"\\.\")
-    {
-        return false;
-    }
-    let path = Path::new(trimmed);
-    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+    if trimmed.is_empty() {
         return false;
     }
     let probe = AppConfig {
-        output_dir: Some(path.to_path_buf()),
+        output_dir: Some(PathBuf::from(trimmed)),
         ..AppConfig::default()
     };
     probe.validate().is_ok()
@@ -580,16 +699,117 @@ pub fn pick_folder_dialog(owner: HWND, title: &str) -> Result<Option<PathBuf>, U
     Ok(Some(PathBuf::from(path_string)))
 }
 
-/// Opens a local folder in Windows Explorer via `ShellExecuteW`.
+fn has_embedded_nul(path: &Path) -> bool {
+    path.as_os_str().encode_wide().any(|unit| unit == 0)
+}
+
+fn has_disallowed_shell_prefix(path: &Path) -> bool {
+    let has_disallowed_prefix = path.components().any(|component| {
+        matches!(
+            component,
+            Component::Prefix(prefix)
+                if matches!(
+                    prefix.kind(),
+                    Prefix::UNC(_, _)
+                        | Prefix::VerbatimUNC(_, _)
+                        | Prefix::DeviceNS(_)
+                        | Prefix::Verbatim(_)
+                        | Prefix::VerbatimDisk(_)
+                )
+        )
+    });
+    if has_disallowed_prefix {
+        return true;
+    }
+    path.to_str()
+        .is_some_and(|raw| raw.trim().is_empty() || raw.starts_with(r"\\") || raw.starts_with("//"))
+}
+
+fn validate_local_explorer_folder(path: &Path) -> Result<PathBuf, UiError> {
+    if path.as_os_str().is_empty() {
+        return Err(UiError::InvalidPath("folder path is empty".to_owned()));
+    }
+    if has_embedded_nul(path) {
+        return Err(UiError::InvalidPath(
+            "folder path cannot contain embedded NUL characters".to_owned(),
+        ));
+    }
+    if has_disallowed_shell_prefix(path) {
+        return Err(UiError::InvalidPath(
+            "folder path must be a local path without UNC or device prefixes".to_owned(),
+        ));
+    }
+
+    let canonical = fs::canonicalize(path).map_err(|err| {
+        UiError::InvalidPath(format!(
+            "could not resolve folder '{}': {err}",
+            path.display()
+        ))
+    })?;
+    if has_embedded_nul(&canonical) {
+        return Err(UiError::InvalidPath(
+            "resolved folder path contains NUL characters".to_owned(),
+        ));
+    }
+
+    let mut has_local_disk = false;
+    for component in canonical.components() {
+        if let Component::Prefix(prefix) = component {
+            match prefix.kind() {
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => has_local_disk = true,
+                Prefix::UNC(_, _)
+                | Prefix::VerbatimUNC(_, _)
+                | Prefix::DeviceNS(_)
+                | Prefix::Verbatim(_) => {
+                    return Err(UiError::InvalidPath(
+                        "resolved folder cannot target a UNC share or device path".to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+    if !has_local_disk {
+        return Err(UiError::InvalidPath(
+            "resolved folder must reside on a local drive".to_owned(),
+        ));
+    }
+
+    let metadata = fs::metadata(&canonical).map_err(|err| {
+        UiError::InvalidPath(format!(
+            "could not inspect folder '{}': {err}",
+            canonical.display()
+        ))
+    })?;
+    if !metadata.is_dir() {
+        return Err(UiError::InvalidPath(format!(
+            "'{}' is not a directory",
+            canonical.display()
+        )));
+    }
+
+    // Strip the `\\?\` verbatim disk prefix so Windows Explorer opens the folder cleanly.
+    let explorer_path = canonical
+        .to_str()
+        .and_then(|s| s.strip_prefix(r"\\?\"))
+        .map_or_else(|| canonical.clone(), PathBuf::from);
+    Ok(explorer_path)
+}
+
+/// Validates and opens a local directory in Windows Explorer via `ShellExecuteW` using the
+/// explicit `"explore"` verb (rejecting NUL bytes, UNC/device paths, and non-directories).
 pub fn open_folder_in_explorer(path: &Path) -> Result<(), UiError> {
-    let verb = to_wide_null("open");
-    let target = to_wide_null(&path.to_string_lossy());
-    // SAFETY: `verb` and `target` are null-terminated UTF-16 strings; `ShellExecuteW` returns an
-    // `HINSTANCE` value `> 32` on success.
+    let safe_dir = validate_local_explorer_folder(path)?;
+    let target: Vec<u16> = safe_dir
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: Verb `w!("explore")` and `target` are null-terminated UTF-16 strings referencing a
+    // verified local directory; `ShellExecuteW` returns an `HINSTANCE` value `> 32` on success.
     let result = unsafe {
         ShellExecuteW(
             None,
-            PCWSTR(verb.as_ptr()),
+            w!("explore"),
             PCWSTR(target.as_ptr()),
             PCWSTR::null(),
             PCWSTR::null(),
@@ -598,7 +818,7 @@ pub fn open_folder_in_explorer(path: &Path) -> Result<(), UiError> {
     };
     if (result.0 as usize) <= 32 {
         return Err(UiError::Windows {
-            context: "ShellExecuteW(open)",
+            context: "ShellExecuteW(explore)",
             source: windows::core::Error::from_thread(),
         });
     }
@@ -643,17 +863,44 @@ struct SettingsControls {
 
 struct SettingsWindowContext {
     state: SettingsFormState,
-    controls: SettingsControls,
+    controls: Rc<SettingsControls>,
     event_tx: Sender<UiEvent>,
     _font: OwnedFont,
     error_bg_brush: OwnedBrush,
     suppress_change_events: bool,
+    is_valid: bool,
+}
+
+/// RAII guard that sets `suppress_change_events = true` without holding a `RefCell` borrow across
+/// synchronous Win32 `SetWindowTextW` / `SendMessageW` calls.
+struct SuppressChangeEventsGuard<'a> {
+    ctx_rc: &'a Rc<RefCell<SettingsWindowContext>>,
+    prev: bool,
+}
+
+impl<'a> SuppressChangeEventsGuard<'a> {
+    fn enter(ctx_rc: &'a Rc<RefCell<SettingsWindowContext>>) -> Self {
+        let prev = ctx_rc.try_borrow_mut().is_ok_and(|mut ctx| {
+            let old = ctx.suppress_change_events;
+            ctx.suppress_change_events = true;
+            old
+        });
+        Self { ctx_rc, prev }
+    }
+}
+
+impl Drop for SuppressChangeEventsGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut ctx) = self.ctx_rc.try_borrow_mut() {
+            ctx.suppress_change_events = self.prev;
+        }
+    }
 }
 
 /// Native Win32 3-tab Settings window (`General`, `Models`, `Audio & Subtitles`).
 pub struct Win32SettingsWindow {
     hwnd: HWND,
-    context: Box<SettingsWindowContext>,
+    context: Rc<RefCell<SettingsWindowContext>>,
 }
 
 impl Win32SettingsWindow {
@@ -691,32 +938,34 @@ impl Win32SettingsWindow {
         }
         .map_err(win_err("CreateWindowExW(AudexSettingsWindowClass)"))?;
 
+        let mut guard = PendingWindowGuard::new(hwnd);
+
         let font = create_ui_font();
         // Soft red background `#fee2e2` (`COLORREF` is `0x00BBGGRR`).
         // SAFETY: `CreateSolidBrush` creates a GDI brush owned by `OwnedBrush`.
         let error_bg_brush = OwnedBrush(unsafe { CreateSolidBrush(COLORREF(0x00E2_E2FE)) });
 
         let state = SettingsFormState::from_config(initial_config, default_output_dir);
-        let controls = build_settings_controls(hwnd, hinstance, font.0, &state)?;
+        let is_valid = state.can_save();
+        let controls = Rc::new(build_settings_controls(hwnd, hinstance, font.0, &state)?);
 
-        let mut context = Box::new(SettingsWindowContext {
+        let context = Rc::new(RefCell::new(SettingsWindowContext {
             state,
-            controls,
+            controls: Rc::clone(&controls),
             event_tx,
             _font: font,
             error_bg_brush,
             suppress_change_events: false,
-        });
+            is_valid,
+        }));
 
-        sync_controls_from_state(&mut context);
-        switch_visible_tab(&context.controls, context.state.active_tab);
+        let hwnd = guard.disarm();
+        attach_window_context(hwnd, &context);
 
-        let ctx_ptr = std::ptr::from_mut(&mut *context) as isize;
-        // SAFETY: `hwnd` is owned by `Self`; `Drop` clears `GWLP_USERDATA` and destroys `hwnd`
-        // before `context` is dropped.
-        unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr);
-        }
+        sync_controls_from_state(&context);
+        let active_tab = context.borrow().state.active_tab;
+        switch_visible_tab(&controls, active_tab);
+        refresh_validation_ui(&context);
 
         Ok(Self { hwnd, context })
     }
@@ -726,12 +975,28 @@ impl Win32SettingsWindow {
         self.hwnd
     }
 
-    /// Shows the Settings window and brings it to the foreground.
+    /// Returns `true` when the Settings window is currently visible.
+    pub fn is_visible(&self) -> bool {
+        // SAFETY: `self.hwnd` is a valid top-level window handle on the UI thread.
+        unsafe { IsWindowVisible(self.hwnd) }.as_bool()
+    }
+
+    /// Shows the Settings window, restoring it if minimized, and brings it to the foreground.
     pub fn show_and_focus(&self) {
-        // SAFETY: `self.hwnd` is a valid top-level window on the UI thread.
+        let should_refresh_audio =
+            self.context.borrow().state.active_tab == SettingsTab::AudioSubtitles;
+        // SAFETY: `self.hwnd` is a valid top-level window on the UI thread; no `RefCell` borrow is held.
         unsafe {
-            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            let show_cmd = if IsIconic(self.hwnd).as_bool() {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            };
+            let _ = ShowWindow(self.hwnd, show_cmd);
             let _ = SetForegroundWindow(self.hwnd);
+        }
+        if should_refresh_audio {
+            refresh_audio_meters_from_ctx(&self.context);
         }
     }
 
@@ -741,57 +1006,54 @@ impl Win32SettingsWindow {
         let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
     }
 
-    /// Replaces draft form values with an updated persisted [`AppConfig`].
+    /// Replaces draft form values with an updated persisted [`AppConfig`] while preserving
+    /// transient model list selection, install statuses, live audio levels, and active tab.
     pub fn update_config(&mut self, config: &AppConfig) {
-        let preserved_statuses = self.context.state.model_statuses.clone();
-        let preserved_levels = self.context.state.audio_levels.clone();
-        let preserved_tab = self.context.state.active_tab;
-        let default_dir = self.context.state.default_output_dir.clone();
-
-        let mut next = SettingsFormState::from_config(config, default_dir);
-        next.model_statuses = preserved_statuses;
-        next.audio_levels = preserved_levels;
-        next.active_tab = preserved_tab;
-        self.context.state = next;
-        sync_controls_from_state(&mut self.context);
+        self.context.borrow_mut().state.apply_config(config);
+        sync_controls_from_state(&self.context);
     }
 
-    /// Updates live dual-source WASAPI audio meters in the `Audio & Subtitles` tab.
+    /// Updates live dual-source WASAPI audio meters in the `Audio & Subtitles` tab, skipping
+    /// Win32 control updates whenever the Settings window is hidden or another tab is active.
     pub fn update_audio_levels(&mut self, levels: AudioLevelsSnapshot) {
-        self.context.state.audio_levels = levels;
-        refresh_audio_meters(&self.context.controls, &self.context.state.audio_levels);
+        let active_tab = {
+            let mut ctx = self.context.borrow_mut();
+            ctx.state.audio_levels = levels;
+            ctx.state.active_tab
+        };
+        if active_tab == SettingsTab::AudioSubtitles && self.is_visible() {
+            refresh_audio_meters_from_ctx(&self.context);
+        }
     }
 
     /// Updates installed/downloading/error statuses for catalog models in the `Models` tab.
     pub fn update_model_statuses(&mut self, statuses: HashMap<String, ModelInstallStatus>) {
-        self.context.state.model_statuses = statuses;
-        refresh_models_tab(&self.context.controls, &self.context.state);
+        self.context.borrow_mut().state.model_statuses = statuses;
+        refresh_models_list_and_selection(&self.context);
     }
 
-    /// Updates streaming download progress for one profile in the `Models` tab.
+    /// Updates streaming download progress for one profile in the `Models` tab, avoiding redundant
+    /// list-box rebuilds when the displayed integer percentage has not changed.
     pub fn update_download_progress(
         &mut self,
         profile_id: &str,
         bytes_downloaded: u64,
         total_bytes: u64,
     ) {
-        self.context
-            .state
-            .set_download_progress(profile_id, bytes_downloaded, total_bytes);
-        refresh_models_tab(&self.context.controls, &self.context.state);
+        let changed = self.context.borrow_mut().state.set_download_progress(
+            profile_id,
+            bytes_downloaded,
+            total_bytes,
+        );
+        if changed {
+            refresh_models_list_and_selection(&self.context);
+        }
     }
 }
 
 impl Drop for Win32SettingsWindow {
     fn drop(&mut self) {
-        if !self.hwnd.is_invalid() {
-            // SAFETY: Clear `GWLP_USERDATA` before destroying `hwnd` so no message during destroy
-            // can touch `self.context`.
-            unsafe {
-                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
-                let _ = DestroyWindow(self.hwnd);
-            }
-        }
+        detach_userdata_and_destroy::<SettingsWindowContext>(self.hwnd);
     }
 }
 
@@ -832,20 +1094,9 @@ fn create_ui_font() -> OwnedFont {
 }
 
 fn centered_window_origin(width: i32, height: i32) -> (i32, i32) {
-    let mut rect = RECT::default();
-    // SAFETY: `SPI_GETWORKAREA` writes the primary work area rectangle.
-    let ok = unsafe {
-        SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            Some((&raw mut rect).cast::<c_void>()),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-    }
-    .is_ok();
-    if !ok {
+    let Ok(rect) = primary_work_area() else {
         return (120, 80);
-    }
+    };
     let x = rect.left + ((rect.right - rect.left - width) / 2).max(20);
     let y = rect.top + ((rect.bottom - rect.top - height) / 2).max(20);
     (x, y)
@@ -1115,7 +1366,11 @@ fn build_general_tab(f: &ControlFactory) -> Result<GeneralTabHandles, UiError> {
     let output_dir_edit = f.edit("", auto_hscroll, [36, 82, 468, 28], IDC_OUTPUT_DIR_EDIT)?;
     let browse_btn = f.button("Browse...", [514, 82, 86, 28], IDC_BROWSE_BTN, push)?;
     let open_folder_btn = f.button("Open Folder", [608, 82, 96, 28], IDC_OPEN_FOLDER_BTN, push)?;
+    // Intentionally excluded from `GeneralTabHandles::all` so `switch_visible_tab` never shows an
+    // empty pink banner; visibility is controlled exclusively by `refresh_validation_ui`.
     let error_banner = f.label("", [36, 118, 668, 36], IDC_ERROR_BANNER)?;
+    // SAFETY: Start hidden until an actual validation or folder-picker error is present.
+    let _ = unsafe { ShowWindow(error_banner, SW_HIDE) };
 
     let lbl_mode = f.label("Listening Mode", [36, 168, 300, 22], 0)?;
     let mode_auto = f.button(
@@ -1157,7 +1412,6 @@ fn build_general_tab(f: &ControlFactory) -> Result<GeneralTabHandles, UiError> {
             output_dir_edit,
             browse_btn,
             open_folder_btn,
-            error_banner,
             lbl_mode,
             mode_auto,
             mode_always_on,
@@ -1237,11 +1491,24 @@ fn build_models_tab(
     let model_list = f.child(
         w!("LISTBOX"),
         "",
-        WS_TABSTOP | WS_BORDER | WS_VSCROLL | WINDOW_STYLE(u32::try_from(LBS_NOTIFY).unwrap_or(1)),
+        WS_TABSTOP
+            | WS_BORDER
+            | WS_VSCROLL
+            | WS_HSCROLL
+            | WINDOW_STYLE(u32::try_from(LBS_NOTIFY).unwrap_or(1)),
         WS_EX_CLIENTEDGE,
         [36, 144, 668, 224],
         IDC_MODEL_LIST,
     )?;
+    // SAFETY: `model_list` is a valid `LISTBOX`; setting horizontal extent enables scrolling for long rows.
+    unsafe {
+        SendMessageW(
+            model_list,
+            LB_SETHORIZONTALEXTENT,
+            Some(WPARAM(MODEL_LIST_HORIZONTAL_EXTENT_PX)),
+            None,
+        );
+    }
 
     let set_active_btn = f.button("Set Active", [36, 378, 92, 28], IDC_MODEL_SET_ACTIVE, push)?;
     let download_btn = f.button("Download", [136, 378, 92, 28], IDC_MODEL_DOWNLOAD, push)?;
@@ -1260,15 +1527,15 @@ fn build_models_tab(
         push,
     )?;
 
-    let download_progress = f.progress([36, 418, 440, 20], IDC_DOWNLOAD_PROGRESS)?;
+    let download_progress = f.progress([36, 418, 300, 20], IDC_DOWNLOAD_PROGRESS)?;
     let download_status = f.label(
-        "Idle — zero automatic network calls",
-        [486, 418, 218, 22],
+        IDLE_DOWNLOAD_STATUS,
+        [346, 414, 358, 34],
         IDC_DOWNLOAD_STATUS,
     )?;
     let attributions_label = f.label(
         &format!("License Attributions: {}", state.attributions_summary()),
-        [36, 452, 668, 84],
+        [36, 454, 668, 84],
         IDC_ATTRIBUTIONS_LABEL,
     )?;
 
@@ -1416,33 +1683,64 @@ fn switch_visible_tab(controls: &SettingsControls, tab: SettingsTab) {
     show_tab(&controls.audio_controls, tab == SettingsTab::AudioSubtitles);
 }
 
-fn sync_controls_from_state(ctx: &mut SettingsWindowContext) {
-    ctx.suppress_change_events = true;
-    let c = &ctx.controls;
-    let s = &ctx.state;
+fn sync_controls_from_state(ctx_rc: &Rc<RefCell<SettingsWindowContext>>) {
+    let _suppress = SuppressChangeEventsGuard::enter(ctx_rc);
 
-    set_window_text(c.output_dir_edit, &s.output_dir_text);
-    set_window_text(c.silence_timeout_edit, &s.session_silence_timeout_text);
-    set_window_text(c.worker_idle_edit, &s.worker_idle_timeout_text);
+    let snapshot = {
+        let Ok(ctx) = ctx_rc.try_borrow() else {
+            return;
+        };
+        let s = &ctx.state;
+        (
+            Rc::clone(&ctx.controls),
+            s.output_dir_text.clone(),
+            s.session_silence_timeout_text.clone(),
+            s.worker_idle_timeout_text.clone(),
+            s.listening_mode,
+            s.launch_at_signin,
+            s.enable_remote_diarization,
+            s.enable_overlap_separation,
+            s.execution_provider,
+            s.subtitle_font_size,
+            s.attributions_summary(),
+        )
+    };
 
-    // SAFETY: Radio and checkbox handles are valid child `BUTTON` controls.
+    let (
+        c,
+        output_dir_text,
+        silence_text,
+        idle_text,
+        listening_mode,
+        launch_at_signin,
+        enable_remote_diarization,
+        enable_overlap_separation,
+        execution_provider,
+        subtitle_font_size,
+        attributions,
+    ) = snapshot;
+
+    set_window_text(c.output_dir_edit, &output_dir_text);
+    set_window_text(c.silence_timeout_edit, &silence_text);
+    set_window_text(c.worker_idle_edit, &idle_text);
+
+    // SAFETY: Radio, checkbox, combo, and trackbar handles are valid child controls; no `RefCell`
+    // borrow is held while sending messages.
     unsafe {
         SendMessageW(
             c.mode_auto,
             BM_SETCHECK,
-            Some(WPARAM(
-                if s.listening_mode == ListeningMode::VoiceActivated {
-                    BST_CHECKED
-                } else {
-                    BST_UNCHECKED
-                },
-            )),
+            Some(WPARAM(if listening_mode == ListeningMode::VoiceActivated {
+                BST_CHECKED
+            } else {
+                BST_UNCHECKED
+            })),
             None,
         );
         SendMessageW(
             c.mode_always_on,
             BM_SETCHECK,
-            Some(WPARAM(if s.listening_mode == ListeningMode::AlwaysOn {
+            Some(WPARAM(if listening_mode == ListeningMode::AlwaysOn {
                 BST_CHECKED
             } else {
                 BST_UNCHECKED
@@ -1452,7 +1750,7 @@ fn sync_controls_from_state(ctx: &mut SettingsWindowContext) {
         SendMessageW(
             c.launch_at_signin,
             BM_SETCHECK,
-            Some(WPARAM(if s.launch_at_signin {
+            Some(WPARAM(if launch_at_signin {
                 BST_CHECKED
             } else {
                 BST_UNCHECKED
@@ -1462,7 +1760,7 @@ fn sync_controls_from_state(ctx: &mut SettingsWindowContext) {
         SendMessageW(
             c.enable_diarization,
             BM_SETCHECK,
-            Some(WPARAM(if s.enable_remote_diarization {
+            Some(WPARAM(if enable_remote_diarization {
                 BST_CHECKED
             } else {
                 BST_UNCHECKED
@@ -1472,14 +1770,14 @@ fn sync_controls_from_state(ctx: &mut SettingsWindowContext) {
         SendMessageW(
             c.enable_overlap,
             BM_SETCHECK,
-            Some(WPARAM(if s.enable_overlap_separation {
+            Some(WPARAM(if enable_overlap_separation {
                 BST_CHECKED
             } else {
                 BST_UNCHECKED
             })),
             None,
         );
-        let ep_idx = match s.execution_provider {
+        let ep_idx = match execution_provider {
             ExecutionProvider::Auto => 0,
             ExecutionProvider::DirectMl => 1,
             ExecutionProvider::Cuda => 2,
@@ -1490,78 +1788,140 @@ fn sync_controls_from_state(ctx: &mut SettingsWindowContext) {
             c.font_slider,
             TBM_SETPOS,
             Some(WPARAM(1)),
-            Some(LPARAM(isize::from(s.subtitle_font_size.cast_signed()))),
+            Some(LPARAM(isize::from(subtitle_font_size.cast_signed()))),
         );
     }
 
-    set_window_text(c.font_value_label, &format!("{} pt", s.subtitle_font_size));
+    set_window_text(c.font_value_label, &format!("{subtitle_font_size} pt"));
     set_window_text(
         c.attributions_label,
-        &format!("License Attributions: {}", s.attributions_summary()),
+        &format!("License Attributions: {attributions}"),
     );
-    refresh_models_tab(c, s);
-    refresh_audio_meters(c, &s.audio_levels);
-    refresh_validation_ui(c, s);
-
-    ctx.suppress_change_events = false;
+    refresh_models_list_and_selection(ctx_rc);
+    refresh_audio_meters_from_ctx(ctx_rc);
+    refresh_validation_ui(ctx_rc);
 }
 
-fn refresh_validation_ui(controls: &SettingsControls, state: &SettingsFormState) {
-    let validation = state.validate();
-    let can_save = validation.can_save();
+fn refresh_validation_ui(ctx_rc: &Rc<RefCell<SettingsWindowContext>>) {
+    let snapshot = {
+        let Ok(mut ctx) = ctx_rc.try_borrow_mut() else {
+            return;
+        };
+        let validation = ctx.state.validate();
+        let can_save = validation.can_save();
+        ctx.is_valid = can_save;
+        let first_error = validation.first_error().map(str::to_owned);
+        let output_dir_ok = validation.output_dir_error.is_none();
+        let active_tab = ctx.state.active_tab;
+        let listening_label = ctx.state.listening_mode.display_label();
+        let profile_name = audex_core::catalog::find_profile(&ctx.state.active_model_profile)
+            .map_or_else(
+                || ctx.state.active_model_profile.clone(),
+                |p| p.display_name.to_owned(),
+            );
+        (
+            Rc::clone(&ctx.controls),
+            can_save,
+            output_dir_ok,
+            active_tab,
+            first_error,
+            listening_label,
+            profile_name,
+        )
+    };
 
-    // SAFETY: `save_btn` and `open_folder_btn` are valid child controls.
+    let (controls, can_save, output_dir_ok, active_tab, first_error, listening_label, profile_name) =
+        snapshot;
+
+    // SAFETY: `save_btn` and `open_folder_btn` are valid child controls; no `RefCell` borrow held.
     unsafe {
         let _ = EnableWindow(controls.save_btn, can_save);
-        let _ = EnableWindow(
-            controls.open_folder_btn,
-            validation.output_dir_error.is_none(),
-        );
+        let _ = EnableWindow(controls.open_folder_btn, output_dir_ok);
     }
 
-    if let Some(err) = validation.first_error() {
+    if let Some(err) = first_error {
         set_window_text(controls.error_banner, &format!("! {err}"));
         set_window_text(
             controls.footer_status,
             "Fix validation errors before saving. Previous settings remain active.",
         );
-        if state.active_tab == SettingsTab::General {
-            // SAFETY: `error_banner` is a valid child static control.
-            let _ = unsafe { ShowWindow(controls.error_banner, SW_SHOW) };
-        }
+        let banner_cmd = if active_tab == SettingsTab::General {
+            SW_SHOW
+        } else {
+            SW_HIDE
+        };
+        // SAFETY: `error_banner` is a valid child static control.
+        let _ = unsafe { ShowWindow(controls.error_banner, banner_cmd) };
     } else {
         set_window_text(controls.error_banner, "");
-        let profile_name = audex_core::catalog::find_profile(&state.active_model_profile)
-            .map_or(state.active_model_profile.as_str(), |p| p.display_name);
         set_window_text(
             controls.footer_status,
-            &format!(
-                "{} · {}",
-                state.listening_mode.display_label(),
-                profile_name
-            ),
+            &format!("{listening_label} · {profile_name}"),
         );
-        // SAFETY: `error_banner` is hidden when there are no validation errors.
+        // SAFETY: `error_banner` is hidden whenever there are no validation errors.
         let _ = unsafe { ShowWindow(controls.error_banner, SW_HIDE) };
+    }
+
+    // SAFETY: Invalidate `footer_status` so `WM_CTLCOLORSTATIC` repaints with updated crimson/normal state.
+    let _ = unsafe { InvalidateRect(Some(controls.footer_status), None, true) };
+}
+
+fn show_general_dialog_error(ctx_rc: &Rc<RefCell<SettingsWindowContext>>, message: &str) {
+    let snapshot = {
+        let Ok(mut ctx) = ctx_rc.try_borrow_mut() else {
+            return;
+        };
+        ctx.is_valid = false;
+        (Rc::clone(&ctx.controls), ctx.state.active_tab)
+    };
+    let (controls, active_tab) = snapshot;
+    set_window_text(controls.error_banner, &format!("! {message}"));
+    set_window_text(controls.footer_status, message);
+    let banner_cmd = if active_tab == SettingsTab::General {
+        SW_SHOW
+    } else {
+        SW_HIDE
+    };
+    // SAFETY: `error_banner` and `footer_status` are valid child static controls.
+    unsafe {
+        let _ = ShowWindow(controls.error_banner, banner_cmd);
+        let _ = InvalidateRect(Some(controls.footer_status), None, true);
     }
 }
 
-fn refresh_models_tab(controls: &SettingsControls, state: &SettingsFormState) {
-    let rows = state.catalog_rows();
-    let vad_state = state.model_statuses.get(SILERO_VAD_PROFILE_ID).map_or_else(
-        || "Not installed".to_owned(),
-        ModelInstallStatus::display_label,
-    );
+fn refresh_models_list_and_selection(ctx_rc: &Rc<RefCell<SettingsWindowContext>>) {
+    let snapshot = {
+        let Ok(ctx) = ctx_rc.try_borrow() else {
+            return;
+        };
+        let rows = ctx.state.catalog_rows();
+        let vad_state = ctx
+            .state
+            .model_statuses
+            .get(SILERO_VAD_PROFILE_ID)
+            .map_or_else(
+                || "Not installed".to_owned(),
+                ModelInstallStatus::display_label,
+            );
+        let list_lines: Vec<String> = rows.iter().map(CatalogRowView::format_list_line).collect();
+        let sel = ctx
+            .state
+            .selected_catalog_index
+            .min(list_lines.len().saturating_sub(1));
+        (Rc::clone(&ctx.controls), vad_state, list_lines, sel)
+    };
+
+    let (controls, vad_state, list_lines, sel) = snapshot;
     set_window_text(
         controls.vad_status,
         &format!("Auto-Listen VAD · Silero VAD v6.3 (MIT · 1.2 MB · CPU) — {vad_state}"),
     );
 
-    // SAFETY: `model_list` is a valid `LISTBOX` control.
+    // SAFETY: `model_list` is a valid `LISTBOX` control; no `RefCell` borrow is held.
     unsafe {
         SendMessageW(controls.model_list, LB_RESETCONTENT, None, None);
-        for row in &rows {
-            let wide = to_wide_null(&row.format_list_line());
+        for line in &list_lines {
+            let wide = to_wide_null(line);
             SendMessageW(
                 controls.model_list,
                 LB_ADDSTRING,
@@ -1569,65 +1929,51 @@ fn refresh_models_tab(controls: &SettingsControls, state: &SettingsFormState) {
                 Some(LPARAM(wide.as_ptr() as isize)),
             );
         }
-        let sel = state
-            .selected_catalog_index
-            .min(rows.len().saturating_sub(1));
         SendMessageW(controls.model_list, LB_SETCURSEL, Some(WPARAM(sel)), None);
     }
 
-    let selected = rows.get(state.selected_catalog_index);
-    let is_asr = selected.is_some_and(|r| r.kind == ModelKind::Asr);
-    let is_downloading =
-        selected.is_some_and(|r| matches!(r.status, ModelInstallStatus::Downloading { .. }));
-    let is_installed = selected.is_some_and(|r| matches!(r.status, ModelInstallStatus::Installed));
+    refresh_models_selection_ui(ctx_rc);
+}
 
-    // SAFETY: Action buttons are valid Win32 `BUTTON` controls.
+fn refresh_models_selection_ui(ctx_rc: &Rc<RefCell<SettingsWindowContext>>) {
+    let snapshot = {
+        let Ok(ctx) = ctx_rc.try_borrow() else {
+            return;
+        };
+        (Rc::clone(&ctx.controls), ctx.state.models_selection_view())
+    };
+
+    let (controls, view) = snapshot;
+    set_window_text(controls.model_download_btn, view.download_button.label());
+    set_window_text(controls.download_status, &view.status_text);
+
+    // SAFETY: Action buttons and `download_progress` are valid child controls; no `RefCell` borrow held.
     unsafe {
-        let _ = EnableWindow(controls.model_set_active_btn, is_asr && !is_downloading);
+        let _ = EnableWindow(controls.model_set_active_btn, view.can_set_active);
         let _ = EnableWindow(
             controls.model_download_btn,
-            selected.is_some() && !is_downloading,
+            view.download_button.is_enabled(),
         );
-        let _ = EnableWindow(controls.model_cancel_btn, is_downloading);
-        let _ = EnableWindow(controls.model_delete_btn, is_installed);
+        let _ = EnableWindow(controls.model_cancel_btn, view.can_cancel);
+        let _ = EnableWindow(controls.model_delete_btn, view.can_delete);
+        SendMessageW(
+            controls.download_progress,
+            PBM_SETPOS,
+            Some(WPARAM(view.progress_pct as usize)),
+            None,
+        );
     }
+}
 
-    let active_dl = rows.iter().find_map(|r| match r.status {
-        ModelInstallStatus::Downloading {
-            bytes_downloaded,
-            total_bytes,
-        } => Some((
-            r.display_name,
-            progress_percent(bytes_downloaded, total_bytes),
-        )),
-        _ => None,
-    });
-    if let Some((name, pct)) = active_dl {
-        // SAFETY: `download_progress` is a valid `PROGRESS_CLASSW` bar.
-        unsafe {
-            SendMessageW(
-                controls.download_progress,
-                PBM_SETPOS,
-                Some(WPARAM(pct as usize)),
-                None,
-            );
-        }
-        set_window_text(controls.download_status, &format!("{name}: {pct}%"));
-    } else {
-        // SAFETY: `download_progress` is a valid `PROGRESS_CLASSW` bar.
-        unsafe {
-            SendMessageW(
-                controls.download_progress,
-                PBM_SETPOS,
-                Some(WPARAM(0)),
-                None,
-            );
-        }
-        set_window_text(
-            controls.download_status,
-            "Idle — zero automatic network calls",
-        );
-    }
+fn refresh_audio_meters_from_ctx(ctx_rc: &Rc<RefCell<SettingsWindowContext>>) {
+    let snapshot = {
+        let Ok(ctx) = ctx_rc.try_borrow() else {
+            return;
+        };
+        (Rc::clone(&ctx.controls), ctx.state.audio_levels.clone())
+    };
+    let (controls, levels) = snapshot;
+    refresh_audio_meters(&controls, &levels);
 }
 
 fn refresh_audio_meters(controls: &SettingsControls, levels: &AudioLevelsSnapshot) {
@@ -1677,125 +2023,250 @@ fn selected_profile_id(state: &SettingsFormState) -> Option<&'static str> {
         .map(|spec| spec.id)
 }
 
+fn read_checkbox_checked(ctrl: HWND) -> bool {
+    // SAFETY: `ctrl` is a valid Win32 checkbox handle; no `RefCell` borrow is held.
+    unsafe { SendMessageW(ctrl, BM_GETCHECK, None, None) }
+        .0
+        .cast_unsigned()
+        == BST_CHECKED
+}
+
+fn handle_general_or_audio_command(
+    hwnd: HWND,
+    cmd_id: isize,
+    notify_code: u32,
+    controls: &SettingsControls,
+    event_tx: &Sender<UiEvent>,
+    ctx_rc: &Rc<RefCell<SettingsWindowContext>>,
+) -> bool {
+    match (cmd_id, notify_code) {
+        (IDC_OUTPUT_DIR_EDIT, code) if code == EN_CHANGE => {
+            let text = get_window_text(controls.output_dir_edit);
+            if let Ok(mut ctx) = ctx_rc.try_borrow_mut() {
+                ctx.state.output_dir_text = text;
+            }
+            refresh_validation_ui(ctx_rc);
+        }
+        (IDC_SILENCE_TIMEOUT_EDIT, code) if code == EN_CHANGE => {
+            let text = get_window_text(controls.silence_timeout_edit);
+            if let Ok(mut ctx) = ctx_rc.try_borrow_mut() {
+                ctx.state.session_silence_timeout_text = text;
+            }
+            refresh_validation_ui(ctx_rc);
+        }
+        (IDC_WORKER_IDLE_EDIT, code) if code == EN_CHANGE => {
+            let text = get_window_text(controls.worker_idle_edit);
+            if let Ok(mut ctx) = ctx_rc.try_borrow_mut() {
+                ctx.state.worker_idle_timeout_text = text;
+            }
+            refresh_validation_ui(ctx_rc);
+        }
+        (IDC_BROWSE_BTN, code) if code == BN_CLICKED => {
+            // No `RefCell` borrow is held across the modal `IFileOpenDialog::Show` call.
+            match pick_folder_dialog(hwnd, "Select Transcript Output Folder") {
+                Ok(Some(folder)) => {
+                    let folder_text = folder.to_string_lossy().into_owned();
+                    if let Ok(mut ctx) = ctx_rc.try_borrow_mut() {
+                        ctx.state.output_dir_text.clone_from(&folder_text);
+                    }
+                    {
+                        let _suppress = SuppressChangeEventsGuard::enter(ctx_rc);
+                        set_window_text(controls.output_dir_edit, &folder_text);
+                    }
+                    refresh_validation_ui(ctx_rc);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(error = %err, "failed to open folder picker dialog");
+                    show_general_dialog_error(
+                        ctx_rc,
+                        &format!("Could not open folder picker: {err}"),
+                    );
+                }
+            }
+        }
+        (IDC_OPEN_FOLDER_BTN, code) if code == BN_CLICKED => {
+            let target_dir = ctx_rc
+                .try_borrow()
+                .ok()
+                .map(|ctx| ctx.state.resolved_output_dir());
+            emit_settings_event(event_tx, UiEvent::OpenOutputFolder(target_dir));
+        }
+        (IDC_MODE_AUTO, code) if code == BN_CLICKED => {
+            if let Ok(mut ctx) = ctx_rc.try_borrow_mut() {
+                ctx.state.listening_mode = ListeningMode::VoiceActivated;
+            }
+            refresh_validation_ui(ctx_rc);
+        }
+        (IDC_MODE_ALWAYS_ON, code) if code == BN_CLICKED => {
+            if let Ok(mut ctx) = ctx_rc.try_borrow_mut() {
+                ctx.state.listening_mode = ListeningMode::AlwaysOn;
+            }
+            refresh_validation_ui(ctx_rc);
+        }
+        (IDC_LAUNCH_AT_SIGNIN, code) if code == BN_CLICKED => {
+            let checked = read_checkbox_checked(controls.launch_at_signin);
+            if let Ok(mut ctx) = ctx_rc.try_borrow_mut() {
+                ctx.state.launch_at_signin = checked;
+            }
+        }
+        (IDC_ENABLE_DIARIZATION, code) if code == BN_CLICKED => {
+            let checked = read_checkbox_checked(controls.enable_diarization);
+            if let Ok(mut ctx) = ctx_rc.try_borrow_mut() {
+                ctx.state.enable_remote_diarization = checked;
+            }
+        }
+        (IDC_ENABLE_OVERLAP, code) if code == BN_CLICKED => {
+            let checked = read_checkbox_checked(controls.enable_overlap);
+            if let Ok(mut ctx) = ctx_rc.try_borrow_mut() {
+                ctx.state.enable_overlap_separation = checked;
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn handle_models_command(
+    hwnd: HWND,
+    cmd_id: isize,
+    notify_code: u32,
+    controls: &SettingsControls,
+    event_tx: &Sender<UiEvent>,
+    ctx_rc: &Rc<RefCell<SettingsWindowContext>>,
+) -> bool {
+    match (cmd_id, notify_code) {
+        (IDC_EP_COMBO, code) if code == CBN_SELCHANGE => {
+            // SAFETY: `ep_combo` is a valid `COMBOBOX`; no `RefCell` borrow held.
+            let idx = unsafe { SendMessageW(controls.ep_combo, CB_GETCURSEL, None, None) }.0;
+            if let Ok(mut ctx) = ctx_rc.try_borrow_mut() {
+                ctx.state.execution_provider = match idx {
+                    1 => ExecutionProvider::DirectMl,
+                    2 => ExecutionProvider::Cuda,
+                    3 => ExecutionProvider::Cpu,
+                    _ => ExecutionProvider::Auto,
+                };
+            }
+        }
+        (IDC_MODEL_LIST, code) if code == LBN_SELCHANGE => {
+            // SAFETY: `model_list` is a valid `LISTBOX`; no `RefCell` borrow held.
+            let idx = unsafe { SendMessageW(controls.model_list, LB_GETCURSEL, None, None) }.0;
+            if let Ok(u) = usize::try_from(idx) {
+                if let Ok(mut ctx) = ctx_rc.try_borrow_mut() {
+                    ctx.state.selected_catalog_index = u;
+                }
+                // Only update buttons and status — never rebuild the listbox on selection change.
+                refresh_models_selection_ui(ctx_rc);
+            }
+        }
+        (IDC_MODEL_SET_ACTIVE, code) if code == BN_CLICKED => {
+            let updated = ctx_rc.try_borrow_mut().is_ok_and(|mut ctx| {
+                if let Some(id) = selected_profile_id(&ctx.state)
+                    && is_valid_asr_profile(id)
+                {
+                    id.clone_into(&mut ctx.state.active_model_profile);
+                    true
+                } else {
+                    false
+                }
+            });
+            if updated {
+                refresh_models_list_and_selection(ctx_rc);
+                refresh_validation_ui(ctx_rc);
+            }
+        }
+        (IDC_MODEL_DOWNLOAD, code) if code == BN_CLICKED => {
+            let selected = ctx_rc
+                .try_borrow()
+                .ok()
+                .and_then(|ctx| selected_profile_id(&ctx.state));
+            if let Some(id) = selected {
+                emit_settings_event(event_tx, UiEvent::DownloadModel(id.to_owned()));
+            }
+        }
+        (IDC_MODEL_CANCEL, code) if code == BN_CLICKED => {
+            let selected = ctx_rc
+                .try_borrow()
+                .ok()
+                .and_then(|ctx| selected_profile_id(&ctx.state));
+            if let Some(id) = selected {
+                emit_settings_event(event_tx, UiEvent::CancelDownload(id.to_owned()));
+            }
+        }
+        (IDC_MODEL_DELETE, code) if code == BN_CLICKED => {
+            let selected = ctx_rc
+                .try_borrow()
+                .ok()
+                .and_then(|ctx| selected_profile_id(&ctx.state));
+            if let Some(id) = selected {
+                emit_settings_event(event_tx, UiEvent::DeleteModel(id.to_owned()));
+            }
+        }
+        (IDC_IMPORT_OFFLINE, code) if code == BN_CLICKED => {
+            // No `RefCell` borrow is held across the modal `IFileOpenDialog::Show` call.
+            match pick_folder_dialog(hwnd, "Select Offline Model Folder") {
+                Ok(Some(folder)) => {
+                    emit_settings_event(event_tx, UiEvent::ImportOfflineFolder(folder));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(error = %err, "failed to open offline model folder picker");
+                    set_window_text(
+                        controls.download_status,
+                        &format!("Folder picker error: {err}"),
+                    );
+                }
+            }
+        }
+        (IDC_REBUILD_CACHE, code) if code == BN_CLICKED => {
+            emit_settings_event(event_tx, UiEvent::RebuildCache);
+        }
+        _ => return false,
+    }
+    true
+}
+
 fn handle_settings_command(
     hwnd: HWND,
     cmd_id: isize,
     notify_code: u32,
-    ctx: &mut SettingsWindowContext,
+    ctx_rc: &Rc<RefCell<SettingsWindowContext>>,
 ) {
-    if ctx.suppress_change_events {
+    let (suppressed, controls, event_tx) = {
+        let Ok(ctx) = ctx_rc.try_borrow() else {
+            return;
+        };
+        (
+            ctx.suppress_change_events,
+            Rc::clone(&ctx.controls),
+            ctx.event_tx.clone(),
+        )
+    };
+    if suppressed {
         return;
     }
 
+    if handle_general_or_audio_command(hwnd, cmd_id, notify_code, &controls, &event_tx, ctx_rc)
+        || handle_models_command(hwnd, cmd_id, notify_code, &controls, &event_tx, ctx_rc)
+    {
+        return;
+    }
+
+    let cancel_cmd_id = isize::try_from(IDCANCEL.0).unwrap_or(2);
     match (cmd_id, notify_code) {
-        (IDC_OUTPUT_DIR_EDIT, code) if code == EN_CHANGE => {
-            ctx.state.output_dir_text = get_window_text(ctx.controls.output_dir_edit);
-            refresh_validation_ui(&ctx.controls, &ctx.state);
-        }
-        (IDC_SILENCE_TIMEOUT_EDIT, code) if code == EN_CHANGE => {
-            ctx.state.session_silence_timeout_text =
-                get_window_text(ctx.controls.silence_timeout_edit);
-            refresh_validation_ui(&ctx.controls, &ctx.state);
-        }
-        (IDC_WORKER_IDLE_EDIT, code) if code == EN_CHANGE => {
-            ctx.state.worker_idle_timeout_text = get_window_text(ctx.controls.worker_idle_edit);
-            refresh_validation_ui(&ctx.controls, &ctx.state);
-        }
-        (IDC_BROWSE_BTN, code) if code == BN_CLICKED => {
-            if let Ok(Some(folder)) = pick_folder_dialog(hwnd, "Select Transcript Output Folder") {
-                ctx.state.output_dir_text = folder.to_string_lossy().into_owned();
-                set_window_text(ctx.controls.output_dir_edit, &ctx.state.output_dir_text);
-                refresh_validation_ui(&ctx.controls, &ctx.state);
-            }
-        }
-        (IDC_OPEN_FOLDER_BTN, code) if code == BN_CLICKED => {
-            emit_settings_event(&ctx.event_tx, UiEvent::OpenOutputFolder);
-        }
-        (IDC_MODE_AUTO, code) if code == BN_CLICKED => {
-            ctx.state.listening_mode = ListeningMode::VoiceActivated;
-            refresh_validation_ui(&ctx.controls, &ctx.state);
-        }
-        (IDC_MODE_ALWAYS_ON, code) if code == BN_CLICKED => {
-            ctx.state.listening_mode = ListeningMode::AlwaysOn;
-            refresh_validation_ui(&ctx.controls, &ctx.state);
-        }
-        (IDC_LAUNCH_AT_SIGNIN, code) if code == BN_CLICKED => {
-            // SAFETY: `launch_at_signin` is a valid checkbox handle.
-            let checked =
-                unsafe { SendMessageW(ctx.controls.launch_at_signin, BM_GETCHECK, None, None) };
-            ctx.state.launch_at_signin = checked.0.cast_unsigned() == BST_CHECKED;
-        }
-        (IDC_ENABLE_DIARIZATION, code) if code == BN_CLICKED => {
-            // SAFETY: `enable_diarization` is a valid checkbox handle.
-            let checked =
-                unsafe { SendMessageW(ctx.controls.enable_diarization, BM_GETCHECK, None, None) };
-            ctx.state.enable_remote_diarization = checked.0.cast_unsigned() == BST_CHECKED;
-        }
-        (IDC_ENABLE_OVERLAP, code) if code == BN_CLICKED => {
-            // SAFETY: `enable_overlap` is a valid checkbox handle.
-            let checked =
-                unsafe { SendMessageW(ctx.controls.enable_overlap, BM_GETCHECK, None, None) };
-            ctx.state.enable_overlap_separation = checked.0.cast_unsigned() == BST_CHECKED;
-        }
-        (IDC_EP_COMBO, code) if code == CBN_SELCHANGE => {
-            // SAFETY: `ep_combo` is a valid `COMBOBOX`.
-            let idx = unsafe { SendMessageW(ctx.controls.ep_combo, CB_GETCURSEL, None, None) }.0;
-            ctx.state.execution_provider = match idx {
-                1 => ExecutionProvider::DirectMl,
-                2 => ExecutionProvider::Cuda,
-                3 => ExecutionProvider::Cpu,
-                _ => ExecutionProvider::Auto,
-            };
-        }
-        (IDC_MODEL_LIST, code) if code == LBN_SELCHANGE => {
-            // SAFETY: `model_list` is a valid `LISTBOX`.
-            let idx = unsafe { SendMessageW(ctx.controls.model_list, LB_GETCURSEL, None, None) }.0;
-            if let Ok(u) = usize::try_from(idx) {
-                ctx.state.selected_catalog_index = u;
-                refresh_models_tab(&ctx.controls, &ctx.state);
-            }
-        }
-        (IDC_MODEL_SET_ACTIVE, code) if code == BN_CLICKED => {
-            if let Some(id) = selected_profile_id(&ctx.state)
-                && is_valid_asr_profile(id)
-            {
-                ctx.state.active_model_profile = id.to_owned();
-                refresh_models_tab(&ctx.controls, &ctx.state);
-                refresh_validation_ui(&ctx.controls, &ctx.state);
-            }
-        }
-        (IDC_MODEL_DOWNLOAD, code) if code == BN_CLICKED => {
-            if let Some(id) = selected_profile_id(&ctx.state) {
-                emit_settings_event(&ctx.event_tx, UiEvent::DownloadModel(id.to_owned()));
-            }
-        }
-        (IDC_MODEL_CANCEL, code) if code == BN_CLICKED => {
-            if let Some(id) = selected_profile_id(&ctx.state) {
-                emit_settings_event(&ctx.event_tx, UiEvent::CancelDownload(id.to_owned()));
-            }
-        }
-        (IDC_MODEL_DELETE, code) if code == BN_CLICKED => {
-            if let Some(id) = selected_profile_id(&ctx.state) {
-                emit_settings_event(&ctx.event_tx, UiEvent::DeleteModel(id.to_owned()));
-            }
-        }
-        (IDC_IMPORT_OFFLINE, code) if code == BN_CLICKED => {
-            if let Ok(Some(folder)) = pick_folder_dialog(hwnd, "Select Offline Model Folder") {
-                emit_settings_event(&ctx.event_tx, UiEvent::ImportOfflineFolder(folder));
-            }
-        }
-        (IDC_REBUILD_CACHE, code) if code == BN_CLICKED => {
-            emit_settings_event(&ctx.event_tx, UiEvent::RebuildCache);
-        }
         (IDC_SAVE_BTN, code) if code == BN_CLICKED => {
-            if let Ok(cfg) = ctx.state.to_app_config() {
-                emit_settings_event(&ctx.event_tx, UiEvent::SaveConfig(cfg));
-            } else {
-                refresh_validation_ui(&ctx.controls, &ctx.state);
+            let cfg_res = ctx_rc
+                .try_borrow()
+                .ok()
+                .map(|ctx| ctx.state.to_app_config());
+            match cfg_res {
+                Some(Ok(cfg)) => emit_settings_event(&event_tx, UiEvent::SaveConfig(cfg)),
+                Some(Err(_)) => refresh_validation_ui(ctx_rc),
+                None => {}
             }
         }
-        (IDC_CLOSE_BTN, code) if code == BN_CLICKED => {
-            // SAFETY: Hiding the Settings window leaves the resident tray app running.
+        (id, code) if (id == IDC_CLOSE_BTN || id == cancel_cmd_id) && code == BN_CLICKED => {
+            // SAFETY: Hiding Settings (Close button or Esc/`IDCANCEL`) leaves the tray app running.
             let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
         }
         _ => {}
@@ -1804,11 +2275,16 @@ fn handle_settings_command(
 
 fn register_settings_class(hinstance: HINSTANCE) -> Result<(), UiError> {
     static REGISTERED: OnceLock<Result<(), String>> = OnceLock::new();
+    // SAFETY: `IDC_ARROW` is a standard system cursor resource ID.
+    let arrow_cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+    let btnface_brush = HBRUSH((COLOR_BTNFACE.0 + 1) as *mut c_void);
     register_window_class_once(
         &REGISTERED,
         SETTINGS_CLASS_NAME,
         hinstance,
         Some(settings_wnd_proc),
+        arrow_cursor,
+        btnface_brush,
     )
 }
 
@@ -1818,15 +2294,16 @@ unsafe extern "system" fn settings_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // SAFETY: `GWLP_USERDATA` holds either `0` or a valid pointer to `SettingsWindowContext`
-    // owned by `Win32SettingsWindow` on this UI thread.
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut SettingsWindowContext;
-    if ptr.is_null() {
-        // SAFETY: Fallback before context attachment or during teardown.
+    if msg == WM_NCDESTROY {
+        reclaim_window_context::<SettingsWindowContext>(hwnd);
+        // SAFETY: Standard default teardown after reclaiming `GWLP_USERDATA`.
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    // SAFETY: Pointer is non-null, aligned, and exclusively accessed on the UI thread.
-    let ctx = unsafe { &mut *ptr };
+
+    let Some(ctx_rc) = clone_window_context::<SettingsWindowContext>(hwnd) else {
+        // SAFETY: Fallback before context attachment or during teardown.
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    };
 
     match msg {
         WM_CLOSE => {
@@ -1838,14 +2315,23 @@ unsafe extern "system" fn settings_wnd_proc(
             let hdr_ptr = lparam.0 as *const NMHDR;
             if !hdr_ptr.is_null() {
                 // SAFETY: `WM_NOTIFY` passes a valid pointer to an `NMHDR` struct in `lparam`.
-                let hdr = unsafe { &*hdr_ptr };
-                if hdr.hwndFrom == ctx.controls.tab && hdr.code == TCN_SELCHANGE {
-                    // SAFETY: `ctx.controls.tab` is a valid `WC_TABCONTROLW`.
-                    let idx =
-                        unsafe { SendMessageW(ctx.controls.tab, TCM_GETCURSEL, None, None) }.0;
-                    ctx.state.active_tab = SettingsTab::from_index(idx);
-                    switch_visible_tab(&ctx.controls, ctx.state.active_tab);
-                    refresh_validation_ui(&ctx.controls, &ctx.state);
+                let hdr = unsafe { *hdr_ptr };
+                let controls = ctx_rc.try_borrow().ok().map(|ctx| Rc::clone(&ctx.controls));
+                if let Some(controls) = controls
+                    && hdr.hwndFrom == controls.tab
+                    && hdr.code == TCN_SELCHANGE
+                {
+                    // SAFETY: `controls.tab` is a valid `WC_TABCONTROLW`; no `RefCell` borrow held.
+                    let idx = unsafe { SendMessageW(controls.tab, TCM_GETCURSEL, None, None) }.0;
+                    let new_tab = SettingsTab::from_index(idx);
+                    if let Ok(mut ctx) = ctx_rc.try_borrow_mut() {
+                        ctx.state.active_tab = new_tab;
+                    }
+                    switch_visible_tab(&controls, new_tab);
+                    refresh_validation_ui(&ctx_rc);
+                    if new_tab == SettingsTab::AudioSubtitles {
+                        refresh_audio_meters_from_ctx(&ctx_rc);
+                    }
                     return LRESULT(0);
                 }
             }
@@ -1854,18 +2340,19 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_HSCROLL => {
             let source_hwnd = HWND(lparam.0 as *mut c_void);
-            if source_hwnd == ctx.controls.font_slider {
-                // SAFETY: `font_slider` is a valid `TRACKBAR_CLASSW`.
-                let pos =
-                    unsafe { SendMessageW(ctx.controls.font_slider, TBM_GETPOS, None, None) }.0;
+            let controls = ctx_rc.try_borrow().ok().map(|ctx| Rc::clone(&ctx.controls));
+            if let Some(controls) = controls
+                && source_hwnd == controls.font_slider
+            {
+                // SAFETY: `font_slider` is a valid `TRACKBAR_CLASSW`; no `RefCell` borrow held.
+                let pos = unsafe { SendMessageW(controls.font_slider, TBM_GETPOS, None, None) }.0;
                 if let Ok(pt) = u16::try_from(pos) {
-                    ctx.state.subtitle_font_size =
-                        pt.clamp(MIN_SUBTITLE_FONT_SIZE, MAX_SUBTITLE_FONT_SIZE);
-                    set_window_text(
-                        ctx.controls.font_value_label,
-                        &format!("{} pt", ctx.state.subtitle_font_size),
-                    );
-                    refresh_validation_ui(&ctx.controls, &ctx.state);
+                    let clamped = pt.clamp(MIN_SUBTITLE_FONT_SIZE, MAX_SUBTITLE_FONT_SIZE);
+                    if let Ok(mut ctx) = ctx_rc.try_borrow_mut() {
+                        ctx.state.subtitle_font_size = clamped;
+                    }
+                    set_window_text(controls.font_value_label, &format!("{clamped} pt"));
+                    refresh_validation_ui(&ctx_rc);
                 }
                 return LRESULT(0);
             }
@@ -1875,24 +2362,41 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_COMMAND => {
             let cmd_id = (wparam.0 & 0xFFFF).cast_signed();
             let notify_code = u32::try_from((wparam.0 >> 16) & 0xFFFF).unwrap_or(0);
-            handle_settings_command(hwnd, cmd_id, notify_code, ctx);
+            handle_settings_command(hwnd, cmd_id, notify_code, &ctx_rc);
             LRESULT(0)
         }
         WM_CTLCOLORSTATIC => {
             let ctrl = HWND(lparam.0 as *mut c_void);
             let hdc = HDC(wparam.0 as *mut c_void);
-            if ctrl == ctx.controls.error_banner
-                || (ctrl == ctx.controls.footer_status && !ctx.state.can_save())
-            {
-                // SAFETY: `hdc` is provided by Windows for `WM_CTLCOLORSTATIC` painting;
-                // crimson text `#b91c1c` (`0x001C1CB9`) on `#fee2e2` (`0x00E2E2FE`).
-                unsafe {
-                    SetTextColor(hdc, COLORREF(0x001C_1CB9));
-                    if ctrl == ctx.controls.error_banner {
+            let style_info = ctx_rc.try_borrow().ok().map(|ctx| {
+                (
+                    ctx.controls.error_banner,
+                    ctx.controls.footer_status,
+                    ctx.is_valid,
+                    ctx.error_bg_brush.0,
+                )
+            });
+            if let Some((error_banner, footer_status, is_valid, error_bg_brush)) = style_info {
+                if ctrl == error_banner {
+                    // SAFETY: `hdc` is provided by Windows for `WM_CTLCOLORSTATIC`; crimson text
+                    // `#b91c1c` (`0x001C1CB9`) on soft red `#fee2e2` (`0x00E2E2FE`).
+                    unsafe {
+                        SetTextColor(hdc, COLORREF(0x001C_1CB9));
                         SetBkMode(hdc, OPAQUE);
                         SetBkColor(hdc, COLORREF(0x00E2_E2FE));
-                        return LRESULT(ctx.error_bg_brush.0.0 as isize);
                     }
+                    return LRESULT(error_bg_brush.0 as isize);
+                }
+                if ctrl == footer_status && !is_valid {
+                    // SAFETY: `hdc` is provided by Windows for `WM_CTLCOLORSTATIC`; returning
+                    // `GetSysColorBrush(COLOR_BTNFACE)` directly preserves the crimson text color
+                    // instead of letting `DefWindowProcW` reset it to black.
+                    let bg_brush = unsafe {
+                        SetTextColor(hdc, COLORREF(0x001C_1CB9));
+                        SetBkMode(hdc, TRANSPARENT);
+                        GetSysColorBrush(COLOR_BTNFACE)
+                    };
+                    return LRESULT(bg_brush.0 as isize);
                 }
             }
             // SAFETY: Default static control coloring.
@@ -1996,7 +2500,9 @@ mod tests {
     #[test]
     fn catalog_rows_cover_all_ten_entries_with_required_attributions() {
         let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
-        form.set_download_progress("sense-voice-cjk-en", 96, 229);
+        assert!(form.set_download_progress("sense-voice-cjk-en", 96, 229));
+        // Same integer percentage (41%) must report unchanged to avoid redundant listbox rebuilds.
+        assert!(!form.set_download_progress("sense-voice-cjk-en", 96, 229));
         let rows = form.catalog_rows();
         assert_eq!(rows.len(), 10);
         assert!(
@@ -2012,6 +2518,98 @@ mod tests {
         assert!(attributions.contains("FunAudioLLM"));
         assert!(attributions.contains("CC-BY-4.0"));
         assert!(attributions.contains("CC-BY-SA-4.0"));
+    }
+
+    #[test]
+    fn apply_config_preserves_selection_statuses_and_retry_state() {
+        let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
+        form.selected_catalog_index = 3;
+        form.active_tab = SettingsTab::Models;
+        form.model_statuses.insert(
+            default_catalog()[3].id.to_owned(),
+            ModelInstallStatus::Error("SHA-256 digest mismatch".to_owned()),
+        );
+        form.model_statuses.insert(
+            default_catalog()[1].id.to_owned(),
+            ModelInstallStatus::Installed,
+        );
+        form.audio_levels.me_dbfs = -18.0;
+
+        let updated = AppConfig {
+            listening_mode: ListeningMode::AlwaysOn,
+            subtitle_font_size: 22,
+            ..AppConfig::default()
+        };
+        form.apply_config(&updated);
+
+        assert_eq!(form.selected_catalog_index, 3);
+        assert_eq!(form.active_tab, SettingsTab::Models);
+        assert_eq!(form.listening_mode, ListeningMode::AlwaysOn);
+        assert_eq!(form.subtitle_font_size, 22);
+        assert!((form.audio_levels.me_dbfs - (-18.0)).abs() < f32::EPSILON);
+
+        let failed_view = form.models_selection_view();
+        assert_eq!(failed_view.download_button, DownloadButtonState::Retry);
+        assert_eq!(failed_view.download_button.label(), "Retry");
+        assert!(failed_view.download_button.is_enabled());
+        assert!(!failed_view.can_cancel);
+        assert!(!failed_view.can_delete);
+        assert!(
+            failed_view.status_text.contains("SHA-256 digest mismatch"),
+            "status text should surface failure reason: {}",
+            failed_view.status_text
+        );
+
+        // Installed profile disables Download and enables Delete.
+        form.selected_catalog_index = 1;
+        let installed_view = form.models_selection_view();
+        assert_eq!(
+            installed_view.download_button,
+            DownloadButtonState::Disabled
+        );
+        assert_eq!(installed_view.download_button.label(), "Download");
+        assert!(!installed_view.download_button.is_enabled());
+        assert!(installed_view.can_delete);
+    }
+
+    #[test]
+    fn open_folder_in_explorer_rejects_nul_unc_device_and_non_dir() {
+        assert!(matches!(
+            open_folder_in_explorer(Path::new("C:\\Windows\0\\Temp")),
+            Err(UiError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            open_folder_in_explorer(Path::new(r"\\fileserver\share\transcripts")),
+            Err(UiError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            open_folder_in_explorer(Path::new(r"\\?\UNC\fileserver\share")),
+            Err(UiError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            open_folder_in_explorer(Path::new(r"\\.\PhysicalDrive0")),
+            Err(UiError::InvalidPath(_))
+        ));
+
+        let temp_file =
+            std::env::temp_dir().join(format!("audex-ui-not-a-dir-{}.txt", std::process::id()));
+        fs::write(&temp_file, b"test").expect("create temp file");
+        let file_res = open_folder_in_explorer(&temp_file);
+        let _ = fs::remove_file(&temp_file);
+        assert!(matches!(file_res, Err(UiError::InvalidPath(_))));
+    }
+
+    #[test]
+    fn resolved_output_dir_falls_back_to_default_on_invalid_draft() {
+        let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
+        form.output_dir_text = r"D:\Valid\Transcripts".to_owned();
+        assert_eq!(
+            form.resolved_output_dir(),
+            PathBuf::from(r"D:\Valid\Transcripts")
+        );
+
+        form.output_dir_text = r"\\server\share".to_owned();
+        assert_eq!(form.resolved_output_dir(), default_docs());
     }
 
     #[test]

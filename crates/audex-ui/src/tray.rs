@@ -2,6 +2,8 @@
 //! native right-click context menu, non-blocking tray notifications, and Windows power/taskbar
 //! lifecycle handling.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 use audex_core::config::ListeningMode;
@@ -10,38 +12,37 @@ use crossbeam_channel::Sender;
 use tracing::warn;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
     D2D1_ROUNDED_RECT, ID2D1RenderTarget,
 };
-use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWriteCreateFactory, IDWriteFactory,
-};
+use windows::Win32::Graphics::DirectWrite::{DWRITE_MEASURING_MODE_NATURAL, IDWriteTextFormat};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{CreateBitmap, CreateCompatibleDC};
+use windows::Win32::Graphics::Gdi::{CreateBitmap, HBRUSH};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_INFO, NIIF_WARNING, NIM_ADD,
     NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, NOTIFYICONDATAW_0, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CheckMenuRadioItem, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, HICON, ICONINFO,
-    MF_BYCOMMAND, MF_GRAYED, MF_SEPARATOR, MF_STRING, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
-    PBT_APMSUSPEND, RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, WM_COMMAND, WM_CONTEXTMENU,
-    WM_LBUTTONDBLCLK, WM_POWERBROADCAST, WM_RBUTTONUP, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+    DefWindowProcW, GetCursorPos, HCURSOR, HICON, ICONINFO, MF_BYCOMMAND, MF_GRAYED, MF_SEPARATOR,
+    MF_STRING, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PostMessageW, RegisterWindowMessageW,
+    SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu,
+    WM_COMMAND, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_NCDESTROY, WM_NULL, WM_POWERBROADCAST,
+    WM_RBUTTONUP, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
 use crate::UiEvent;
 use crate::win_util::{
-    ComGuard, OwnedBitmap, OwnedIcon, OwnedMemoryDc, OwnedMenu, UiError, WM_AUDEX_COMMAND,
-    WM_AUDEX_TRAY, copy_wide_fixed, create_software_render_target, create_top_down_dib_section,
-    current_hinstance, encode_wic_bitmap_as_png, register_window_class_once, to_wide_null, win_err,
+    ComGuard, OwnedBitmap, OwnedIcon, OwnedMemoryDc, OwnedMenu, PendingWindowGuard, UiError,
+    WM_AUDEX_COMMAND, WM_AUDEX_TRAY, attach_window_context, clone_window_context, copy_wide_fixed,
+    create_centered_semibold_text_format, create_dwrite_factory, create_software_render_target,
+    create_solid_brush, create_top_down_dib_section, current_hinstance,
+    detach_userdata_and_destroy, encode_wic_bitmap_as_png, reclaim_window_context,
+    register_window_class_once, to_wide_null, win_err,
 };
 
 const TRAY_CLASS_NAME: &str = "AudexTrayHostWindowClass";
@@ -64,6 +65,16 @@ pub const ALL_TRAY_STATES: [TrayState; 5] = [
     TrayState::Transcribing,
     TrayState::Error,
 ];
+
+const fn tray_state_index(state: TrayState) -> usize {
+    match state {
+        TrayState::Idle => 0,
+        TrayState::Monitoring => 1,
+        TrayState::Listening => 2,
+        TrayState::Transcribing => 3,
+        TrayState::Error => 4,
+    }
+}
 
 /// Returns `(badge_rgb, status_dot_rgb)` matching `.docs/design/screens/tray-menu-states.png`.
 const fn tray_state_palette(state: TrayState) -> ([u8; 3], [u8; 3]) {
@@ -215,31 +226,30 @@ pub fn render_tray_icon_rgba(state: TrayState, size: u32) -> Vec<u8> {
 #[allow(clippy::cast_possible_wrap)]
 pub fn create_tray_hicon(state: TrayState) -> Result<HICON, UiError> {
     let size = TRAY_ICON_SIZE;
-    let rgba = render_tray_icon_rgba(state, size);
-    let pixel_count = (size as usize) * (size as usize);
-    let mut bgra = vec![0_u8; pixel_count * 4];
-    for i in 0..pixel_count {
-        let off = i * 4;
-        bgra[off] = rgba[off + 2];
-        bgra[off + 1] = rgba[off + 1];
-        bgra[off + 2] = rgba[off];
-        bgra[off + 3] = rgba[off + 3];
+    let mut bgra = render_tray_icon_rgba(state, size);
+    // Swap R and B channels in place (RGBA -> BGRA) without allocating a second pixel buffer.
+    for px in bgra.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
     }
 
-    // SAFETY: Passing `None` creates a screen-compatible memory DC.
-    let mem_dc = OwnedMemoryDc(unsafe { CreateCompatibleDC(None) });
-    if mem_dc.0.is_invalid() {
-        return Err(UiError::Windows {
-            context: "CreateCompatibleDC",
-            source: windows::core::Error::from_thread(),
-        });
-    }
-
+    let mem_dc = OwnedMemoryDc::create_screen_compatible()?;
     let color_bmp =
         create_top_down_dib_section(mem_dc.0, size, size, &bgra, "CreateDIBSection(tray_icon)")?;
 
-    // SAFETY: Creates a valid 1bpp monochrome mask bitmap of matching dimensions.
-    let mask_bmp = OwnedBitmap(unsafe { CreateBitmap(size as i32, size as i32, 1, 1, None) });
+    // Windows 1bpp bitmaps require WORD-aligned (2-byte) scanlines; zeroing the AND mask avoids
+    // uninitialized GDI memory when alpha comes from the 32bpp color DIB.
+    let mask_stride = (size as usize).div_ceil(16) * 2;
+    let mask_bits = vec![0_u8; mask_stride * (size as usize)];
+    // SAFETY: `mask_bits` holds `mask_stride * size` zeroed bytes for a `size x size` 1bpp bitmap.
+    let mask_bmp = OwnedBitmap(unsafe {
+        CreateBitmap(
+            size as i32,
+            size as i32,
+            1,
+            1,
+            Some(mask_bits.as_ptr().cast()),
+        )
+    });
     if mask_bmp.0.is_invalid() {
         return Err(UiError::Windows {
             context: "CreateBitmap(tray_icon_mask)",
@@ -280,7 +290,6 @@ fn rgba_to_premultiplied_bgra(rgba: &[u8]) -> Vec<u8> {
 
 /// Renders all five tray icon states (`Idle`, `Monitoring`, `Listening`, `Transcribing`, `Error`)
 /// side-by-side into a deterministic PNG for visual and pixel-baseline verification.
-#[allow(clippy::cast_precision_loss)]
 pub fn render_tray_states_strip_png() -> Result<Vec<u8>, UiError> {
     const STRIP_W: u32 = 560;
     const STRIP_H: u32 = 112;
@@ -290,33 +299,8 @@ pub fn render_tray_states_strip_png() -> Result<Vec<u8>, UiError> {
     let (wic_factory, wic_bitmap, render_target) =
         create_software_render_target(STRIP_W, STRIP_H, 96.0)?;
 
-    // SAFETY: `DWriteCreateFactory` initializes a shared DirectWrite factory.
-    let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
-        .map_err(win_err("DWriteCreateFactory"))?;
-
-    // SAFETY: `dwrite` is valid and font/locale are null-terminated UTF-16.
-    let label_fmt = unsafe {
-        dwrite.CreateTextFormat(
-            w!("Segoe UI"),
-            None,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            13.0,
-            w!("en-US"),
-        )
-    }
-    .map_err(win_err("IDWriteFactory::CreateTextFormat(tray_strip)"))?;
-
-    // SAFETY: `label_fmt` is a valid `IDWriteTextFormat`.
-    unsafe {
-        label_fmt
-            .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)
-            .map_err(win_err("SetTextAlignment"))?;
-        label_fmt
-            .SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)
-            .map_err(win_err("SetParagraphAlignment"))?;
-    }
+    let dwrite = create_dwrite_factory()?;
+    let label_fmt = create_centered_semibold_text_format(&dwrite, 13.0)?;
 
     draw_tray_states_strip(&render_target, &label_fmt, STRIP_W, STRIP_H, ICON_PX)?;
     encode_wic_bitmap_as_png(&wic_factory, &wic_bitmap, STRIP_W, STRIP_H)
@@ -325,7 +309,7 @@ pub fn render_tray_states_strip_png() -> Result<Vec<u8>, UiError> {
 #[allow(clippy::cast_precision_loss)]
 fn draw_tray_states_strip(
     render_target: &ID2D1RenderTarget,
-    label_fmt: &windows::Win32::Graphics::DirectWrite::IDWriteTextFormat,
+    label_fmt: &IDWriteTextFormat,
     width: u32,
     height: u32,
     icon_px: u32,
@@ -355,15 +339,9 @@ fn draw_tray_states_strip(
         a: 0.0,
     };
 
-    // SAFETY: `render_target` is valid and all color structs contain finite floats.
-    let bg_brush = unsafe { render_target.CreateSolidColorBrush(&raw const card_bg, None) }
-        .map_err(win_err("CreateSolidColorBrush(strip_bg)"))?;
-    // SAFETY: `render_target` is valid.
-    let border_brush = unsafe { render_target.CreateSolidColorBrush(&raw const card_border, None) }
-        .map_err(win_err("CreateSolidColorBrush(strip_border)"))?;
-    // SAFETY: `render_target` is valid.
-    let text_brush = unsafe { render_target.CreateSolidColorBrush(&raw const text_color, None) }
-        .map_err(win_err("CreateSolidColorBrush(strip_text)"))?;
+    let bg_brush = create_solid_brush(render_target, card_bg, "strip_bg")?;
+    let border_brush = create_solid_brush(render_target, card_border, "strip_border")?;
+    let text_brush = create_solid_brush(render_target, text_color, "strip_text")?;
 
     let bmp_props = D2D1_BITMAP_PROPERTIES {
         pixelFormat: D2D1_PIXEL_FORMAT {
@@ -373,7 +351,7 @@ fn draw_tray_states_strip(
         dpiX: 96.0,
         dpiY: 96.0,
     };
-    let icon_size = windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
+    let icon_size = D2D_SIZE_U {
         width: icon_px,
         height: icon_px,
     };
@@ -485,18 +463,23 @@ struct TrayWindowContext {
     state: TrayState,
     mode: ListeningMode,
     tooltip: String,
-    icon: OwnedIcon,
+    icons: [OwnedIcon; 5],
     taskbar_created_msg: u32,
     show_settings_msg: u32,
     event_tx: Sender<UiEvent>,
-    on_command_wakeup: Option<Box<dyn FnMut()>>,
+}
+
+impl TrayWindowContext {
+    fn current_icon_handle(&self) -> HICON {
+        self.icons[tray_state_index(self.state)].handle()
+    }
 }
 
 /// Live Win32 system tray icon host backed by a hidden top-level window (receiving
 /// `WM_POWERBROADCAST` sleep/wake events and `TaskbarCreated` Explorer restart broadcasts).
 pub struct Win32TrayHost {
     hwnd: HWND,
-    context: Box<TrayWindowContext>,
+    context: Rc<RefCell<TrayWindowContext>>,
 }
 
 impl Win32TrayHost {
@@ -535,29 +518,32 @@ impl Win32TrayHost {
         }
         .map_err(win_err("CreateWindowExW(AudexTrayHostWindowClass)"))?;
 
+        let mut guard = PendingWindowGuard::new(hwnd);
+
         // SAFETY: `"TaskbarCreated"` and `"Audex.ShowSettings"` are null-terminated UTF-16 strings.
         let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
         let show_settings_msg = unsafe { RegisterWindowMessageW(w!("Audex.ShowSettings")) };
-        let initial_icon = OwnedIcon::from_raw(create_tray_hicon(initial_state)?);
+        let icons = [
+            OwnedIcon::from_raw(create_tray_hicon(TrayState::Idle)?),
+            OwnedIcon::from_raw(create_tray_hicon(TrayState::Monitoring)?),
+            OwnedIcon::from_raw(create_tray_hicon(TrayState::Listening)?),
+            OwnedIcon::from_raw(create_tray_hicon(TrayState::Transcribing)?),
+            OwnedIcon::from_raw(create_tray_hicon(TrayState::Error)?),
+        ];
         let tooltip = initial_tooltip.into();
 
-        let mut context = Box::new(TrayWindowContext {
+        let context = Rc::new(RefCell::new(TrayWindowContext {
             state: initial_state,
             mode: initial_mode,
             tooltip,
-            icon: initial_icon,
+            icons,
             taskbar_created_msg,
             show_settings_msg,
             event_tx,
-            on_command_wakeup: None,
-        });
+        }));
 
-        let ctx_ptr = std::ptr::from_mut(&mut *context) as isize;
-        // SAFETY: `hwnd` is a freshly created window owned by `Self`; `Drop` clears `GWLP_USERDATA`
-        // and destroys `hwnd` before `context` is dropped.
-        unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr);
-        }
+        let hwnd = guard.disarm();
+        attach_window_context(hwnd, &context);
 
         let host = Self { hwnd, context };
         host.register_notify_icon()?;
@@ -569,9 +555,9 @@ impl Win32TrayHost {
         self.hwnd
     }
 
-    /// Registers a callback invoked on the UI thread whenever `WM_AUDEX_COMMAND` is received.
-    pub fn set_command_wakeup_handler(&mut self, handler: Box<dyn FnMut()>) {
-        self.context.on_command_wakeup = Some(handler);
+    /// Updates the active listening mode reflected in the tray right-click context menu.
+    pub fn set_mode(&mut self, mode: ListeningMode) {
+        self.context.borrow_mut().mode = mode;
     }
 
     /// Updates the system tray icon state, active listening mode, and tooltip text.
@@ -581,18 +567,21 @@ impl Win32TrayHost {
         mode: ListeningMode,
         tooltip: &str,
     ) -> Result<(), UiError> {
-        let new_icon = OwnedIcon::from_raw(create_tray_hicon(state)?);
-        self.context.state = state;
-        self.context.mode = mode;
-        tooltip.clone_into(&mut self.context.tooltip);
-        self.context.icon = new_icon;
+        let (icon_handle, tooltip_copy) = {
+            let mut ctx = self.context.borrow_mut();
+            ctx.state = state;
+            ctx.mode = mode;
+            tooltip.clone_into(&mut ctx.tooltip);
+            (ctx.current_icon_handle(), ctx.tooltip.clone())
+        };
 
-        let mut data = self.base_notify_data();
+        let mut data = base_notify_data(self.hwnd);
         data.uFlags = NIF_ICON | NIF_TIP;
-        data.hIcon = self.context.icon.handle();
-        copy_wide_fixed(&mut data.szTip, &self.context.tooltip);
+        data.hIcon = icon_handle;
+        copy_wide_fixed(&mut data.szTip, &tooltip_copy);
 
-        // SAFETY: `data` has valid `cbSize`, `hWnd`, `uID`, `hIcon`, and null-terminated `szTip`.
+        // SAFETY: `data` has valid `cbSize`, `hWnd`, `uID`, `hIcon`, and null-terminated `szTip`;
+        // no `RefCell` borrow is held across this Win32 call.
         if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const data) }.as_bool() {
             // If Explorer restarted and removed our icon before `TaskbarCreated`, re-add it.
             self.register_notify_icon()?;
@@ -602,7 +591,7 @@ impl Win32TrayHost {
 
     /// Fires a non-blocking Windows tray balloon/toast notification (`NIF_INFO`).
     pub fn show_notification(&mut self, notification: &TrayNotification) -> Result<(), UiError> {
-        let mut data = self.base_notify_data();
+        let mut data = base_notify_data(self.hwnd);
         data.uFlags = NIF_INFO;
         data.dwInfoFlags = match notification.level {
             NotificationLevel::Info => NIIF_INFO,
@@ -622,48 +611,49 @@ impl Win32TrayHost {
         Ok(())
     }
 
-    fn base_notify_data(&self) -> NOTIFYICONDATAW {
-        NOTIFYICONDATAW {
-            cbSize: u32::try_from(size_of::<NOTIFYICONDATAW>()).unwrap_or(0),
-            hWnd: self.hwnd,
-            uID: TRAY_ICON_UID,
-            Anonymous: NOTIFYICONDATAW_0 { uVersion: 0 },
-            ..NOTIFYICONDATAW::default()
-        }
-    }
-
     fn register_notify_icon(&self) -> Result<(), UiError> {
-        let mut data = self.base_notify_data();
-        data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        data.uCallbackMessage = WM_AUDEX_TRAY;
-        data.hIcon = self.context.icon.handle();
-        copy_wide_fixed(&mut data.szTip, &self.context.tooltip);
-
-        // SAFETY: `data` has valid `cbSize`, `hWnd`, `uCallbackMessage`, `hIcon`, and `szTip`.
-        if !unsafe { Shell_NotifyIconW(NIM_ADD, &raw const data) }.as_bool() {
-            return Err(UiError::Windows {
-                context: "Shell_NotifyIconW(NIM_ADD)",
-                source: windows::core::Error::from_thread(),
-            });
-        }
-        Ok(())
+        let (icon_handle, tooltip_copy) = {
+            let ctx = self.context.borrow();
+            (ctx.current_icon_handle(), ctx.tooltip.clone())
+        };
+        add_notify_icon(self.hwnd, icon_handle, &tooltip_copy)
     }
 }
 
 impl Drop for Win32TrayHost {
     fn drop(&mut self) {
-        let data = self.base_notify_data();
+        let data = base_notify_data(self.hwnd);
         // SAFETY: Removes our registered icon cleanly from the Windows notification area.
         let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &raw const data) };
-        if !self.hwnd.is_invalid() {
-            // SAFETY: Detach `GWLP_USERDATA` before destroying `self.hwnd` so no message during
-            // `WM_DESTROY` can dereference `self.context` after drop.
-            unsafe {
-                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
-                let _ = DestroyWindow(self.hwnd);
-            }
-        }
+        detach_userdata_and_destroy::<TrayWindowContext>(self.hwnd);
     }
+}
+
+fn base_notify_data(hwnd: HWND) -> NOTIFYICONDATAW {
+    NOTIFYICONDATAW {
+        cbSize: u32::try_from(size_of::<NOTIFYICONDATAW>()).unwrap_or(0),
+        hWnd: hwnd,
+        uID: TRAY_ICON_UID,
+        Anonymous: NOTIFYICONDATAW_0 { uVersion: 0 },
+        ..NOTIFYICONDATAW::default()
+    }
+}
+
+fn add_notify_icon(hwnd: HWND, icon: HICON, tooltip: &str) -> Result<(), UiError> {
+    let mut data = base_notify_data(hwnd);
+    data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    data.uCallbackMessage = WM_AUDEX_TRAY;
+    data.hIcon = icon;
+    copy_wide_fixed(&mut data.szTip, tooltip);
+
+    // SAFETY: `data` has valid `cbSize`, `hWnd`, `uCallbackMessage`, `hIcon`, and `szTip`.
+    if !unsafe { Shell_NotifyIconW(NIM_ADD, &raw const data) }.as_bool() {
+        return Err(UiError::Windows {
+            context: "Shell_NotifyIconW(NIM_ADD)",
+            source: windows::core::Error::from_thread(),
+        });
+    }
+    Ok(())
 }
 
 fn emit_non_blocking(tx: &Sender<UiEvent>, event: UiEvent) {
@@ -672,7 +662,7 @@ fn emit_non_blocking(tx: &Sender<UiEvent>, event: UiEvent) {
     }
 }
 
-fn show_tray_context_menu(hwnd: HWND, ctx: &TrayWindowContext) {
+fn show_tray_context_menu(hwnd: HWND, state: TrayState, mode: ListeningMode) {
     // SAFETY: `CreatePopupMenu` creates a new empty Win32 popup menu.
     let Ok(menu_handle) = (unsafe { CreatePopupMenu() }) else {
         warn!("CreatePopupMenu failed for tray context menu");
@@ -680,15 +670,15 @@ fn show_tray_context_menu(hwnd: HWND, ctx: &TrayWindowContext) {
     };
     let menu = OwnedMenu(menu_handle);
 
-    let header = to_wide_null(&format_tray_menu_status_header(ctx.state, ctx.mode));
-    let toggle = to_wide_null(format_toggle_listening_label(ctx.state));
+    let header = to_wide_null(&format_tray_menu_status_header(state, mode));
+    let toggle = to_wide_null(format_toggle_listening_label(state));
     let mode_auto = to_wide_null("Auto-listen (Voice-activated)");
     let mode_always = to_wide_null("Always-on");
     let open_settings = to_wide_null("Open Settings...");
     let open_folder = to_wide_null("Open Output Folder");
     let exit_label = to_wide_null("Exit");
 
-    let active_radio = match ctx.mode {
+    let active_radio = match mode {
         ListeningMode::VoiceActivated => u32::try_from(IDM_MODE_AUTO).unwrap_or(0),
         ListeningMode::AlwaysOn => u32::try_from(IDM_MODE_ALWAYS_ON).unwrap_or(0),
     };
@@ -743,8 +733,9 @@ fn show_tray_context_menu(hwnd: HWND, ctx: &TrayWindowContext) {
     let mut cursor = POINT::default();
     // SAFETY: `cursor` is a valid writable `POINT`.
     let _ = unsafe { GetCursorPos(&raw mut cursor) };
-    // Per Win32 documentation, call `SetForegroundWindow` before `TrackPopupMenu` so clicking
-    // outside the menu dismisses it immediately.
+    // Per Windows KB135788, call `SetForegroundWindow` before `TrackPopupMenu` and post `WM_NULL`
+    // immediately after so clicking outside the menu dismisses it reliably. No `RefCell` borrow is
+    // held while `TrackPopupMenu` runs its modal message loop.
     // SAFETY: `hwnd` and `menu.0` are valid handles on the UI thread.
     unsafe {
         let _ = SetForegroundWindow(hwnd);
@@ -757,41 +748,34 @@ fn show_tray_context_menu(hwnd: HWND, ctx: &TrayWindowContext) {
             hwnd,
             None,
         );
+        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
     }
 }
 
-fn readd_tray_icon_after_taskbar_restart(hwnd: HWND, ctx: &TrayWindowContext) {
-    let mut data = NOTIFYICONDATAW {
-        cbSize: u32::try_from(size_of::<NOTIFYICONDATAW>()).unwrap_or(0),
-        hWnd: hwnd,
-        uID: TRAY_ICON_UID,
-        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-        uCallbackMessage: WM_AUDEX_TRAY,
-        hIcon: ctx.icon.handle(),
-        ..NOTIFYICONDATAW::default()
-    };
-    copy_wide_fixed(&mut data.szTip, &ctx.tooltip);
-    // SAFETY: `data` is initialized with valid handles and null-terminated `szTip`.
-    let _ = unsafe { Shell_NotifyIconW(NIM_ADD, &raw const data) };
-}
-
-fn handle_tray_menu_command(cmd_id: usize, ctx: &TrayWindowContext) -> bool {
+fn handle_tray_menu_command(cmd_id: usize, event_tx: &Sender<UiEvent>) -> bool {
     let event = match cmd_id {
         IDM_TOGGLE_LISTENING => UiEvent::ToggleListening,
         IDM_MODE_AUTO => UiEvent::SetMode(ListeningMode::VoiceActivated),
         IDM_MODE_ALWAYS_ON => UiEvent::SetMode(ListeningMode::AlwaysOn),
         IDM_OPEN_SETTINGS => UiEvent::OpenSettings,
-        IDM_OPEN_OUTPUT_FOLDER => UiEvent::OpenOutputFolder,
+        IDM_OPEN_OUTPUT_FOLDER => UiEvent::OpenOutputFolder(None),
         IDM_EXIT => UiEvent::ExitRequested,
         _ => return false,
     };
-    emit_non_blocking(&ctx.event_tx, event);
+    emit_non_blocking(event_tx, event);
     true
 }
 
 fn register_tray_class(hinstance: HINSTANCE) -> Result<(), UiError> {
     static REGISTERED: OnceLock<Result<(), String>> = OnceLock::new();
-    register_window_class_once(&REGISTERED, TRAY_CLASS_NAME, hinstance, Some(tray_wnd_proc))
+    register_window_class_once(
+        &REGISTERED,
+        TRAY_CLASS_NAME,
+        hinstance,
+        Some(tray_wnd_proc),
+        HCURSOR::default(),
+        HBRUSH::default(),
+    )
 }
 
 unsafe extern "system" fn tray_wnd_proc(
@@ -800,44 +784,68 @@ unsafe extern "system" fn tray_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // SAFETY: `GWLP_USERDATA` holds either `0` or a valid pointer to `TrayWindowContext` owned by
-    // `Win32TrayHost` on this same UI thread.
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut TrayWindowContext;
-    if ptr.is_null() {
-        // SAFETY: Standard fallback for messages arriving before context attachment or after drop.
+    if msg == WM_NCDESTROY {
+        reclaim_window_context::<TrayWindowContext>(hwnd);
+        // SAFETY: Standard default teardown after reclaiming `GWLP_USERDATA`.
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    // SAFETY: Pointer is non-null, properly aligned, and exclusively accessed on the UI thread.
-    let ctx = unsafe { &mut *ptr };
 
-    if ctx.taskbar_created_msg != 0 && msg == ctx.taskbar_created_msg {
-        readd_tray_icon_after_taskbar_restart(hwnd, ctx);
+    let Some(ctx_rc) = clone_window_context::<TrayWindowContext>(hwnd) else {
+        // SAFETY: Standard fallback for messages arriving before context attachment or after drop.
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    };
+
+    // Copy lightweight metadata inside a strictly scoped borrow and release it before any Win32
+    // call (especially modal `TrackPopupMenu` or `DefWindowProcW`).
+    let (taskbar_created_msg, show_settings_msg, event_tx) = {
+        let Ok(ctx) = ctx_rc.try_borrow() else {
+            // SAFETY: Re-entrant call while borrowed; delegate safely to default proc.
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        };
+        (
+            ctx.taskbar_created_msg,
+            ctx.show_settings_msg,
+            ctx.event_tx.clone(),
+        )
+    };
+
+    if taskbar_created_msg != 0 && msg == taskbar_created_msg {
+        let icon_and_tip = ctx_rc
+            .try_borrow()
+            .ok()
+            .map(|ctx| (ctx.current_icon_handle(), ctx.tooltip.clone()));
+        if let Some((icon_handle, tooltip)) = icon_and_tip
+            && let Err(err) = add_notify_icon(hwnd, icon_handle, &tooltip)
+        {
+            warn!(
+                error = %err,
+                "failed to re-register system tray icon after Explorer restart"
+            );
+        }
         return LRESULT(0);
     }
-    if ctx.show_settings_msg != 0 && msg == ctx.show_settings_msg {
-        emit_non_blocking(&ctx.event_tx, UiEvent::OpenSettings);
+    if show_settings_msg != 0 && msg == show_settings_msg {
+        emit_non_blocking(&event_tx, UiEvent::OpenSettings);
         return LRESULT(0);
     }
 
     match msg {
-        WM_AUDEX_COMMAND => {
-            if let Some(ref mut handler) = ctx.on_command_wakeup {
-                handler();
-            }
-            LRESULT(0)
-        }
+        WM_AUDEX_COMMAND => LRESULT(0),
         WM_AUDEX_TRAY => {
             let mouse_msg = u32::try_from(lparam.0 & 0xFFFF).unwrap_or(0);
             if mouse_msg == WM_RBUTTONUP || mouse_msg == WM_CONTEXTMENU {
-                show_tray_context_menu(hwnd, ctx);
+                let menu_state = ctx_rc.try_borrow().ok().map(|ctx| (ctx.state, ctx.mode));
+                if let Some((state, mode)) = menu_state {
+                    show_tray_context_menu(hwnd, state, mode);
+                }
             } else if mouse_msg == WM_LBUTTONDBLCLK {
-                emit_non_blocking(&ctx.event_tx, UiEvent::OpenSettings);
+                emit_non_blocking(&event_tx, UiEvent::OpenSettings);
             }
             LRESULT(0)
         }
         WM_COMMAND => {
             let cmd_id = wparam.0 & 0xFFFF;
-            if handle_tray_menu_command(cmd_id, ctx) {
+            if handle_tray_menu_command(cmd_id, &event_tx) {
                 return LRESULT(0);
             }
             // SAFETY: Delegate unhandled `WM_COMMAND` to `DefWindowProcW`.
@@ -846,9 +854,11 @@ unsafe extern "system" fn tray_wnd_proc(
         WM_POWERBROADCAST => {
             let power_event = u32::try_from(wparam.0).unwrap_or(0);
             if power_event == PBT_APMSUSPEND {
-                emit_non_blocking(&ctx.event_tx, UiEvent::SystemSuspended);
-            } else if power_event == PBT_APMRESUMEAUTOMATIC || power_event == PBT_APMRESUMESUSPEND {
-                emit_non_blocking(&ctx.event_tx, UiEvent::SystemResumed);
+                emit_non_blocking(&event_tx, UiEvent::SystemSuspended);
+            } else if power_event == PBT_APMRESUMEAUTOMATIC {
+                // Handle `PBT_APMRESUMEAUTOMATIC` only (Windows always fires it on every resume;
+                // also handling `PBT_APMRESUMESUSPEND` would emit duplicate events on interactive wake).
+                emit_non_blocking(&event_tx, UiEvent::SystemResumed);
             }
             LRESULT(1)
         }
