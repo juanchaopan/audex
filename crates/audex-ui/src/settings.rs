@@ -2621,4 +2621,167 @@ mod tests {
         assert_eq!(dbfs_to_meter_percent(6.0), 100);
         assert_eq!(dbfs_to_meter_percent(f32::NAN), 0);
     }
+
+    fn catalog_index(profile_id: &str) -> usize {
+        default_catalog()
+            .iter()
+            .position(|spec| spec.id == profile_id)
+            .expect("profile exists in default catalog")
+    }
+
+    #[test]
+    fn active_asr_row_always_shows_active_and_real_install_status() {
+        let cases = [
+            (ModelInstallStatus::Installed, "[Active \u{00b7} Installed]"),
+            (
+                ModelInstallStatus::NotInstalled,
+                "[Active \u{00b7} Not installed]",
+            ),
+            (
+                ModelInstallStatus::Downloading {
+                    bytes_downloaded: 45,
+                    total_bytes: 100,
+                },
+                "[Active \u{00b7} Downloading (45%)]",
+            ),
+            (
+                ModelInstallStatus::Error("TLS handshake failed".to_owned()),
+                "[Active \u{00b7} Error: TLS handshake failed]",
+            ),
+        ];
+
+        for (status, expected_tag) in cases {
+            let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
+            form.model_statuses
+                .insert(form.active_model_profile.clone(), status);
+            let rows = form.catalog_rows();
+            let active_row = rows
+                .iter()
+                .find(|row| row.is_active)
+                .expect("default catalog includes active ASR profile");
+            let line = active_row.format_list_line();
+            assert!(
+                line.ends_with(expected_tag),
+                "expected active row line to end with '{expected_tag}', got '{line}'"
+            );
+        }
+    }
+
+    #[test]
+    fn installed_non_asr_rows_display_auto_used_badge() {
+        let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
+        let non_asr_ids = [
+            "silero-vad-v6.3",
+            "remote-diarization-pack",
+            "overlap-convtasnet",
+        ];
+        for id in non_asr_ids {
+            form.model_statuses
+                .insert(id.to_owned(), ModelInstallStatus::Installed);
+        }
+
+        let rows = form.catalog_rows();
+        for id in non_asr_ids {
+            let row = rows
+                .iter()
+                .find(|r| r.id == id)
+                .expect("non-ASR entry exists in catalog");
+            assert_ne!(row.kind, ModelKind::Asr);
+            let line = row.format_list_line();
+            assert!(
+                line.ends_with("[Installed \u{00b7} Auto-used]"),
+                "expected installed non-ASR row '{id}' to end with '[Installed · Auto-used]', got '{line}'"
+            );
+        }
+
+        // Non-installed states on non-ASR entries must keep their regular status label.
+        form.model_statuses.insert(
+            "silero-vad-v6.3".to_owned(),
+            ModelInstallStatus::NotInstalled,
+        );
+        form.model_statuses.insert(
+            "remote-diarization-pack".to_owned(),
+            ModelInstallStatus::Downloading {
+                bytes_downloaded: 30,
+                total_bytes: 100,
+            },
+        );
+        form.model_statuses.insert(
+            "overlap-convtasnet".to_owned(),
+            ModelInstallStatus::Error("network reset".to_owned()),
+        );
+        let rows = form.catalog_rows();
+        assert!(
+            rows[catalog_index("silero-vad-v6.3")]
+                .format_list_line()
+                .ends_with("[Not installed]")
+        );
+        assert!(
+            rows[catalog_index("remote-diarization-pack")]
+                .format_list_line()
+                .ends_with("[Downloading (30%)]")
+        );
+        assert!(
+            rows[catalog_index("overlap-convtasnet")]
+                .format_list_line()
+                .ends_with("[Error: network reset]")
+        );
+    }
+
+    #[test]
+    fn set_active_enabled_only_for_installed_non_active_asr_profile() {
+        let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
+        let active_asr_id = form.active_model_profile.clone();
+        let other_asr_id = "parakeet-tdt-0.6b-v3-int8";
+        let active_idx = catalog_index(&active_asr_id);
+        let other_idx = catalog_index(other_asr_id);
+
+        // Uninstalled non-active ASR -> disabled.
+        form.selected_catalog_index = other_idx;
+        assert!(!form.models_selection_view().can_set_active);
+
+        // Downloading non-active ASR -> disabled.
+        form.model_statuses.insert(
+            other_asr_id.to_owned(),
+            ModelInstallStatus::Downloading {
+                bytes_downloaded: 50,
+                total_bytes: 100,
+            },
+        );
+        assert!(!form.models_selection_view().can_set_active);
+
+        // Errored non-active ASR -> disabled.
+        form.model_statuses.insert(
+            other_asr_id.to_owned(),
+            ModelInstallStatus::Error("download failed".to_owned()),
+        );
+        assert!(!form.models_selection_view().can_set_active);
+
+        // Already-active installed ASR -> disabled.
+        form.model_statuses
+            .insert(active_asr_id, ModelInstallStatus::Installed);
+        form.selected_catalog_index = active_idx;
+        assert!(!form.models_selection_view().can_set_active);
+
+        // Installed non-ASR entries -> disabled.
+        for non_asr_id in [
+            "silero-vad-v6.3",
+            "remote-diarization-pack",
+            "overlap-convtasnet",
+        ] {
+            form.model_statuses
+                .insert(non_asr_id.to_owned(), ModelInstallStatus::Installed);
+            form.selected_catalog_index = catalog_index(non_asr_id);
+            assert!(
+                !form.models_selection_view().can_set_active,
+                "Set Active must be disabled for non-ASR entry '{non_asr_id}'"
+            );
+        }
+
+        // Installed non-active ASR -> enabled.
+        form.model_statuses
+            .insert(other_asr_id.to_owned(), ModelInstallStatus::Installed);
+        form.selected_catalog_index = other_idx;
+        assert!(form.models_selection_view().can_set_active);
+    }
 }

@@ -4,12 +4,16 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 
+use audex_core::config::AppConfig;
 use audex_core::ports::{OverlayPresenter, SpeakerLabel, SubtitleLine, SubtitleSnapshot};
 use audex_ui::{
-    ALL_TRAY_STATES, OwnedIcon, PNG_MAGIC, UiError, WarpOverlayPresenter, create_tray_hicon,
-    decode_png_rgba, render_subtitle_snapshot_png, render_subtitle_surface_png,
-    render_tray_icon_rgba, render_tray_states_strip_png,
+    ALL_TRAY_STATES, OwnedIcon, PNG_MAGIC, UiError, UiEvent, WarpOverlayPresenter,
+    Win32SettingsWindow, create_tray_hicon, decode_png_rgba, render_subtitle_snapshot_png,
+    render_subtitle_surface_png, render_tray_icon_rgba, render_tray_states_strip_png,
 };
+use crossbeam_channel::bounded;
+use windows::Win32::Foundation::WPARAM;
+use windows::Win32::UI::WindowsAndMessaging::{ICON_BIG, ICON_SMALL, SendMessageW, WM_GETICON};
 
 const BANNER_TEXT: &str = "Audex \u{2014} Ready";
 const BANNER_WIDTH: u32 = 480;
@@ -270,4 +274,45 @@ fn warp_rendering_is_deterministic_and_validates_dimensions() {
         Err(UiError::Windows { .. })
     ));
     assert!(matches!(decode_png_rgba(b""), Err(UiError::StreamOverflow)));
+}
+
+#[test]
+fn settings_window_attaches_audex_big_and_small_icons() {
+    let (event_tx, _event_rx) = bounded::<UiEvent>(8);
+    let settings = Win32SettingsWindow::create(
+        &AppConfig::default(),
+        PathBuf::from(r"C:\Users\Alex\Documents\Audex Transcripts"),
+        event_tx,
+    )
+    .expect("create hidden Win32SettingsWindow");
+
+    // SAFETY: `settings.hwnd()` is a valid top-level window handle on the current thread;
+    // `WM_GETICON` returns the attached `HICON` handle as an `LRESULT` (0 when unset).
+    let icon_big = unsafe {
+        SendMessageW(
+            settings.hwnd(),
+            WM_GETICON,
+            Some(WPARAM(ICON_BIG as usize)),
+            None,
+        )
+    };
+    // SAFETY: `settings.hwnd()` is a valid top-level window handle on the current thread;
+    // `WM_GETICON` returns the attached small `HICON` handle as an `LRESULT` (0 when unset).
+    let icon_small = unsafe {
+        SendMessageW(
+            settings.hwnd(),
+            WM_GETICON,
+            Some(WPARAM(ICON_SMALL as usize)),
+            None,
+        )
+    };
+
+    assert_ne!(
+        icon_big.0, 0,
+        "Settings window must attach a valid ICON_BIG Audex icon"
+    );
+    assert_ne!(
+        icon_small.0, 0,
+        "Settings window must attach a valid ICON_SMALL Audex icon"
+    );
 }
