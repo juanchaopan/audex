@@ -1,13 +1,15 @@
-//! Migration tests covering sequential order, previous -> new upgrades,
-//! state persistence, and checksum tamper detection.
+//! Migration tests covering sequential order, real V1 -> V2 upgrades,
+//! state persistence, V1 checksum immutability, and checksum tamper detection.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use audex_core::config::{AppConfig, CONFIG_FILE_NAME, ListeningMode};
+use audex_core::catalog::ExecutionProvider;
+use audex_core::config::{AppConfig, AppConfigV1, CONFIG_FILE_NAME, ListeningMode, ModelTier};
 use audex_core::migrations::{
     Migration, MigrationError, MigrationRunner, SCHEMA_STATE_FILE_NAME, load_schema_state,
 };
+use rstest::rstest;
 
 fn v1_apply(config_dir: &Path) -> Result<(), MigrationError> {
     let log_path = config_dir.join("order.log");
@@ -34,8 +36,8 @@ fn v2_apply(config_dir: &Path) -> Result<(), MigrationError> {
         path: log_path,
         source,
     })?;
-    // Verify raw previous-version file is readable before upgrading.
-    let cfg = AppConfig::load_from_file(&config_dir.join(CONFIG_FILE_NAME))?;
+    // Verify raw previous-version V1 file is readable before upgrading.
+    let cfg = AppConfigV1::load_from_file(&config_dir.join(CONFIG_FILE_NAME))?;
     assert_eq!(cfg.listening_mode, ListeningMode::AlwaysOn);
     let marker_path = config_dir.join("v2_upgraded.flag");
     fs::write(&marker_path, "ok").map_err(|source| MigrationError::Io {
@@ -62,27 +64,99 @@ fn noop_migration(_: &Path) -> Result<(), MigrationError> {
 }
 
 #[test]
-fn default_v1_migration_creates_valid_config_and_is_idempotent() {
+fn default_v1_to_v2_migration_creates_valid_config_and_is_idempotent() {
     let dir = tempfile::tempdir().expect("tempdir");
     let runner = MigrationRunner::default();
 
     let first = runner.migrate_up(dir.path()).expect("first migrate_up");
-    assert_eq!(first.current_version, 1);
-    assert_eq!(first.newly_applied, vec![1]);
+    assert_eq!(first.current_version, 2);
+    assert_eq!(first.newly_applied, vec![1, 2]);
 
     let config =
         AppConfig::load_from_file(&dir.path().join(CONFIG_FILE_NAME)).expect("load config");
-    assert_eq!(config, AppConfig::default());
+    assert_eq!(config.version, 2);
+    assert_eq!(config.listening_mode, ListeningMode::VoiceActivated);
+    assert_eq!(config.output_dir, None);
+    // V1 initialized balanced tier; V2 maps balanced -> parakeet-tdt-0.6b-v3-int8.
+    assert_eq!(config.model_tier, ModelTier::Balanced);
+    assert_eq!(config.active_model_profile, "parakeet-tdt-0.6b-v3-int8");
+    assert_eq!(config.execution_provider, ExecutionProvider::Auto);
+    assert_eq!(config.subtitle_font_size, 18);
+    assert!(!config.launch_at_signin);
+    assert_eq!(config.session_silence_timeout_secs, 30);
+    assert_eq!(config.worker_idle_timeout_secs, 60);
+    assert!(config.enable_remote_diarization);
+    assert!(config.enable_overlap_separation);
 
     let state = load_schema_state(dir.path()).expect("load state");
-    assert_eq!(state.schema_version, 1);
-    assert_eq!(state.applied.len(), 1);
+    assert_eq!(state.schema_version, 2);
+    assert_eq!(state.applied.len(), 2);
     assert_eq!(state.applied[0].script_id, "0001_initial_config");
     assert_eq!(state.applied[0].checksum.len(), 64);
+    assert_eq!(state.applied[1].script_id, "0002_mvp_settings");
+    assert_eq!(state.applied[1].checksum.len(), 64);
+
+    // Ensure immutable V1 migration definition checksum matches the original release spec.
+    let v1_migration = &runner.migrations()[0];
+    assert_eq!(v1_migration.version, 1);
+    assert_eq!(v1_migration.name, "initial_config");
+    assert_eq!(v1_migration.script_id, "0001_initial_config");
+    assert_eq!(state.applied[0].checksum, v1_migration.checksum());
 
     let second = runner.migrate_up(dir.path()).expect("second migrate_up");
-    assert_eq!(second.current_version, 1);
+    assert_eq!(second.current_version, 2);
     assert_eq!(second.newly_applied, Vec::<u32>::new());
+}
+
+#[rstest]
+#[case("ultra_light", ModelTier::UltraLight, "streaming-bilingual-zh-en")]
+#[case("balanced", ModelTier::Balanced, "parakeet-tdt-0.6b-v3-int8")]
+#[case("high_accuracy", ModelTier::HighAccuracy, "whisper-base-fp32-gpu")]
+fn upgrades_preexisting_raw_v1_config_preserving_user_preferences(
+    #[case] raw_tier: &str,
+    #[case] expected_tier: ModelTier,
+    #[case] expected_profile: &str,
+) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let runner = MigrationRunner::default();
+
+    // Simulate an installation originally initialized at schema V1.
+    let at_v1 = runner.migrate_to(dir.path(), 1).expect("migrate_to v1");
+    assert_eq!(at_v1.current_version, 1);
+    assert_eq!(at_v1.newly_applied, vec![1]);
+
+    // Overwrite config.toml with realistic customized V1 user settings.
+    let raw_v1 = format!(
+        "version = 1\nlistening_mode = \"always_on\"\noutput_dir = \"C:/Users/demo/Meetings\"\nmodel_tier = \"{raw_tier}\"\n"
+    );
+    fs::write(dir.path().join(CONFIG_FILE_NAME), raw_v1).expect("write raw v1 config");
+
+    // Upgrade from V1 -> V2.
+    let upgraded = runner.migrate_up(dir.path()).expect("upgrade v1 -> v2");
+    assert_eq!(upgraded.current_version, 2);
+    assert_eq!(upgraded.newly_applied, vec![2]);
+
+    let cfg = AppConfig::load_from_file(&dir.path().join(CONFIG_FILE_NAME)).expect("load v2");
+    assert_eq!(cfg.version, 2);
+    assert_eq!(cfg.listening_mode, ListeningMode::AlwaysOn);
+    assert_eq!(
+        cfg.output_dir,
+        Some(PathBuf::from("C:/Users/demo/Meetings"))
+    );
+    assert_eq!(cfg.model_tier, expected_tier);
+    assert_eq!(cfg.active_model_profile, expected_profile);
+    assert_eq!(cfg.execution_provider, ExecutionProvider::Auto);
+    assert_eq!(cfg.subtitle_font_size, 18);
+    assert!(!cfg.launch_at_signin);
+    assert_eq!(cfg.session_silence_timeout_secs, 30);
+    assert_eq!(cfg.worker_idle_timeout_secs, 60);
+    assert!(cfg.enable_remote_diarization);
+    assert!(cfg.enable_overlap_separation);
+
+    // Idempotent re-run must not modify anything or re-apply migrations.
+    let rerun = runner.migrate_up(dir.path()).expect("idempotent rerun");
+    assert_eq!(rerun.current_version, 2);
+    assert_eq!(rerun.newly_applied, Vec::<u32>::new());
 }
 
 #[test]

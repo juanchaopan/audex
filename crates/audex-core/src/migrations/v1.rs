@@ -4,9 +4,11 @@ use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::Path;
 
-use crate::config::{AppConfig, CONFIG_FILE_NAME};
+use crate::config::{
+    AppConfig, AppConfigV1, CONFIG_FILE_NAME, CURRENT_CONFIG_VERSION, ConfigError,
+};
 
-use super::{Migration, MigrationError};
+use super::{Migration, MigrationError, probe_config_version};
 
 const SPEC: &str = "Create default config.toml (version = 1, listening_mode = voice_activated, model_tier = balanced) if absent, then validate config.toml.";
 
@@ -22,7 +24,7 @@ pub(super) fn migration() -> Migration {
 
 fn apply(config_dir: &Path) -> Result<(), MigrationError> {
     let config_path = config_dir.join(CONFIG_FILE_NAME);
-    let serialized = AppConfig::default().to_toml_string()?;
+    let serialized = AppConfigV1::default().to_toml_string()?;
 
     match OpenOptions::new()
         .write(true)
@@ -46,8 +48,24 @@ fn apply(config_dir: &Path) -> Result<(), MigrationError> {
             Ok(())
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            let _ = AppConfig::load_from_file(&config_path)?;
-            Ok(())
+            let raw = fs::read_to_string(&config_path).map_err(|source| MigrationError::Io {
+                path: config_path,
+                source,
+            })?;
+            match probe_config_version(&raw)? {
+                1 => {
+                    let _ = AppConfigV1::parse_toml(&raw)?;
+                    Ok(())
+                }
+                2 => {
+                    let _ = AppConfig::parse_toml(&raw)?;
+                    Ok(())
+                }
+                found => Err(MigrationError::Config(ConfigError::UnsupportedVersion {
+                    found,
+                    max_supported: CURRENT_CONFIG_VERSION,
+                })),
+            }
         }
         Err(source) => Err(MigrationError::Io {
             path: config_path,

@@ -20,7 +20,7 @@ fn cross_crate_pipeline_migrates_recognizes_renders_and_writes_transcript() {
     let report = MigrationRunner::default()
         .migrate_up(&config_dir)
         .expect("migrate_up");
-    assert_eq!(report.current_version, 1);
+    assert_eq!(report.current_version, 2);
 
     let _config =
         AppConfig::load_from_file(&config_dir.join(CONFIG_FILE_NAME)).expect("load config");
