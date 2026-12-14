@@ -8,6 +8,7 @@ use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -106,7 +107,7 @@ pub enum DownloadError {
     Manifest(#[from] CatalogError),
 }
 
-/// Configured synchronous HTTPS client using Windows native TLS (Schannel) and OS root certs.
+/// Configured synchronous HTTPS client using `rustls` (`ring`) and Windows OS root certificates.
 #[derive(Debug, Clone)]
 pub struct ModelDownloader {
     agent: Agent,
@@ -132,8 +133,12 @@ impl ModelDownloader {
     }
 
     fn build(connect_timeout: Duration, allow_insecure_http_for_tests: bool) -> Self {
+        // ADR 0013: intentionally uses `ring` to avoid CMake/NASM build prerequisites on Windows.
+        #[allow(deprecated)]
+        let crypto_provider = Arc::new(rustls::crypto::ring::default_provider());
         let tls = TlsConfig::builder()
-            .provider(TlsProvider::NativeTls)
+            .provider(TlsProvider::Rustls)
+            .unversioned_rustls_crypto_provider(crypto_provider)
             .root_certs(RootCerts::PlatformVerifier)
             .build();
         let config = Agent::config_builder()
