@@ -169,7 +169,7 @@ Audex is user-installed Windows desktop software with no server address, no clou
 
 | Component | Developer Machine (Windows x64) | CI (GitHub Actions `windows-2025`) |
 |---|---|---|
-| `audex` (desktop app) | Runs natively on Windows with the pinned Rust toolchain (`1.93.0`), connecting directly to real WASAPI audio devices and local GPU (NVIDIA CUDA / DirectML / CPU). | Runs natively on GitHub `windows-2025` runner with the pinned Rust toolchain; because hosted runners lack audio hardware and discrete GPUs, audio capture, inference, and Direct2D component rendering run with in-memory/CPU test doubles and WARP software rendering. |
+| `audex` (desktop app) | Runs natively on Windows with the pinned Rust toolchain (`1.100.1`), connecting directly to real WASAPI audio devices and local GPU (NVIDIA CUDA / DirectML / CPU). | Runs natively on GitHub `windows-2025` runner with the pinned Rust toolchain; because hosted runners lack audio hardware and discrete GPUs, audio capture, inference, and Direct2D component rendering run with in-memory/CPU test doubles and WARP software rendering. |
 
 ## Static Checks
 
