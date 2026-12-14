@@ -21,8 +21,15 @@ use audex_core::storage::is_windows_reserved_name;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tracing::{debug, warn};
-use ureq::Agent;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+use ureq::{Agent, Proxy};
+
+#[cfg(test)]
+use crate::proxy::{
+    EnvProxyConfig, WindowsProxySnapshot, resolve_from_windows_snapshot,
+    resolve_proxy_with_provider,
+};
+use crate::proxy::{ResolvedProxy, redact_proxy_credentials, resolve_proxy_for_url};
 
 /// Default TCP/TLS connection timeout for explicit user-initiated model downloads.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -64,9 +71,15 @@ pub enum DownloadError {
     /// User cancelled an in-progress download.
     #[error("Model download was cancelled.")]
     Cancelled,
-    /// Underlying HTTP/TLS transport or non-success HTTP status failure.
+    /// TLS handshake or Windows OS certificate trust failure.
+    #[error("Model download TLS error: {message}")]
+    Tls { message: String },
+    /// Proxy configuration, tunnel connection, or proxy authentication failure.
+    #[error("Model download proxy error: {message}")]
+    Proxy { message: String },
+    /// Underlying HTTP transport or non-success HTTP status failure.
     #[error("Model download HTTP error: {0}")]
-    Http(#[from] Box<ureq::Error>),
+    Http(String),
     /// Required expected SHA-256 digest was missing or malformed (fail closed).
     #[error("Missing or invalid expected SHA-256 checksum for '{file}'.")]
     MissingExpectedChecksum { file: String },
@@ -107,12 +120,24 @@ pub enum DownloadError {
     Manifest(#[from] CatalogError),
 }
 
+#[derive(Debug, Clone)]
+enum ProxyDiscoveryMode {
+    Auto,
+    #[cfg(test)]
+    Fixed {
+        env: EnvProxyConfig,
+        windows: Option<WindowsProxySnapshot>,
+    },
+}
+
 /// Configured synchronous HTTPS client using `rustls` (`ring`) and Windows OS root certificates.
 #[derive(Debug, Clone)]
 pub struct ModelDownloader {
     agent: Agent,
+    tls_config: TlsConfig,
     connect_timeout: Duration,
     allow_insecure_http_for_tests: bool,
+    proxy_mode: ProxyDiscoveryMode,
 }
 
 impl Default for ModelDownloader {
@@ -124,35 +149,93 @@ impl Default for ModelDownloader {
 impl ModelDownloader {
     /// Creates an idle HTTPS-only downloader client without opening any network connection.
     pub fn new(connect_timeout: Duration) -> Self {
-        Self::build(connect_timeout, false)
+        Self::build(connect_timeout, false, ProxyDiscoveryMode::Auto)
     }
 
     #[cfg(test)]
     pub(crate) fn new_for_loopback_http_tests(connect_timeout: Duration) -> Self {
-        Self::build(connect_timeout, true)
+        Self::build(
+            connect_timeout,
+            true,
+            ProxyDiscoveryMode::Fixed {
+                env: EnvProxyConfig::default(),
+                windows: None,
+            },
+        )
     }
 
-    fn build(connect_timeout: Duration, allow_insecure_http_for_tests: bool) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new_for_loopback_proxy_tests(
+        connect_timeout: Duration,
+        env: EnvProxyConfig,
+        windows: Option<WindowsProxySnapshot>,
+    ) -> Self {
+        Self::build(
+            connect_timeout,
+            true,
+            ProxyDiscoveryMode::Fixed { env, windows },
+        )
+    }
+
+    fn build(
+        connect_timeout: Duration,
+        allow_insecure_http_for_tests: bool,
+        proxy_mode: ProxyDiscoveryMode,
+    ) -> Self {
         // ADR 0013: intentionally uses `ring` to avoid CMake/NASM build prerequisites on Windows.
         #[allow(deprecated)]
         let crypto_provider = Arc::new(rustls::crypto::ring::default_provider());
-        let tls = TlsConfig::builder()
+        let tls_config = TlsConfig::builder()
             .provider(TlsProvider::Rustls)
             .unversioned_rustls_crypto_provider(crypto_provider)
             .root_certs(RootCerts::PlatformVerifier)
             .build();
+        let agent = Self::build_agent(
+            tls_config.clone(),
+            connect_timeout,
+            allow_insecure_http_for_tests,
+            None,
+        );
+        Self {
+            agent,
+            tls_config,
+            connect_timeout,
+            allow_insecure_http_for_tests,
+            proxy_mode,
+        }
+    }
+
+    fn build_agent(
+        tls_config: TlsConfig,
+        connect_timeout: Duration,
+        allow_insecure_http_for_tests: bool,
+        proxy: Option<Proxy>,
+    ) -> Agent {
         let config = Agent::config_builder()
-            .tls_config(tls)
+            .tls_config(tls_config)
             .https_only(!allow_insecure_http_for_tests)
+            .proxy(proxy)
             .timeout_connect(Some(connect_timeout))
             .timeout_recv_response(Some(connect_timeout))
             .timeout_per_read(Some(DEFAULT_READ_TIMEOUT))
             .build();
-        Self {
-            agent: Agent::new_with_config(config),
-            connect_timeout,
-            allow_insecure_http_for_tests,
-        }
+        Agent::new_with_config(config)
+    }
+
+    fn resolve_proxy_for_request(&self, url: &str) -> Result<Option<ResolvedProxy>, DownloadError> {
+        let resolved = match &self.proxy_mode {
+            ProxyDiscoveryMode::Auto => resolve_proxy_for_url(url),
+            #[cfg(test)]
+            ProxyDiscoveryMode::Fixed { env, windows } => {
+                resolve_proxy_with_provider(url, env, |target, _| match windows {
+                    Some(snapshot) => resolve_from_windows_snapshot(target, snapshot, |_, _| None),
+                    None => Ok(None),
+                })
+            }
+        };
+        resolved.map_err(|err| DownloadError::Proxy {
+            message: redact_proxy_credentials(&err.message),
+        })
     }
 
     /// Returns the configured connection timeout.
@@ -214,7 +297,35 @@ impl ModelDownloader {
             });
         }
 
-        let mut response = self.agent.get(url).call().map_err(Box::new)?;
+        let resolved_proxy = self.resolve_proxy_for_request(url)?;
+        let mut response = if let Some(proxy_info) = resolved_proxy {
+            let proxy = Proxy::new(proxy_info.raw_url()).map_err(|_| DownloadError::Proxy {
+                message: format!(
+                    "Invalid proxy URL '{}' (check HTTPS_PROXY/ALL_PROXY or Windows system proxy settings).",
+                    proxy_info.redacted_url()
+                ),
+            })?;
+            debug!(
+                proxy = %proxy_info.redacted_url(),
+                source = proxy_info.source().label(),
+                "routing model download through proxy"
+            );
+            let proxy_agent = Self::build_agent(
+                self.tls_config.clone(),
+                self.connect_timeout,
+                self.allow_insecure_http_for_tests,
+                Some(proxy),
+            );
+            proxy_agent
+                .get(url)
+                .call()
+                .map_err(|err| classify_ureq_error(err, Some(proxy_info.redacted_url())))?
+        } else {
+            self.agent
+                .get(url)
+                .call()
+                .map_err(|err| classify_ureq_error(err, None))?
+        };
         let total_bytes = response.body().content_length();
         let mut reader = response.body_mut().as_reader();
 
@@ -963,6 +1074,153 @@ fn encode_hex_lower(bytes: &[u8]) -> String {
     out
 }
 
+fn classify_ureq_error(err: ureq::Error, proxy_redacted: Option<&str>) -> DownloadError {
+    let via = proxy_redacted.map_or_else(String::new, |proxy| format!(" via proxy {proxy}"));
+
+    match err {
+        ureq::Error::Rustls(rustls_err) => format_rustls_error(&rustls_err, &via),
+        ureq::Error::Tls(reason) => DownloadError::Tls {
+            message: format!(
+                "TLS handshake failed{via} (check VPN, proxy, or Windows certificate trust settings; {}).",
+                redact_proxy_credentials(reason)
+            ),
+        },
+        ureq::Error::Pem(pem_err) => DownloadError::Tls {
+            message: format!(
+                "TLS certificate parsing failed{via} (check Windows certificate trust settings; {}).",
+                redact_proxy_credentials(&format!("{pem_err:?}"))
+            ),
+        },
+        ureq::Error::TlsRequired => DownloadError::Tls {
+            message: format!(
+                "TLS encryption was required{via} but the transport was not secured."
+            ),
+        },
+        ureq::Error::InvalidProxyUrl => DownloadError::Proxy {
+            message: "Invalid proxy URL configuration (check HTTPS_PROXY/ALL_PROXY or Windows system proxy settings)."
+                .to_owned(),
+        },
+        ureq::Error::ConnectProxyFailed(reason) => {
+            let safe_reason = redact_proxy_credentials(&reason);
+            if safe_reason.contains("407") {
+                DownloadError::Proxy {
+                    message: format!(
+                        "Proxy authentication required (HTTP 407){via}. Check your Windows or environment proxy credentials ({safe_reason})."
+                    ),
+                }
+            } else {
+                DownloadError::Proxy {
+                    message: format!(
+                        "Failed to establish proxy tunnel{via} (check VPN/proxy connectivity and settings; {safe_reason})."
+                    ),
+                }
+            }
+        }
+        ureq::Error::StatusCode(407) => DownloadError::Proxy {
+            message: format!(
+                "Proxy authentication required (HTTP 407){via}. Check your Windows or environment proxy credentials."
+            ),
+        },
+        ureq::Error::StatusCode(code) => DownloadError::Http(format!(
+            "Server returned HTTP {code}{via} (check model URL or network/proxy access)."
+        )),
+        ureq::Error::RequireHttpsOnly(_) => {
+            DownloadError::Http("Only HTTPS URLs are allowed for model downloads.".to_owned())
+        }
+        ureq::Error::Io(io_err) => {
+            if let Some(rustls_err) = find_nested_rustls_error(&io_err) {
+                return format_rustls_error(rustls_err, &via);
+            }
+            let safe_detail = redact_proxy_credentials(&io_err.to_string());
+            if proxy_redacted.is_some() {
+                DownloadError::Proxy {
+                    message: format!(
+                        "Could not connect{via} (check VPN/proxy connectivity and settings; {safe_detail})."
+                    ),
+                }
+            } else {
+                DownloadError::Http(format!(
+                    "Network I/O failed (check internet, VPN, or proxy settings; {safe_detail})."
+                ))
+            }
+        }
+        ureq::Error::Timeout(timeout) => {
+            if proxy_redacted.is_some() {
+                DownloadError::Proxy {
+                    message: format!(
+                        "Connection timed out{via} (check VPN/proxy connectivity and settings; {timeout})."
+                    ),
+                }
+            } else {
+                DownloadError::Http(format!(
+                    "Connection timed out (check internet, VPN, or proxy settings; {timeout})."
+                ))
+            }
+        }
+        ureq::Error::HostNotFound => {
+            if proxy_redacted.is_some() {
+                DownloadError::Proxy {
+                    message: format!(
+                        "Proxy host could not be resolved{via} (check VPN/proxy settings and DNS)."
+                    ),
+                }
+            } else {
+                DownloadError::Http(
+                    "Download host could not be resolved (check DNS, VPN, or proxy settings)."
+                        .to_owned(),
+                )
+            }
+        }
+        ureq::Error::ConnectionFailed => {
+            if proxy_redacted.is_some() {
+                DownloadError::Proxy {
+                    message: format!(
+                        "Could not connect{via} (check VPN/proxy connectivity and settings)."
+                    ),
+                }
+            } else {
+                DownloadError::Http(
+                    "Could not establish connection (check internet, VPN, or proxy settings)."
+                        .to_owned(),
+                )
+            }
+        }
+        other => DownloadError::Http(format!(
+            "{}{via}.",
+            redact_proxy_credentials(&other.to_string())
+        )),
+    }
+}
+
+fn format_rustls_error(err: &rustls::Error, via: &str) -> DownloadError {
+    let safe_detail = redact_proxy_credentials(&err.to_string());
+    match err {
+        rustls::Error::InvalidCertificate(_) => DownloadError::Tls {
+            message: format!(
+                "TLS certificate verification failed against the Windows certificate store{via} (check corporate root CA trust or VPN/proxy settings; {safe_detail})."
+            ),
+        },
+        _ => DownloadError::Tls {
+            message: format!(
+                "TLS handshake failed{via} (check VPN, proxy, or corporate firewall settings; {safe_detail})."
+            ),
+        },
+    }
+}
+
+fn find_nested_rustls_error(io_err: &std::io::Error) -> Option<&rustls::Error> {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = io_err
+        .get_ref()
+        .map(|inner| inner as &(dyn std::error::Error + 'static));
+    while let Some(err) = current {
+        if let Some(rustls_err) = err.downcast_ref::<rustls::Error>() {
+            return Some(rustls_err);
+        }
+        current = err.source();
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -1092,7 +1350,22 @@ mod tests {
     fn downloader_constructs_without_network_io() {
         let client = ModelDownloader::default();
         assert_eq!(client.connect_timeout(), DEFAULT_CONNECT_TIMEOUT);
-        let _ = client.agent();
+        assert!(client.agent().config().proxy().is_none());
+    }
+
+    #[test]
+    fn ureq_accepts_all_normalized_proxy_protocols() {
+        for raw in [
+            "http://127.0.0.1:7890",
+            "https://secure.corp:8443",
+            "socks4://127.0.0.1:1080",
+            "socks4a://127.0.0.1:1080",
+            "socks5://127.0.0.1:1080",
+            "socks5h://127.0.0.1:1080",
+            "http://[::1]:7890",
+        ] {
+            Proxy::new(raw).unwrap_or_else(|err| panic!("ureq rejected '{raw}': {err}"));
+        }
     }
 
     #[test]
@@ -1677,5 +1950,189 @@ mod tests {
             "expected clear HTTP 407 proxy authentication diagnostic, got: {msg}"
         );
         assert!(!dest.exists());
+    }
+
+    #[test]
+    fn downloads_file_through_loopback_http_connect_proxy_and_verifies_sha256() {
+        let payload = b"model-weights-routed-through-connect-proxy".to_vec();
+        let sha = sha256_hex(&payload);
+        let mut routes = HashMap::new();
+        routes.insert("/model.onnx".to_owned(), payload.clone());
+        let (origin_base_url, origin_server) = spawn_mock_http_server(routes, None, 1024, 1, false);
+
+        // Spawn a hermetic loopback HTTP CONNECT proxy server that records headers and tunnels TCP.
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        let proxy_server = thread::spawn(move || -> (String, bool) {
+            let (mut client, _) = proxy_listener.accept().expect("accept client");
+            let _ = client.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = client.set_write_timeout(Some(Duration::from_secs(5)));
+
+            let mut connect_line = String::new();
+            let mut saw_proxy_auth = false;
+            {
+                let mut reader = BufReader::new(&client);
+                reader.read_line(&mut connect_line).expect("connect line");
+                loop {
+                    let mut header = String::new();
+                    let n = reader.read_line(&mut header).expect("header line");
+                    if n == 0 || header == "\r\n" || header == "\n" {
+                        break;
+                    }
+                    if header
+                        .to_ascii_lowercase()
+                        .starts_with("proxy-authorization: basic ")
+                    {
+                        saw_proxy_auth = true;
+                    }
+                }
+            }
+
+            let target = connect_line
+                .split_whitespace()
+                .nth(1)
+                .expect("CONNECT target")
+                .to_owned();
+            let mut upstream = std::net::TcpStream::connect(&target).expect("connect origin");
+            let _ = upstream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = upstream.set_write_timeout(Some(Duration::from_secs(5)));
+
+            client
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .expect("write 200");
+            client.flush().expect("flush 200");
+
+            let mut client_to_up = client.try_clone().expect("clone client");
+            let mut up_to_client = upstream.try_clone().expect("clone upstream");
+            let pump_c2u = thread::spawn(move || {
+                let _ = std::io::copy(&mut client_to_up, &mut upstream);
+                let _ = upstream.shutdown(std::net::Shutdown::Write);
+            });
+            let _ = std::io::copy(&mut up_to_client, &mut client);
+            let _ = client.shutdown(std::net::Shutdown::Write);
+            let _ = pump_c2u.join();
+
+            (connect_line, saw_proxy_auth)
+        });
+
+        let env = EnvProxyConfig {
+            http: Some(format!("http://alice:s3cr3t@{proxy_addr}")),
+            ..EnvProxyConfig::default()
+        };
+        let downloader =
+            ModelDownloader::new_for_loopback_proxy_tests(Duration::from_secs(5), env, None);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dest = temp.path().join("model.onnx.part");
+        let cancel = AtomicBool::new(false);
+
+        let (actual_sha, bytes) = downloader
+            .download_file(
+                &format!("{origin_base_url}/model.onnx"),
+                &dest,
+                &sha,
+                &cancel,
+                &mut |_, _| {},
+            )
+            .expect("download through loopback CONNECT proxy must succeed");
+
+        let (connect_line, saw_proxy_auth) = proxy_server.join().expect("proxy thread");
+        origin_server.join().expect("origin thread");
+
+        assert!(connect_line.starts_with("CONNECT 127.0.0.1:"));
+        assert!(saw_proxy_auth, "proxy must receive Proxy-Authorization");
+        assert_eq!(actual_sha, sha);
+        assert_eq!(bytes, payload.len() as u64);
+        assert_eq!(fs::read(&dest).expect("read downloaded file"), payload);
+    }
+
+    #[test]
+    fn proxy_connect_failure_redacts_embedded_credentials() {
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy");
+        let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
+        let proxy_server = thread::spawn(move || {
+            if let Ok((mut client, _)) = proxy_listener.accept() {
+                let _ = client.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = client.set_write_timeout(Some(Duration::from_secs(2)));
+                {
+                    let mut reader = BufReader::new(&client);
+                    let mut line = String::new();
+                    while let Ok(n) = reader.read_line(&mut line) {
+                        if n == 0 || line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        line.clear();
+                    }
+                }
+                let _ = client.write_all(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                let _ = client.flush();
+            }
+        });
+
+        let env = EnvProxyConfig {
+            http: Some(format!("http://alice:s3cr3t@{proxy_addr}")),
+            ..EnvProxyConfig::default()
+        };
+        let downloader =
+            ModelDownloader::new_for_loopback_proxy_tests(Duration::from_secs(2), env, None);
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dest = temp.path().join("model.onnx.part");
+        let sha = sha256_hex(b"expected");
+        let cancel = AtomicBool::new(false);
+
+        let err = downloader
+            .download_file(
+                "http://127.0.0.1:9/model.onnx",
+                &dest,
+                &sha,
+                &cancel,
+                &mut |_, _| {},
+            )
+            .expect_err("CONNECT 407 must fail");
+        let _ = proxy_server.join();
+
+        assert!(matches!(err, DownloadError::Proxy { .. }));
+        let msg = err.to_string();
+        assert!(msg.contains("407"), "expected 407 in message: {msg}");
+        assert!(
+            msg.contains(&format!("http://{proxy_addr}")),
+            "expected redacted proxy host in message: {msg}"
+        );
+        assert!(!msg.contains("alice"), "username leaked in error: {msg}");
+        assert!(!msg.contains("s3cr3t"), "password leaked in error: {msg}");
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn classify_ureq_error_distinguishes_certificate_trust_proxy_and_http_failures() {
+        let cert_err = classify_ureq_error(
+            ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+            )),
+            Some("http://proxy.corp:8080"),
+        );
+        assert!(matches!(cert_err, DownloadError::Tls { .. }));
+        let cert_msg = cert_err.to_string();
+        assert!(cert_msg.contains("Windows certificate store"));
+        assert!(cert_msg.contains("via proxy http://proxy.corp:8080"));
+
+        let connect_err = classify_ureq_error(
+            ureq::Error::ConnectProxyFailed(
+                "tunnel failed via http://bob:topsecret@proxy.corp:8080: 502 Bad Gateway"
+                    .to_owned(),
+            ),
+            Some("http://proxy.corp:8080"),
+        );
+        assert!(matches!(connect_err, DownloadError::Proxy { .. }));
+        let connect_msg = connect_err.to_string();
+        assert!(!connect_msg.contains("bob"));
+        assert!(!connect_msg.contains("topsecret"));
+        assert!(connect_msg.contains("502 Bad Gateway"));
+
+        let dns_err = classify_ureq_error(ureq::Error::HostNotFound, None);
+        assert!(matches!(dns_err, DownloadError::Http(_)));
+        assert!(dns_err.to_string().contains("DNS"));
     }
 }
