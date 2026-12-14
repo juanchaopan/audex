@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use jiff::ZonedDateTime;
 use thiserror::Error;
 
 use crate::fs_util::write_file_atomic;
@@ -155,6 +156,16 @@ fn validate_filename(filename: &str) -> Result<(), StorageError> {
     }
 }
 
+/// Formats a local wall-clock timestamp as `[HH:MM]` for transcript utterances.
+pub fn format_utterance_timestamp(dt: &ZonedDateTime) -> String {
+    dt.strftime("[%H:%M]").to_string()
+}
+
+/// Formats a local wall-clock timestamp as `YYYY-MM-DD HH-MM` for transcript filenames.
+pub fn format_transcript_prefix(dt: &ZonedDateTime) -> String {
+    dt.strftime("%Y-%m-%d %H-%M").to_string()
+}
+
 /// Atomically writes plain-text transcript `content` to `output_dir/filename`.
 ///
 /// Rejects path traversal, path separators, forbidden Windows characters, and reserved names.
@@ -212,6 +223,15 @@ mod tests {
             validate_filename(&format!("2026-12-14 09-00 {out}.txt")).is_ok(),
             "sanitized segment '{out}' must produce a valid transcript filename"
         );
+    }
+
+    #[test]
+    fn formats_local_utterance_and_filename_timestamps() {
+        let dt: ZonedDateTime = "2026-12-14T09:05:00+00:00[UTC]"
+            .parse()
+            .expect("parse fixed zoned timestamp");
+        assert_eq!(format_utterance_timestamp(&dt), "[09:05]");
+        assert_eq!(format_transcript_prefix(&dt), "2026-12-14 09-05");
     }
 
     proptest! {

@@ -4,6 +4,7 @@
 //! cache management, and adapter port traits for Audex.
 
 pub mod cache;
+pub mod catalog;
 pub mod config;
 pub(crate) mod fs_util;
 pub mod migrations;

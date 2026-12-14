@@ -5,9 +5,28 @@
 
 use audex_core::ports::{AudioCapture, AudioFrame, PortError};
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
+use rubato::{Fft, FixedSync, ResamplerConstructionError};
+use windows::Win32::Media::Audio::AUDCLNT_STREAMFLAGS_LOOPBACK;
 
 /// Target sample rate expected by downstream speech recognition.
 pub const TARGET_SAMPLE_RATE_HZ: u32 = 16_000;
+
+/// WASAPI stream flag required to open a render endpoint in loopback capture mode.
+pub const WASAPI_LOOPBACK_STREAM_FLAG: u32 = AUDCLNT_STREAMFLAGS_LOOPBACK;
+
+/// Constructs a synchronous FFT resampler converting mono audio to [`TARGET_SAMPLE_RATE_HZ`].
+pub fn build_mono_resampler(
+    input_sample_rate_hz: usize,
+    chunk_size: usize,
+) -> Result<Fft<f32>, ResamplerConstructionError> {
+    Fft::<f32>::new(
+        input_sample_rate_hz,
+        TARGET_SAMPLE_RATE_HZ as usize,
+        chunk_size,
+        1,
+        FixedSync::Input,
+    )
+}
 
 /// In-memory stub implementing [`AudioCapture`] over a bounded channel.
 #[derive(Debug)]
@@ -71,5 +90,12 @@ mod tests {
         assert_eq!(frame.samples.len(), 160);
 
         assert!(capture.next_frame().expect("second next_frame").is_none());
+    }
+
+    #[test]
+    fn builds_mono_fft_resampler_from_48khz_to_16khz() {
+        assert_ne!(WASAPI_LOOPBACK_STREAM_FLAG, 0);
+        let resampler = build_mono_resampler(48_000, 960).expect("construct 48k -> 16k resampler");
+        assert_eq!(rubato::Resampler::nbr_channels(&resampler), 1);
     }
 }

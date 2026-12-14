@@ -21,6 +21,14 @@
       <File Id="AudexExe" Source="$(var.BinPath)" KeyPath="yes" />
     </Component>
 
+    <Component Id="OnnxRuntimeDll" Directory="INSTALLFOLDER" Guid="*">
+      <File Id="OnnxRuntimeDllFile" Source="$(var.OrtDllPath)" KeyPath="yes" />
+    </Component>
+
+    <Component Id="DirectMlDll" Directory="INSTALLFOLDER" Guid="*">
+      <File Id="DirectMlDllFile" Source="$(var.DirectMlDllPath)" KeyPath="yes" />
+    </Component>
+
     <Component Id="AudexStartMenuShortcut" Directory="ApplicationProgramsFolder" Guid="*">
       <Shortcut
           Id="ApplicationStartMenuShortcut"
@@ -40,6 +48,8 @@
 
     <Feature Id="MainApplication" Title="Audex" Level="1">
       <ComponentRef Id="AudexExecutable" />
+      <ComponentRef Id="OnnxRuntimeDll" />
+      <ComponentRef Id="DirectMlDll" />
       <ComponentRef Id="AudexStartMenuShortcut" />
     </Feature>
   </Package>
