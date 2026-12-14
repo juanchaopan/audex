@@ -1576,4 +1576,106 @@ mod tests {
         assert_eq!(list_installed_profiles(&cache_dir), Vec::<String>::new());
         assert!(cache_dir.join(CACHE_MARKER_FILE).is_file());
     }
+
+    #[test]
+    fn tls_handshake_failure_emits_clear_tls_and_proxy_diagnostic() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                // Drain the incoming TLS ClientHello first so Windows does not RST the socket.
+                let mut client_hello = [0_u8; 512];
+                let _ = stream.read(&mut client_hello);
+                // Respond with plain HTTP bytes to trigger a deterministic rustls handshake error.
+                let _ = stream.write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+                let _ = stream.read(&mut client_hello);
+            }
+        });
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dest = temp.path().join("model.onnx.part");
+        let sha = sha256_hex(b"expected");
+        let cancel = AtomicBool::new(false);
+        let downloader = ModelDownloader::new(Duration::from_secs(2));
+
+        let err = downloader
+            .download_file(
+                &format!("https://{addr}/model.onnx"),
+                &dest,
+                &sha,
+                &cancel,
+                &mut |_, _| {},
+            )
+            .expect_err("plain-HTTP response on HTTPS socket must fail TLS handshake");
+        let _ = server.join();
+
+        let msg = err.to_string();
+        let lower = msg.to_ascii_lowercase();
+        assert!(
+            lower.contains("tls") || lower.contains("certificate"),
+            "expected clear TLS/certificate diagnostic, got: {msg}"
+        );
+        assert!(
+            lower.contains("proxy") || lower.contains("vpn"),
+            "expected actionable VPN/proxy diagnostic hint, got: {msg}"
+        );
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn proxy_authentication_required_status_emits_proxy_diagnostic() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                {
+                    let mut reader = BufReader::new(&stream);
+                    let mut line = String::new();
+                    while let Ok(n) = reader.read_line(&mut line) {
+                        if n == 0 || line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        line.clear();
+                    }
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                let _ = stream.flush();
+            }
+        });
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dest = temp.path().join("model.onnx.part");
+        let sha = sha256_hex(b"expected");
+        let cancel = AtomicBool::new(false);
+        let downloader = ModelDownloader::new_for_loopback_http_tests(Duration::from_secs(2));
+
+        let err = downloader
+            .download_file(
+                &format!("http://{addr}/model.onnx"),
+                &dest,
+                &sha,
+                &cancel,
+                &mut |_, _| {},
+            )
+            .expect_err("HTTP 407 must fail");
+        let _ = server.join();
+
+        let msg = err.to_string();
+        let lower = msg.to_ascii_lowercase();
+        assert!(
+            lower.contains("proxy") && lower.contains("407") && lower.contains("authentication"),
+            "expected clear HTTP 407 proxy authentication diagnostic, got: {msg}"
+        );
+        assert!(!dest.exists());
+    }
 }
