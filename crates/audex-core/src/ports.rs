@@ -1,6 +1,15 @@
-//! Adapter port traits decoupling `audex-core` from Win32, WASAPI, and ONNX Runtime.
+//! Adapter port traits and domain messaging types decoupling `audex-core`
+//! from Win32, WASAPI, and ONNX Runtime.
 
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::config::AppConfig;
+
+/// Maximum number of recent subtitle lines shown in a [`SubtitleSnapshot`].
+pub const MAX_SUBTITLE_LINES: usize = 4;
 
 /// Error returned by adapter implementations of core port traits.
 #[derive(Debug, Error)]
@@ -11,6 +20,56 @@ pub enum PortError {
     Inference(String),
     #[error("subtitle rendering error: {0}")]
     Ui(String),
+    #[error("system integration error: {0}")]
+    System(String),
+}
+
+/// Captured audio source channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioSource {
+    /// Local user microphone input.
+    Me,
+    /// System playback loopback audio (remote participants).
+    Remote,
+}
+
+impl AudioSource {
+    /// Returns the concise English display label for this audio source.
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::Me => "Me",
+            Self::Remote => "Remote",
+        }
+    }
+}
+
+impl fmt::Display for AudioSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.display_label())
+    }
+}
+
+/// Speaker attribution label rendered in subtitles and plain-text transcripts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeakerLabel {
+    /// Local user speaking on the microphone channel.
+    Me,
+    /// Undiarized remote playback speaker.
+    Remote,
+    /// Session-local diarized remote speaker (`Remote 1`, `Remote 2`, ...).
+    RemoteSpeaker(u8),
+}
+
+impl fmt::Display for SpeakerLabel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Me => f.write_str("Me"),
+            Self::Remote => f.write_str("Remote"),
+            Self::RemoteSpeaker(id) => write!(f, "Remote {id}"),
+        }
+    }
 }
 
 /// Mono PCM audio frame normalized to 16 kHz for downstream inference.
@@ -20,11 +79,158 @@ pub struct AudioFrame {
     pub sample_rate_hz: u32,
 }
 
+/// Tagged 16 kHz mono PCM audio frame carrying source, level, and timestamp metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DualAudioFrame {
+    pub source: AudioSource,
+    pub samples: Vec<f32>,
+    pub sample_rate_hz: u32,
+    pub rms_dbfs: f32,
+    pub timestamp_ms: u64,
+}
+
+/// Hot-plug and power lifecycle events emitted by the audio capture adapter.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioDeviceEvent {
+    /// Default capture or loopback endpoint switched to another device.
+    DeviceChanged {
+        source: AudioSource,
+        device_name: String,
+    },
+    /// Active audio device was disconnected or invalidated.
+    DeviceLost { source: AudioSource, reason: String },
+    /// Previously lost audio source reconnected to a working device.
+    DeviceRecovered {
+        source: AudioSource,
+        device_name: String,
+    },
+    /// Operating system is entering sleep/suspend.
+    SystemSuspended,
+    /// Operating system resumed from sleep/suspend.
+    SystemResumed,
+}
+
 /// Partial or finalized transcription output produced by a speech recognizer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptChunk {
     pub text: String,
     pub is_final: bool,
+}
+
+/// Partial or finalized utterance produced by the dual-source inference pipeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UtteranceEvent {
+    pub source: AudioSource,
+    pub speaker: SpeakerLabel,
+    pub text: String,
+    pub is_final: bool,
+    pub overlap: bool,
+    pub timestamp_ms: u64,
+}
+
+/// Visual state represented by the Windows system tray icon and tooltip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayState {
+    #[default]
+    Idle,
+    Monitoring,
+    Listening,
+    Transcribing,
+    Error,
+}
+
+impl TrayState {
+    /// Returns the concise English status name shown in the tray tooltip.
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::Idle => "Idle",
+            Self::Monitoring => "Monitoring",
+            Self::Listening => "Listening",
+            Self::Transcribing => "Transcribing",
+            Self::Error => "Error",
+        }
+    }
+}
+
+impl fmt::Display for TrayState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.display_label())
+    }
+}
+
+/// Severity level for non-blocking Windows tray notifications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationLevel {
+    Info,
+    Warning,
+    Error,
+}
+
+/// Non-blocking Windows system tray notification payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrayNotification {
+    pub level: NotificationLevel,
+    pub title: String,
+    pub body: String,
+}
+
+/// One formatted line displayed in the floating subtitle overlay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubtitleLine {
+    /// Local 24-hour time formatted as `HH:MM`.
+    pub timestamp_hhmm: String,
+    pub speaker: SpeakerLabel,
+    pub text: String,
+    pub is_final: bool,
+    pub overlap: bool,
+}
+
+impl SubtitleLine {
+    /// Formats this subtitle line as plain text (`[HH:MM] Speaker [Overlap]: text`).
+    pub fn format_plain(&self) -> String {
+        if self.overlap {
+            format!(
+                "[{}] {} [Overlap]: {}",
+                self.timestamp_hhmm, self.speaker, self.text
+            )
+        } else {
+            format!("[{}] {}: {}", self.timestamp_hhmm, self.speaker, self.text)
+        }
+    }
+}
+
+/// Complete render state for the floating subtitle overlay (at most 4 recent lines).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubtitleSnapshot {
+    pub visible: bool,
+    pub font_size_pt: u16,
+    pub lines: Vec<SubtitleLine>,
+}
+
+impl SubtitleSnapshot {
+    /// Constructs a hidden, empty subtitle snapshot using `font_size_pt`.
+    pub const fn hidden(font_size_pt: u16) -> Self {
+        Self {
+            visible: false,
+            font_size_pt,
+            lines: Vec::new(),
+        }
+    }
+
+    /// Formats all lines in this snapshot into newline-separated plain text.
+    pub fn format_plain_text(&self) -> String {
+        if !self.visible || self.lines.is_empty() {
+            return String::new();
+        }
+        self.lines
+            .iter()
+            .map(SubtitleLine::format_plain)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 }
 
 /// Audio capture port implemented by `audex-audio`.
@@ -37,6 +243,17 @@ pub trait AudioCapture: Send {
     fn next_frame(&mut self) -> Result<Option<AudioFrame>, PortError>;
 }
 
+/// CPU voice activity detection port implemented by `audex-inference` (Silero VAD).
+#[cfg_attr(test, mockall::automock)]
+pub trait VoiceActivityDetector: Send {
+    /// Processes 16 kHz mono PCM samples (typically 512 samples / 32 ms) and returns
+    /// speech probability in `0.0..=1.0`.
+    fn speech_probability(&mut self, samples_16k: &[f32]) -> Result<f32, PortError>;
+
+    /// Resets internal recurrent VAD state between sessions or after audio discontinuities.
+    fn reset(&mut self);
+}
+
 /// Local speech recognition port implemented by `audex-inference`.
 #[cfg_attr(test, mockall::automock)]
 pub trait SpeechRecognizer: Send {
@@ -44,11 +261,92 @@ pub trait SpeechRecognizer: Send {
     fn recognize(&mut self, frame: &AudioFrame) -> Result<Option<TranscriptChunk>, PortError>;
 }
 
+/// On-demand inference worker port implemented by `audex-inference`.
+#[cfg_attr(test, mockall::automock)]
+pub trait InferenceBackend: Send {
+    /// Ensures the inference worker process is started and initialized with `config`.
+    fn ensure_started(&mut self, config: &AppConfig) -> Result<(), PortError>;
+
+    /// Processes a tagged 16 kHz mono frame and returns any partial or finalized utterances.
+    fn process_frame(&mut self, frame: &DualAudioFrame) -> Result<Vec<UtteranceEvent>, PortError>;
+
+    /// Flushes any buffered partial utterances at session end or model reload.
+    fn flush_session(&mut self) -> Result<Vec<UtteranceEvent>, PortError>;
+
+    /// Shuts down the inference worker process cleanly to release GPU VRAM.
+    fn shutdown_worker(&mut self) -> Result<(), PortError>;
+
+    /// Returns `true` while the inference worker process is active.
+    fn is_worker_running(&self) -> bool;
+}
+
 /// Subtitle rendering port implemented by `audex-ui`.
 #[cfg_attr(test, mockall::automock)]
 pub trait SubtitleRenderer: Send {
     /// Updates the rendered subtitle text.
     fn render_text(&mut self, text: &str) -> Result<(), PortError>;
+}
+
+/// Floating subtitle overlay presenter port implemented by `audex-ui`.
+#[cfg_attr(test, mockall::automock)]
+pub trait OverlayPresenter: Send {
+    /// Updates the floating subtitle overlay with `snapshot` (or hides it when `!snapshot.visible`).
+    fn present(&mut self, snapshot: &SubtitleSnapshot) -> Result<(), PortError>;
+}
+
+/// Adapter bridging any legacy [`SubtitleRenderer`] to [`OverlayPresenter`].
+#[derive(Debug)]
+pub struct SubtitleRendererAdapter<R> {
+    inner: R,
+}
+
+impl<R> SubtitleRendererAdapter<R> {
+    /// Wraps a [`SubtitleRenderer`] so it can be used as an [`OverlayPresenter`].
+    pub const fn new(inner: R) -> Self {
+        Self { inner }
+    }
+
+    /// Returns a shared reference to the wrapped renderer.
+    pub const fn inner(&self) -> &R {
+        &self.inner
+    }
+
+    /// Returns a mutable reference to the wrapped renderer.
+    pub const fn inner_mut(&mut self) -> &mut R {
+        &mut self.inner
+    }
+
+    /// Consumes the adapter and returns the wrapped renderer.
+    pub fn into_inner(self) -> R {
+        self.inner
+    }
+}
+
+impl<R: SubtitleRenderer> OverlayPresenter for SubtitleRendererAdapter<R> {
+    fn present(&mut self, snapshot: &SubtitleSnapshot) -> Result<(), PortError> {
+        let text = snapshot.format_plain_text();
+        self.inner.render_text(&text)
+    }
+}
+
+/// System tray status and notification port implemented by `audex-ui`.
+#[cfg_attr(test, mockall::automock)]
+pub trait TrayNotifier: Send {
+    /// Updates the tray icon visual state and tooltip text.
+    fn set_state(&mut self, state: TrayState, tooltip: &str) -> Result<(), PortError>;
+
+    /// Fires a non-blocking Windows tray notification.
+    fn notify(&mut self, notification: &TrayNotification) -> Result<(), PortError>;
+}
+
+/// Windows sign-in autostart port (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Audex`).
+#[cfg_attr(test, mockall::automock)]
+pub trait AutostartManager: Send {
+    /// Returns `true` when Audex is configured to launch at Windows sign-in.
+    fn is_enabled(&self) -> Result<bool, PortError>;
+
+    /// Enables or disables automatic launch at Windows sign-in.
+    fn set_enabled(&mut self, enabled: bool) -> Result<(), PortError>;
 }
 
 /// Drives one capture-recognize-render tick through the decoupled port traits.
@@ -77,6 +375,59 @@ mod tests {
     use mockall::predicate::eq;
 
     use super::*;
+
+    #[test]
+    fn speaker_and_source_display_labels_match_design() {
+        assert_eq!(AudioSource::Me.to_string(), "Me");
+        assert_eq!(AudioSource::Remote.to_string(), "Remote");
+        assert_eq!(SpeakerLabel::Me.to_string(), "Me");
+        assert_eq!(SpeakerLabel::Remote.to_string(), "Remote");
+        assert_eq!(SpeakerLabel::RemoteSpeaker(1).to_string(), "Remote 1");
+        assert_eq!(SpeakerLabel::RemoteSpeaker(2).to_string(), "Remote 2");
+        assert_eq!(TrayState::Monitoring.to_string(), "Monitoring");
+    }
+
+    #[test]
+    fn subtitle_renderer_adapter_bridges_snapshot_to_render_text() {
+        let mut mock_renderer = MockSubtitleRenderer::new();
+        mock_renderer
+            .expect_render_text()
+            .with(eq("[20:31] Me: Hello\n[20:31] Remote 2 [Overlap]: Hi"))
+            .times(1)
+            .returning(|_| Ok(()));
+        mock_renderer
+            .expect_render_text()
+            .with(eq(""))
+            .times(1)
+            .returning(|_| Ok(()));
+
+        let mut adapter = SubtitleRendererAdapter::new(mock_renderer);
+        let visible_snapshot = SubtitleSnapshot {
+            visible: true,
+            font_size_pt: 18,
+            lines: vec![
+                SubtitleLine {
+                    timestamp_hhmm: "20:31".to_owned(),
+                    speaker: SpeakerLabel::Me,
+                    text: "Hello".to_owned(),
+                    is_final: true,
+                    overlap: false,
+                },
+                SubtitleLine {
+                    timestamp_hhmm: "20:31".to_owned(),
+                    speaker: SpeakerLabel::RemoteSpeaker(2),
+                    text: "Hi".to_owned(),
+                    is_final: false,
+                    overlap: true,
+                },
+            ],
+        };
+
+        adapter.present(&visible_snapshot).expect("present visible");
+        adapter
+            .present(&SubtitleSnapshot::hidden(18))
+            .expect("present hidden");
+    }
 
     #[test]
     fn pipeline_step_wires_ports_in_order() {
