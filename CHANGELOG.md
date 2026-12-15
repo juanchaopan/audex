@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-15
+
+### Added
+
+- feat(models): auto-download Silero VAD, split Models lists, and fix Settings HiDPI (#12)
+
 ## [0.2.0] - 2026-12-14
 
 ### Added
