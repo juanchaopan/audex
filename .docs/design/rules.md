@@ -49,7 +49,7 @@ stateDiagram-v2
 ### Pre-Speech Buffering & Idle VRAM Release
 
 - **Pre-speech ring buffer**: While in `Monitoring`, the parent retains the latest `1.5 s` of 16 kHz PCM in RAM (zero disk writes) for both `Me` and `Remote`. Upon Silero VAD speech onset (`prob >= 0.5`), the parent spawns `audex.exe --inference-worker` and replays the buffered `1.5 s` audio first so opening words during worker cold start are never lost.
-- **Session end**: When continuous silence across both sources reaches `session_silence_timeout_secs` (default `30 s`), the session closes cleanly, the floating subtitle overlay auto-hides, and a tray notification confirms the saved transcript filename.
+- **Session end**: When continuous silence across both sources reaches `session_silence_timeout_secs` (default `30 s`), the session closes cleanly, the floating subtitle overlay auto-hides, and a clickable `Transcript Saved` tray notification confirms the saved transcript filename.
 - **Worker idle VRAM release**: In `Auto-listen` mode, if no new speech arrives within `worker_idle_timeout_secs` (default `60 s`) after the last speech activity, the parent sends `Shutdown` to `--inference-worker` and waits for process exit, releasing GPU VRAM to `0 MB`. In `Always-on` mode, the worker stays running until listening is turned off.
 
 ## 2. Crash-Safe Per-Sentence Transcript Saving
@@ -61,11 +61,13 @@ stateDiagram-v2
 ## 3. Pure-Rust Extractive Filename Summarizer
 
 - Strips `[HH:MM]` timestamps and speaker labels (`Me:`, `Remote:`, `Remote N:`, `[Overlap]`).
-- Tokenizes Unicode Latin/alphanumeric words and CJK character bigrams; filters English and Chinese stopwords.
+- Tokenizes Unicode Latin/alphanumeric words and CJK runs; filters English and Chinese stopwords:
+  - Short CJK runs (`<= 6` consecutive CJK characters, such as `"尽量合并"`) are preserved intact as whole phrases rather than split into overlapping 2-character bigrams (`"尽量 量合 合并"`).
+  - Longer CJK runs (`> 6` consecutive CJK characters) extract scored CJK candidate spans while tracking source character positions so overlapping CJK spans are never selected simultaneously.
 - Scores unigrams and bigrams by positional boost, term frequency, and token length; selects top non-overlapping keyphrases up to `48` characters.
 - Sanitizes through `sanitize_filename_segment` (forbidding path separators, control chars, `<>:"/\|?*`, `..`, trailing dots/spaces, and Windows reserved device names) with `"Transcript"` fallback when no meaningful tokens remain.
 
-## 4. Per-Profile EP Routing & Remote Multi-Speaker Rules
+## 4. Per-Profile EP Routing, Zipformer Casing & Remote Multi-Speaker Rules
 
 - **Execution provider routing**:
   - Silero VAD v6.3: always CPU (`intra_threads = 1`, `inter_threads = 1`, spinning disabled).
@@ -73,14 +75,28 @@ stateDiagram-v2
   - `Parakeet-TDT 0.6B v3 int8`: `CPUExecutionProvider` in `Auto` mode; honors explicit user override (`CUDA` / `DirectML`) with automatic CPU fallback on error.
   - `Conv-TasNet` (FP32): `DirectML` (or opt-in `CUDA` if selected and available), falling back to `CPU`.
   - `Whisper Base FP32`: opt-in `CUDA` when compatible user DLLs exist, falling back to `CPU` (never routed to DirectML because `WhisperBeamSearch` fails on DirectML).
+- **Zipformer English sentence-casing normalization**:
+  - Applies exclusively to the streaming Zipformer profiles (`streaming-bilingual-zh-en` and `streaming-en`), whose BPE vocabularies emit all-uppercase English tokens.
+  - Normalizes all-uppercase English text into natural sentence case: capitalizes the first alphabetic character at utterance start and after sentence-ending punctuation (`.`, `!`, `?`, `。`, `！`, `？`), capitalizes standalone pronoun `I` and contractions (`I'm`, `I'll`, `I've`, `I'd`), and lowercases ordinary all-caps English words while leaving CJK characters, digits, and punctuation intact.
+  - Runs at the Zipformer decode output boundary so both live floating subtitles (`Partial`) and saved `.txt` transcripts (`Final`) show identical normalized casing.
+  - Naturally cased models (`SenseVoice`, `Moonshine`, `Whisper`, `Parakeet`) bypass this normalization and pass through unchanged.
 - **Two-stage remote diarization & overlap handling**:
   - `Me` (microphone) and `Remote` (system playback) are always separated at the WASAPI capture level.
   - When `enable_remote_diarization` is on and `remote-diarization-pack` is installed, remote audio runs through CPU `pyannote-segmentation-3-0` + `3dspeaker_eres2net_base` to assign session-local speaker IDs (`Remote 1`, `Remote 2`, …) and detect overlap windows.
   - When `enable_overlap_separation` is on, `overlap-convtasnet` is installed, and `pyannote` detects a 2-speaker overlap window, that window is separated into two streams via `Conv-TasNet` (4 s chunks) and transcribed independently, tagged with `[Overlap]`.
   - If `overlap-convtasnet` is not installed or >2 remote speakers overlap simultaneously, Audex degrades cleanly to single-stream ASR annotated with `[Overlap]`.
 
-## 5. Concurrent Changes, Settings Models Rules, Single-Instance & MSI Upgrade Lifecycle
+## 5. Concurrent Changes, Overlay Layout, Settings Models Rules, Single-Instance & MSI Upgrade Lifecycle
 
+- **Compact bottom-anchored subtitle overlay & overflow eviction**:
+  - Default `subtitle_font_size` is `12` pt (allowed range `10..=32` pt); existing saved `config.toml` values (such as `18` pt) load untouched.
+  - The overlay card starts at `420` DIP width and up to `132` DIP max height at `12` pt and scales proportionally across `10..=32` pt (without clamping scale at `1.0` below `18` pt), clamped to the primary monitor work area.
+  - Hidden when empty; when active, hugs content height snugly anchored to the bottom-right work area so it grows upward as new utterances arrive.
+  - When wrapped utterances or a long streaming partial exceed the maximum card height, oldest utterances are evicted first and—if the newest utterance alone still exceeds the card height—its oldest wrapped lines are cropped from the top so the latest text and cyan streaming dot always remain fully visible at the bottom.
+- **Clickable `Transcript Saved` notification concurrency**:
+  - `Win32TrayHost` tracks at most one active clickable notification target (the latest notification shown).
+  - Posting a `Transcript Saved` notification sets the click target to that saved `.txt` path; posting any subsequent non-transcript notification (error, device event, download status) clears the click target so clicking another notification never reveals a stale transcript.
+  - Posting a newer `Transcript Saved` notification replaces the previous click target with the newer file.
 - **Duplicate app launch**: Startup acquires a per-user Windows named mutex (`Local\AudexSingleInstance`). A second launch signals the existing instance to bring its Settings window to the foreground and exits immediately without opening duplicate audio streams.
 - **Graceful OS shutdown & zero-zombie guarantee**:
   - Receiving `WM_CLOSE`, `WM_ENDSESSION` (`wparam != 0`), or an external `WM_DESTROY` on `Win32TrayHost` triggers graceful application shutdown (`UiEvent::ExitRequested` with `PostQuitMessage(0)` fallback), flushing any active transcript, stopping WASAPI capture and `--inference-worker`, removing the tray icon (`NIM_DELETE`), and releasing `Local\AudexSingleInstance`.
@@ -120,7 +136,9 @@ stateDiagram-v2
 
 | Error Kind | User Sees | What Happens to Data |
 |---|---|---|
-| Invalid Settings input (UNC path, `..`, out-of-range font/timeout) | Red inline error banner in Settings; `Save` disabled | Previous valid `config.toml` remains unchanged |
+| Invalid Settings input (UNC path, `..`, out-of-range font `10..=32` pt or timeout) | Red inline error banner in Settings; `Save` disabled | Previous valid `config.toml` remains unchanged |
+| Saved `.txt` moved or deleted before clicking `Transcript Saved` notification | File Explorer opens maximized on the parent output directory | No transcript or config data modified |
+| Both saved `.txt` and parent folder missing/unwritable or File Explorer fails to launch on notification click | Non-blocking concise warning notification (`Unable to Open Transcript`); warning logged locally | Existing files and `config.toml` remain untouched |
 | Invalid or unwritable install path in MSI wizard | Native MSI `InvalidDirDlg` error dialog; stays on Destination Folder screen | No files written or modified |
 | MSI downgrade attempt (older installer over newer installed version) | Native MSI error dialog: `"A newer version of Audex is already installed."` | Existing newer installation remains intact |
 | User cancels MSI wizard or declines UAC prompt | Setup rolls back and shows cancellation page | Existing installation, user config, and transcripts remain untouched |
@@ -140,11 +158,11 @@ stateDiagram-v2
 - **Permissions**:
   - **Runtime (`audex.exe`)**: Runs strictly under the signed-in Windows user account with zero elevation/admin requirements (including when launched from the MSI Completion page via `WixShellExec`). Writes only inside `%APPDATA%\Audex\`, `%LOCALAPPDATA%\Audex\models\`, `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Audex` (only when `launch_at_signin` is enabled), and the user-configured output folder. Windows system proxy discovery reads the current user's WinHTTP/Internet Settings only.
   - **Installer (`audex-*.msi`)**: Uses `perMachine` scope and requests UAC elevation only during installation/upgrade/uninstall to write `C:\Program Files\Audex\` and shortcuts.
-- **Notifications**: Tray tooltip always shows current state and active model (or `Downloading Silero VAD v6.3...` while waiting for initial auto-VAD download). Launching with required models installed auto-starts listening silently (tray icon and tooltip update without a startup balloon). Non-blocking Windows tray balloon/toast notifications fire for: transcript saved (session end), audio device lost/recovered, model download finished/failed (including automatic `Silero VAD v6.3` failures and completions noting when listening started automatically), offline import finished/failed (noting when listening started automatically), explicit `Models Required` prompt naming every missing required model (on startup or manual start), and worker/storage errors.
+- **Notifications**: Tray tooltip always shows current state and active model (or `Downloading Silero VAD v6.3...` while waiting for initial auto-VAD download), with the 5-state tray icon using healthy cool/green tones (`Idle` gray, `Monitoring` blue `#0067C0`, `Listening` green `#0F7B0F`, `Transcribing` cyan `#0891B2`) and reserving red (`#C42B1C`) strictly for `Error`. Launching with required models installed auto-starts listening silently (tray icon and tooltip update without a startup balloon). Non-blocking Windows tray balloon/toast notifications fire for: clickable `Transcript Saved` (session end; clicking opens File Explorer maximized selecting the saved `.txt` file or its parent directory), audio device lost/recovered, model download finished/failed (including automatic `Silero VAD v6.3` failures and completions noting when listening started automatically), offline import finished/failed (noting when listening started automatically), explicit `Models Required` prompt naming every missing required model (on startup or manual start), and worker/storage/Explorer-launch errors.
 
 ## 8. Animations
 
 - Floating subtitle overlay fade-in / fade-out on idle auto-hide and live WASAPI audio meter smoothing are lightweight visual polish only.
 - Because Direct2D WARP offscreen component tests render deterministic static frames, screenshot baselines capture **start and end states only** (overlay visible with sample utterances vs. idle auto-hidden state; static meter levels), not intermediate animation frames.
 
-Last changed: #15 (2026-12-15)
+Last changed: #19 (2026-12-15)

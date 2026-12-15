@@ -57,8 +57,22 @@ Worker -> Parent (`WorkerResponse`):
 - `AudioCapture` / `DualAudioCapture`: delivers 16 kHz mono frames for `Me` and `Remote`, exposes live RMS levels and device health/recovery events.
 - `VoiceActivityDetector`: processes 512-sample (32 ms) 16 kHz frames on CPU and returns speech probability `0.0..=1.0`.
 - `SpeechRecognizer` / `InferenceBackend`: processes audio frames, flushes utterances, and emits `UtteranceEvent`s.
-- `SubtitleRenderer`: renders active subtitle lines (finalized + partial, speaker pills, `[Overlap]` badge, configurable font size, CJK/HiDPI support) or clears/hides when idle.
-- `TrayNotifier`: updates tray icon state (`Idle`, `Monitoring`, `Listening`, `Transcribing`, `Error`), tooltip text, and non-blocking Windows tray notifications.
+- `SubtitleRenderer` / `OverlayPresenter`: renders active subtitle lines (finalized + partial, speaker pills, `[Overlap]` badge, configurable font size `10..=32` pt, default `12` pt, CJK/HiDPI support) or clears/hides when idle.
+- **`Win32SubtitleOverlayWindow` Compact Bottom-Anchored & Overflow-Safe Contract (`crates/audex-ui/src/overlay.rs`)**:
+  - Stays hidden (`SW_HIDE`) whenever `!snapshot.visible || snapshot.lines.is_empty()`.
+  - Uses compact baseline geometry at `12` pt default (`420` DIP width, max `132` DIP height) and scales proportionally across the full `10..=32` pt range (including scaling below `18` pt rather than clamping scale at `1.0`), clamped safely inside the primary monitor work area.
+  - Dynamically measures the visible wrapped content height and hugs content snugly (e.g., ~`36` DIP for 1 short utterance at `12` pt), anchoring the bottom-right corner above the taskbar so the card grows upward as new lines arrive.
+  - When multiple wrapped utterances or a long streaming partial exceed the maximum card height, keeps the newest utterance (including trailing wrapped lines and the cyan streaming indicator dot) fully visible at the bottom while evicting older utterances or cropping oldest wrapped lines from the top.
+- `TrayNotifier`: updates tray icon state (`Idle`, `Monitoring`, `Listening`, `Transcribing`, `Error`), tooltip text, and non-blocking Windows tray notifications (`TrayNotification { level, title, body, action }`).
+- **`Win32TrayHost` 5-State Palette & Clickable Notification Contract (`crates/audex-ui/src/tray.rs`)**:
+  - 5-state tray icon palette `(badge_rgb, status_dot_rgb)`:
+    - `Idle`: `#52525B` / `#A1A1AA` (neutral gray)
+    - `Monitoring`: `#0067C0` / `#38BDF8` (Windows blue)
+    - `Listening`: `#0F7B0F` / `#4ADE80` (green)
+    - `Transcribing`: `#0891B2` / `#22D3EE` (healthy bright teal-cyan; no amber/warning tone)
+    - `Error`: `#C42B1C` / `#FCA5A5` (red)
+  - Stores the optional click action of only the most recently displayed `TrayNotification`: `Transcript Saved` attaches the saved local `.txt` file path, while any non-transcript notification (errors, device events, model downloads) clears the stored click target so clicking another notification never reveals a stale transcript.
+  - Handles `NIN_BALLOONUSERCLICK` inside `WM_AUDEX_TRAY`: when a saved transcript path is active, emits `UiEvent::OpenTranscriptFile(PathBuf)` so the runtime validates the local path (rejecting NUL, UNC, device prefixes, and `..` traversal) and launches Windows File Explorer maximized (`SW_SHOWMAXIMIZED`) selecting the `.txt` file (`/select,<path>`), falling back to opening its parent output directory maximized if the file was moved or deleted.
 - `AutostartManager`: reads and writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Audex`.
 - **`Win32TrayHost` Graceful Shutdown Message Contract (`crates/audex-ui/src/tray.rs`)**:
   - `WM_CLOSE`: Emits `UiEvent::ExitRequested` (falling back to `PostQuitMessage(0)` if the event channel is full or closed) and returns `LRESULT(0)` without delegating to `DefWindowProcW`, so the UI loop and coordinator thread flush active transcripts, shut down `--inference-worker`, remove the tray icon (`NIM_DELETE`), and release `Local\AudexSingleInstance` cleanly.
@@ -69,6 +83,7 @@ Worker -> Parent (`WorkerResponse`):
   - Attaches the programmatic Audex `"A"` icon (`ICON_BIG` and `ICON_SMALL`) to the Settings window so `WM_GETICON`, title bar, taskbar button, and Alt+Tab display the Audex icon.
   - **Per-Monitor HiDPI sizing (`100%`–`200%` / `96`–`192` DPI)**: Computes the outer Settings window dimensions from the scaled logical client area via `AdjustWindowRectExForDpi` and scales control bounds, margins, and UI font metrics using `GetDpiForWindow` (updating geometry and font cleanly on `WM_DPICHANGED` across monitors) so the bottom `Save` and `Close` buttons and all three tabs always have full bottom margin and never clip.
   - **Win32 clipping & repaint contract**: Top-level Settings window and sibling controls use `WS_CLIPCHILDREN` / `WS_CLIPSIBLINGS` with consistent tab-control z-order (`HWND_BOTTOM` for the tab frame, child controls above it) and trigger explicit `RedrawWindow` / `InvalidateRect` refreshes on tab switches, window show from the tray, and live download progress updates so both model lists paint immediately without requiring row clicks.
+  - **`Settings -> Audio & Subtitles` font slider contract**: Accepts `10..=32` pt (`default: 12 pt`) with inline error `"Subtitle font size must be between 10 and 32 pt."` for out-of-range values.
   - **Two-list `Settings -> Models` contract**:
     - Compact top `Auto-Listen VAD` status row displays `Silero VAD v6.3` state (`Ready`, `Downloading (N%)`, or `Error: <reason>`) with a `Retry` button emitting `UiEvent::DownloadModel("silero-vad-v6.3")`; `silero-vad-v6.3` never appears in either model list.
     - **Installed Models** list contains installed ASR profiles and installed optional add-on packs (`Set Active` emits `UiEvent::SetActiveModel(profile_id)` immediately without requiring `Save` or overwriting unsaved edits on other tabs; `Delete` emits `UiEvent::DeleteModel(profile_id)`).
@@ -109,4 +124,4 @@ Worker -> Parent (`WorkerResponse`):
   - Optional Desktop shortcut (`DesktopFolder\Audex.lnk`) is created when `INSTALLDESKTOPSHORTCUT="1"` with `Icon="AudexIcon"` and removed cleanly on uninstall.
   - Uninstall (`REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE`) removes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Audex`.
 
-Last changed: #15 (2026-12-15)
+Last changed: #19 (2026-12-15)
