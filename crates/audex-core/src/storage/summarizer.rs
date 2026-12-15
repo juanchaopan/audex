@@ -420,31 +420,28 @@ fn tokenize_for_summary(text: &str) -> Vec<Token> {
             cur.clear();
         }
     };
+    let mut flush_cjk = |cjk_run: &mut String, tokens: &mut Vec<Token>| {
+        if !cjk_run.is_empty() {
+            push_cjk_tokens(cjk_run, next_run_id, tokens);
+            next_run_id += 1;
+            cjk_run.clear();
+        }
+    };
 
     for ch in text.chars() {
         if is_cjk(ch) {
             flush_latin(&mut cur, &mut tokens);
             cjk_run.push(ch);
         } else if ch.is_alphanumeric() || ch == '-' {
-            if !cjk_run.is_empty() {
-                push_cjk_tokens(&cjk_run, next_run_id, &mut tokens);
-                next_run_id += 1;
-                cjk_run.clear();
-            }
+            flush_cjk(&mut cjk_run, &mut tokens);
             cur.push(ch);
         } else {
             flush_latin(&mut cur, &mut tokens);
-            if !cjk_run.is_empty() {
-                push_cjk_tokens(&cjk_run, next_run_id, &mut tokens);
-                next_run_id += 1;
-                cjk_run.clear();
-            }
+            flush_cjk(&mut cjk_run, &mut tokens);
         }
     }
     flush_latin(&mut cur, &mut tokens);
-    if !cjk_run.is_empty() {
-        push_cjk_tokens(&cjk_run, next_run_id, &mut tokens);
-    }
+    flush_cjk(&mut cjk_run, &mut tokens);
     tokens
 }
 

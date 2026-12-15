@@ -3,7 +3,7 @@
 //! floating subtitle snapshots, and system tray notifications.
 
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use jiff::ZonedDateTime;
 use thiserror::Error;
@@ -105,6 +105,24 @@ const fn speaker_belongs_to_source(speaker: SpeakerLabel, source: AudioSource) -
             )
         }
     }
+}
+
+/// Strips a Windows verbatim local-drive prefix (`\\?\<Drive>:\...`) while leaving UNC
+/// (`\\?\UNC\...`), volume-GUID (`\\?\Volume{...}\...`), and non-verbatim paths untouched.
+fn normalize_reveal_transcript_path(path: &Path) -> PathBuf {
+    let is_verbatim_disk = matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimDisk(_))
+    );
+    if is_verbatim_disk
+        && let Some(raw) = path.to_str()
+        && let Some(stripped) = raw.strip_prefix(r"\\?\")
+        && let [drive, b':', b'\\', ..] = stripped.as_bytes()
+        && drive.is_ascii_alphabetic()
+    {
+        return PathBuf::from(stripped);
+    }
+    path.to_path_buf()
 }
 
 type WallClock = Box<dyn Fn() -> ZonedDateTime + Send>;
@@ -817,15 +835,16 @@ where
         };
 
         if let Some(path) = writer.current_path() {
-            let display_name = path
+            let reveal_path = normalize_reveal_transcript_path(path);
+            let display_name = reveal_path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .map_or_else(|| path.display().to_string(), str::to_owned);
+                .map_or_else(|| reveal_path.display().to_string(), str::to_owned);
             self.tray.notify(&TrayNotification {
                 level: NotificationLevel::Info,
                 title: "Transcript Saved".to_owned(),
                 body: format!("Saved transcript: {display_name}"),
-                action: Some(NotificationAction::RevealTranscript(path.to_path_buf())),
+                action: Some(NotificationAction::RevealTranscript(reveal_path)),
             })?;
         }
 
@@ -1032,6 +1051,28 @@ mod tests {
         }
     }
 
+    fn assert_saved_transcript_notification(
+        notes: &[TrayNotification],
+        file_name: &str,
+        transcript_path: &Path,
+    ) {
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].level, NotificationLevel::Info);
+        assert_eq!(notes[0].title, "Transcript Saved");
+        assert!(notes[0].body.contains(file_name));
+        let expected_reveal = normalize_reveal_transcript_path(transcript_path);
+        assert!(
+            !expected_reveal
+                .to_str()
+                .is_some_and(|raw| raw.starts_with(r"\\?\")),
+            "RevealTranscript notification path must strip Windows verbatim disk prefix"
+        );
+        assert_eq!(
+            notes[0].action,
+            Some(NotificationAction::RevealTranscript(expected_reveal))
+        );
+    }
+
     #[test]
     fn auto_listen_onset_replays_prespeech_updates_overlay_saves_transcript_and_releases_worker() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -1140,16 +1181,11 @@ mod tests {
         );
         assert!(saved_text.contains("[20:31] Me: Shipping tomorrow morning.\n"));
 
-        let notes = fixture.tray_notes.lock().expect("read tray notes");
-        assert_eq!(notes.len(), 1);
-        assert_eq!(notes[0].level, NotificationLevel::Info);
-        assert_eq!(notes[0].title, "Transcript Saved");
-        assert!(notes[0].body.contains(file_name));
-        assert_eq!(
-            notes[0].action,
-            Some(NotificationAction::RevealTranscript(transcript_path))
+        assert_saved_transcript_notification(
+            &fixture.tray_notes.lock().expect("read tray notes"),
+            file_name,
+            &transcript_path,
         );
-        drop(notes);
 
         // 60 s idle shuts down inference worker to release VRAM.
         let idle_actions = coord.on_tick(61_400).expect("worker idle tick");
@@ -2255,5 +2291,29 @@ mod tests {
                 note.title
             );
         }
+    }
+
+    #[test]
+    fn normalize_reveal_transcript_path_strips_only_verbatim_local_drive_prefix() {
+        assert_eq!(
+            normalize_reveal_transcript_path(Path::new(
+                r"\\?\C:\Transcripts\202612252031 Sync.txt"
+            )),
+            PathBuf::from(r"C:\Transcripts\202612252031 Sync.txt")
+        );
+        assert_eq!(
+            normalize_reveal_transcript_path(Path::new(r"D:\Transcripts\202612252031 Sync.txt")),
+            PathBuf::from(r"D:\Transcripts\202612252031 Sync.txt")
+        );
+        assert_eq!(
+            normalize_reveal_transcript_path(Path::new(r"\\?\UNC\server\share\transcript.txt")),
+            PathBuf::from(r"\\?\UNC\server\share\transcript.txt")
+        );
+        assert_eq!(
+            normalize_reveal_transcript_path(Path::new(
+                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\transcript.txt"
+            )),
+            PathBuf::from(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\transcript.txt")
+        );
     }
 }

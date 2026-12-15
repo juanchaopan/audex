@@ -261,18 +261,10 @@ struct OverlayResources {
     final_text: ID2D1SolidColorBrush,
     partial_text: ID2D1SolidColorBrush,
     streaming_dot: ID2D1SolidColorBrush,
-    formats: OverlayTextFormats,
 }
 
 impl OverlayResources {
-    fn new(
-        render_target: &ID2D1RenderTarget,
-        dwrite: &IDWriteFactory,
-        font_dip: f32,
-        meta_dip: f32,
-    ) -> Result<Self, UiError> {
-        let formats = OverlayTextFormats::new(dwrite, font_dip, meta_dip)?;
-
+    fn new(render_target: &ID2D1RenderTarget) -> Result<Self, UiError> {
         Ok(Self {
             card_bg: create_solid_brush(render_target, rgba_u8(18, 20, 24, 0.88), "card_bg")?,
             card_border: create_solid_brush(
@@ -327,7 +319,6 @@ impl OverlayResources {
                 rgba_u8(56, 189, 248, 1.0),
                 "streaming_dot",
             )?,
-            formats,
         })
     }
 
@@ -699,24 +690,32 @@ fn layout_visible_lines(
     Ok((measured, selected_content_h))
 }
 
-fn measure_overlay_height_dip_with_formats(
+struct LaidOutOverlay {
+    metrics: OverlayMetrics,
+    content_left: f32,
+    content_right: f32,
+    selected_lines: Vec<MeasuredLine>,
+    selected_content_h: f32,
+    snug_surface_h: f32,
+}
+
+fn layout_overlay_snapshot(
     dwrite: &IDWriteFactory,
     formats: &OverlayTextFormats,
     snapshot: &SubtitleSnapshot,
     max_width_dip: f32,
     max_height_dip: f32,
-) -> Result<f32, UiError> {
-    if !snapshot.visible || snapshot.lines.is_empty() {
-        return Ok(0.0);
-    }
+) -> Result<LaidOutOverlay, UiError> {
     let metrics = OverlayMetrics::for_surface(snapshot.font_size_pt, max_width_dip, max_height_dip);
     let card_left = metrics.inset;
     let card_right = (max_width_dip - metrics.inset).max(card_left + 1.0);
+    let card_bottom = (max_height_dip - metrics.inset).max(metrics.inset + 1.0);
+    let card_max_h = (card_bottom - metrics.inset).max(1.0);
     let content_left = (card_left + metrics.pad_x).min(card_right - 1.0);
     let content_right = (card_right - metrics.pad_x).max(content_left + 1.0);
-    let max_content_h = (max_height_dip - metrics.inset * 2.0 - metrics.pad_y * 2.0).max(1.0);
+    let max_content_h = (card_max_h - metrics.pad_y * 2.0).max(1.0);
 
-    let (_, selected_content_h) = layout_visible_lines(
+    let (selected_lines, selected_content_h) = layout_visible_lines(
         dwrite,
         formats,
         &snapshot.lines,
@@ -730,7 +729,15 @@ fn measure_overlay_height_dip_with_formats(
         .ceil()
         .min(max_height_dip)
         .max(1.0);
-    Ok(snug_surface_h)
+
+    Ok(LaidOutOverlay {
+        metrics,
+        content_left,
+        content_right,
+        selected_lines,
+        selected_content_h,
+        snug_surface_h,
+    })
 }
 
 /// Measures the compact content-hugging `(width_dip, height_dip)` for `snapshot` bounded by
@@ -758,14 +765,9 @@ pub fn measure_overlay_surface_dip(
     let dwrite = create_dwrite_factory()?;
     let (font_dip, meta_dip) = compute_font_dips(snapshot.font_size_pt);
     let formats = OverlayTextFormats::new(&dwrite, font_dip, meta_dip)?;
-    let height_dip = measure_overlay_height_dip_with_formats(
-        &dwrite,
-        &formats,
-        snapshot,
-        max_width_dip,
-        max_height_dip,
-    )?;
-    Ok((max_width_dip, height_dip))
+    let laid_out =
+        layout_overlay_snapshot(&dwrite, &formats, snapshot, max_width_dip, max_height_dip)?;
+    Ok((max_width_dip, laid_out.snug_surface_h))
 }
 
 fn draw_measured_pill(
@@ -935,12 +937,29 @@ fn draw_measured_lines(
     }
 }
 
+fn clear_render_target_transparent(render_target: &ID2D1RenderTarget) -> Result<(), UiError> {
+    let clear_color = D2D1_COLOR_F {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.0,
+    };
+    // SAFETY: `render_target` is valid; clearing with alpha 0 yields a fully transparent surface.
+    unsafe {
+        render_target.BeginDraw();
+        render_target.Clear(Some(&raw const clear_color));
+        render_target
+            .EndDraw(None, None)
+            .map_err(win_err("ID2D1RenderTarget::EndDraw"))?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::cast_precision_loss)]
-fn draw_snapshot_onto_target(
+fn draw_laid_out_snapshot(
     render_target: &ID2D1RenderTarget,
-    dwrite: &IDWriteFactory,
-    res: &OverlayResources,
-    snapshot: &SubtitleSnapshot,
+    brushes: &OverlayResources,
+    laid_out: &LaidOutOverlay,
     width: u32,
     height: u32,
     dpi: f32,
@@ -952,41 +971,17 @@ fn draw_snapshot_onto_target(
         a: 0.0,
     };
 
-    if !snapshot.visible || snapshot.lines.is_empty() {
-        // SAFETY: `render_target` is valid; clearing with alpha 0 yields a fully transparent surface.
-        unsafe {
-            render_target.BeginDraw();
-            render_target.Clear(Some(&raw const clear_color));
-            render_target
-                .EndDraw(None, None)
-                .map_err(win_err("ID2D1RenderTarget::EndDraw"))?;
-        }
-        return Ok(());
-    }
-
     let dip_w = (width as f32) * 96.0 / dpi;
     let dip_h = (height as f32) * 96.0 / dpi;
-    let metrics = OverlayMetrics::for_surface(snapshot.font_size_pt, dip_w, dip_h);
+    let metrics = &laid_out.metrics;
 
     let card_left = metrics.inset;
     let card_right = (dip_w - metrics.inset).max(card_left + 1.0);
     let card_bottom = (dip_h - metrics.inset).max(metrics.inset + 1.0);
     let card_max_h = (card_bottom - metrics.inset).max(1.0);
-    let content_left = (card_left + metrics.pad_x).min(card_right - 1.0);
-    let content_right = (card_right - metrics.pad_x).max(content_left + 1.0);
     let max_content_h = (card_max_h - metrics.pad_y * 2.0).max(1.0);
 
-    let (selected_lines, selected_content_h) = layout_visible_lines(
-        dwrite,
-        &res.formats,
-        &snapshot.lines,
-        content_left,
-        content_right,
-        max_content_h,
-        &metrics,
-    )?;
-
-    let visible_content_h = selected_content_h.min(max_content_h);
+    let visible_content_h = laid_out.selected_content_h.min(max_content_h);
     let snug_card_h = (visible_content_h + metrics.pad_y * 2.0)
         .ceil()
         .min(card_max_h)
@@ -1017,9 +1012,9 @@ fn draw_snapshot_onto_target(
     let content_top = (card_top + metrics.pad_y).min(card_bottom - 1.0);
     let content_bottom = (card_bottom - metrics.pad_y).max(content_top + 1.0);
     let content_clip_rect = D2D_RECT_F {
-        left: content_left,
+        left: laid_out.content_left,
         top: content_top,
-        right: content_right,
+        right: laid_out.content_right,
         bottom: content_bottom,
     };
 
@@ -1027,10 +1022,10 @@ fn draw_snapshot_onto_target(
     unsafe {
         render_target.BeginDraw();
         render_target.Clear(Some(&raw const clear_color));
-        render_target.FillRoundedRectangle(&raw const card_rect, &res.card_bg);
+        render_target.FillRoundedRectangle(&raw const card_rect, &brushes.card_bg);
         render_target.DrawRoundedRectangle(
             &raw const card_border_rect,
-            &res.card_border,
+            &brushes.card_border,
             1.0,
             None,
         );
@@ -1038,10 +1033,10 @@ fn draw_snapshot_onto_target(
 
     draw_measured_lines(
         render_target,
-        res,
-        &selected_lines,
+        brushes,
+        &laid_out.selected_lines,
         content_clip_rect,
-        &metrics,
+        metrics,
     );
 
     // SAFETY: Always pair `BeginDraw` with `EndDraw`.
@@ -1054,6 +1049,28 @@ fn draw_snapshot_onto_target(
     Ok(())
 }
 
+#[allow(clippy::cast_precision_loss)]
+fn draw_snapshot_onto_target(
+    render_target: &ID2D1RenderTarget,
+    dwrite: &IDWriteFactory,
+    brushes: &OverlayResources,
+    snapshot: &SubtitleSnapshot,
+    width: u32,
+    height: u32,
+    dpi: f32,
+) -> Result<(), UiError> {
+    if !snapshot.visible || snapshot.lines.is_empty() {
+        return clear_render_target_transparent(render_target);
+    }
+
+    let (font_dip, meta_dip) = compute_font_dips(snapshot.font_size_pt);
+    let formats = OverlayTextFormats::new(dwrite, font_dip, meta_dip)?;
+    let dip_w = (width as f32) * 96.0 / dpi;
+    let dip_h = (height as f32) * 96.0 / dpi;
+    let laid_out = layout_overlay_snapshot(dwrite, &formats, snapshot, dip_w, dip_h)?;
+    draw_laid_out_snapshot(render_target, brushes, &laid_out, width, height, dpi)
+}
+
 fn render_subtitle_snapshot_surface(
     snapshot: &SubtitleSnapshot,
     width: u32,
@@ -1064,27 +1081,21 @@ fn render_subtitle_snapshot_surface(
         create_software_render_target(width, height, dpi)?;
 
     if !snapshot.visible || snapshot.lines.is_empty() {
-        let clear_color = D2D1_COLOR_F {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 0.0,
-        };
-        // SAFETY: `render_target` is valid; clearing with alpha 0 yields a fully transparent surface.
-        unsafe {
-            render_target.BeginDraw();
-            render_target.Clear(Some(&raw const clear_color));
-            render_target
-                .EndDraw(None, None)
-                .map_err(win_err("ID2D1RenderTarget::EndDraw"))?;
-        }
+        clear_render_target_transparent(&render_target)?;
         return Ok((wic_factory, wic_bitmap));
     }
 
     let dwrite = create_dwrite_factory()?;
-    let (font_dip, meta_dip) = compute_font_dips(snapshot.font_size_pt);
-    let res = OverlayResources::new(&render_target, &dwrite, font_dip, meta_dip)?;
-    draw_snapshot_onto_target(&render_target, &dwrite, &res, snapshot, width, height, dpi)?;
+    let brushes = OverlayResources::new(&render_target)?;
+    draw_snapshot_onto_target(
+        &render_target,
+        &dwrite,
+        &brushes,
+        snapshot,
+        width,
+        height,
+        dpi,
+    )?;
 
     Ok((wic_factory, wic_bitmap))
 }
@@ -1111,17 +1122,38 @@ pub fn render_subtitle_snapshot_fitted_png(
     dpi: f32,
 ) -> Result<Vec<u8>, UiError> {
     validate_dpi(dpi)?;
+    let _com = ComGuard::init_mta()?;
     let (max_width_dip, max_height_dip) = overlay_dimensions_dip(snapshot.font_size_pt);
-    let (surface_width_dip, surface_height_dip) = if !snapshot.visible || snapshot.lines.is_empty()
-    {
-        (max_width_dip, max_height_dip)
-    } else {
-        measure_overlay_surface_dip(snapshot, max_width_dip, max_height_dip)?
-    };
     let scale = dpi / 96.0;
-    let width_px = ((surface_width_dip * scale).round() as u32).max(1);
-    let height_px = ((surface_height_dip * scale).ceil() as u32).max(1);
-    render_subtitle_snapshot_png(snapshot, width_px, height_px, dpi)
+    let width_px = ((max_width_dip * scale).round() as u32).max(1);
+
+    if !snapshot.visible || snapshot.lines.is_empty() {
+        let height_px = ((max_height_dip * scale).ceil() as u32).max(1);
+        let (wic_factory, wic_bitmap, render_target) =
+            create_software_render_target(width_px, height_px, dpi)?;
+        clear_render_target_transparent(&render_target)?;
+        return encode_wic_bitmap_as_png(&wic_factory, &wic_bitmap, width_px, height_px);
+    }
+
+    let dwrite = create_dwrite_factory()?;
+    let (font_dip, meta_dip) = compute_font_dips(snapshot.font_size_pt);
+    let formats = OverlayTextFormats::new(&dwrite, font_dip, meta_dip)?;
+    let laid_out =
+        layout_overlay_snapshot(&dwrite, &formats, snapshot, max_width_dip, max_height_dip)?;
+    let height_px = ((laid_out.snug_surface_h * scale).ceil() as u32).max(1);
+
+    let (wic_factory, wic_bitmap, render_target) =
+        create_software_render_target(width_px, height_px, dpi)?;
+    let brushes = OverlayResources::new(&render_target)?;
+    draw_laid_out_snapshot(
+        &render_target,
+        &brushes,
+        &laid_out,
+        width_px,
+        height_px,
+        dpi,
+    )?;
+    encode_wic_bitmap_as_png(&wic_factory, &wic_bitmap, width_px, height_px)
 }
 
 /// Offscreen WARP software renderer implementing [`SubtitleRenderer`] for wiring & smoke tests.
@@ -1206,7 +1238,6 @@ struct OverlaySurfaceKey {
     width: u32,
     height: u32,
     dpi_bits: u32,
-    font_size_pt: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1225,7 +1256,6 @@ fn compute_overlay_placement(
     width_dip: f32,
     height_dip: f32,
     dpi: f32,
-    font_size_pt: u16,
     work_area: RECT,
 ) -> OverlayPlacement {
     let scale = dpi / 96.0;
@@ -1241,7 +1271,6 @@ fn compute_overlay_placement(
     let pos_x = (work_area.right - target_w - margin).max(work_area.left);
     let pos_y = (work_area.bottom - target_h - margin).max(work_area.top);
 
-    let clamped_font_pt = font_size_pt.clamp(MIN_SUBTITLE_FONT_SIZE, MAX_SUBTITLE_FONT_SIZE);
     OverlayPlacement {
         pos_x,
         pos_y,
@@ -1249,7 +1278,6 @@ fn compute_overlay_placement(
             width: u32::try_from(target_w).unwrap_or(1),
             height: u32::try_from(target_h).unwrap_or(1),
             dpi_bits: dpi.to_bits(),
-            font_size_pt: clamped_font_pt,
         },
     }
 }
@@ -1270,7 +1298,6 @@ impl CachedOverlaySurface {
     fn create(
         wic_factory: &IWICImagingFactory,
         d2d_factory: &ID2D1Factory,
-        dwrite_factory: &IDWriteFactory,
         key: OverlaySurfaceKey,
     ) -> Result<Self, UiError> {
         let dpi = f32::from_bits(key.dpi_bits);
@@ -1281,8 +1308,7 @@ impl CachedOverlaySurface {
             key.height,
             dpi,
         )?;
-        let (font_dip, meta_dip) = compute_font_dips(key.font_size_pt);
-        let resources = OverlayResources::new(&render_target, dwrite_factory, font_dip, meta_dip)?;
+        let resources = OverlayResources::new(&render_target)?;
         let mem_dc = OwnedMemoryDc::create_screen_compatible()?;
         let (stride, _) = checked_rgba_layout(key.width, key.height)?;
         let (dib, dib_bits, dib_len) = create_top_down_dib_section_raw(
@@ -1309,17 +1335,15 @@ impl CachedOverlaySurface {
     fn render_and_present(
         &mut self,
         hwnd: HWND,
-        dwrite: &IDWriteFactory,
-        snapshot: &SubtitleSnapshot,
+        laid_out: &LaidOutOverlay,
         pos_x: i32,
         pos_y: i32,
     ) -> Result<(), UiError> {
         let dpi = f32::from_bits(self.key.dpi_bits);
-        draw_snapshot_onto_target(
+        draw_laid_out_snapshot(
             &self.render_target,
-            dwrite,
             &self.resources,
-            snapshot,
+            laid_out,
             self.key.width,
             self.key.height,
             dpi,
@@ -1535,20 +1559,15 @@ impl Win32SubtitleOverlayWindow {
             &self.dwrite_factory,
             clamped_font_pt,
         )?;
-        let snug_height_dip = measure_overlay_height_dip_with_formats(
+        let laid_out = layout_overlay_snapshot(
             &self.dwrite_factory,
             formats,
             snapshot,
             effective_width_dip,
             effective_max_height_dip,
         )?;
-        let placement = compute_overlay_placement(
-            effective_width_dip,
-            snug_height_dip,
-            dpi,
-            clamped_font_pt,
-            work_area,
-        );
+        let placement =
+            compute_overlay_placement(effective_width_dip, laid_out.snug_surface_h, dpi, work_area);
         let key = placement.key;
         let pos_x = placement.pos_x;
         let pos_y = placement.pos_y;
@@ -1568,13 +1587,12 @@ impl Win32SubtitleOverlayWindow {
             self.cached_surface = Some(CachedOverlaySurface::create(
                 &self.wic_factory,
                 &self.d2d_factory,
-                &self.dwrite_factory,
                 key,
             )?);
         }
 
         if let Some(surface) = self.cached_surface.as_mut() {
-            surface.render_and_present(self.hwnd, &self.dwrite_factory, snapshot, pos_x, pos_y)?;
+            surface.render_and_present(self.hwnd, &laid_out, pos_x, pos_y)?;
         }
 
         if !self.visible {
@@ -1738,7 +1756,7 @@ mod tests {
             right: 200,
             bottom: 90,
         };
-        let placement = compute_overlay_placement(w32, h32, 96.0, 32, tiny_work);
+        let placement = compute_overlay_placement(w32, h32, 96.0, tiny_work);
         assert_eq!(placement.key.width, 184);
         assert_eq!(placement.key.height, 74);
         assert!(placement.pos_x >= tiny_work.left);
@@ -1818,9 +1836,9 @@ mod tests {
         let expected_bottom = work_area.bottom - margin;
         let expected_right = work_area.right - margin;
 
-        let p1 = compute_overlay_placement(width_dip, h1, 96.0, 12, work_area);
-        let p2 = compute_overlay_placement(width_dip, h2, 96.0, 12, work_area);
-        let p4 = compute_overlay_placement(width_dip, h4, 96.0, 12, work_area);
+        let p1 = compute_overlay_placement(width_dip, h1, 96.0, work_area);
+        let p2 = compute_overlay_placement(width_dip, h2, 96.0, work_area);
+        let p4 = compute_overlay_placement(width_dip, h4, 96.0, work_area);
 
         for (label, p) in [("1-line", p1), ("2-line", p2), ("4-line", p4)] {
             let h_i32 = i32::try_from(p.key.height).expect("height fits i32");
