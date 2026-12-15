@@ -11,7 +11,7 @@ flowchart TB
             App["audex-app (CLI, Startup Migrations, HKCU Run Wiring)"]
             UI["audex-ui (Win32 Tray, Settings & Catalog Dialog, Direct2D/DirectWrite Overlay)"]
             Audio["audex-audio (WASAPI Loopback + Mic, Hot-Plug Recovery, rubato 16 kHz)"]
-            VadDl["audex-inference (CPU Silero VAD v6.3, Worker IPC, Explicit Model Downloader)"]
+            VadDl["audex-inference (CPU Silero VAD v6.3, Worker IPC, Model Downloader)"]
             Core["audex-core (Domain State Machine, Model Catalog, Summarizer, Config/Migrations, Storage)"]
 
             App --> UI
@@ -30,13 +30,13 @@ flowchart TB
     AppData["%APPDATA%\\Audex\\ (Versioned config & state: V1 -> V2)"]
     ModelCache["%LOCALAPPDATA%\\Audex\\models\\ (Rebuildable SHA-256 verified ONNX cache)"]
     Transcripts["User Output Folder (<date> <time> <summary>.txt)"]
-    HF["Hugging Face Hub (Explicit User-Initiated Model Download Only)"]
+    HF["Hugging Face Hub (Auto Silero VAD + Explicit ASR/Add-on Downloads)"]
 
     Core --> AppData
     VadDl --> ModelCache
     Worker --> ModelCache
     Core --> Transcripts
-    VadDl -.->|"User-triggered download only"| HF
+    VadDl -.->|"Auto Silero VAD (Auto-listen) + user-triggered ASR/add-ons"| HF
 ```
 
 ## Metrics
@@ -63,7 +63,7 @@ flowchart TB
   - Zero network transmission of captured audio or generated transcripts.
   - Zero raw audio samples persisted to disk.
   - Transcript files written exclusively inside the user-configured output folder (with strict filename sanitization against path traversal and reserved Windows filenames).
-  - Explicit user-initiated model selection/download only (if remote model downloads are added in a future issue).
+  - Automatic background download is restricted strictly to the pinned, SHA-256-verified `Silero VAD v6.3` runtime component (1.2 MB, MIT) when `Auto-listen` mode is active and VAD is not installed; all ASR model profiles and optional add-on packs remain explicit user-initiated downloads only (with zero-network offline folder import supported for all models, including `Silero VAD v6.3`).
 - **Accessibility**: No formal accessibility certification metric recorded (standard readable UI with Windows HiDPI scaling and adjustable subtitle font size).
 - **Compatibility**: Windows 10 (21H2+) and Windows 11 x64; NVIDIA CUDA + vendor-neutral GPU (DirectML) with automatic CPU fallback.
 
@@ -84,7 +84,7 @@ No separate backend service, database server, cache, or message queue exists.
   - **Per-profile EP routing**: Dynamic INT8 models (`Zipformer`, `Moonshine`, `SenseVoice`, `Whisper int8`, `Parakeet int8`) and lightweight models (`Silero VAD v6.3` with 1 thread and spin-wait disabled, `pyannote-segmentation-3-0` int8, `3dspeaker_eres2net_base`) run on `CPUExecutionProvider` (`0 MB` VRAM, avoiding DirectML INT8 corruption/crashes and CUDA Memcpy slowdowns). Standard FP32/FP16 graphs (`Conv-TasNet`) run on DirectML or opt-in CUDA with CPU fallback; FP32 `Whisper` runs on opt-in CUDA with CPU fallback.
   - **Pinned model catalog & two-stage overlap handling**: Seven pinned ONNX ASR profiles across Ultra-light, Balanced, and High-accuracy tiers (Streaming Zipformer EN, Streaming Zipformer EN/ZH, Moonshine Base EN, SenseVoice CJK+EN, Whisper Base int8 99-lang, Parakeet-TDT 0.6B v3 int8, Whisper Base FP32 / optional Large-v3-Turbo); Silero VAD v6.3 (MIT) for auto-listen; CPU `pyannote-segmentation-3-0` (MIT) + `3dspeaker_eres2net_base` (Apache-2.0) for remote diarization (`Remote 1` / `Remote 2`) and overlap detection, gating optional on-demand 2-speaker `convtasnet-libri2mix-16k-onnx` (CC-BY-SA-4.0, user-downloaded with attribution in UI) during detected overlaps and degrading cleanly to `[Overlap]` when uninstalled or >2 remote speakers overlap.
   - **Filename summarization**: Pure-Rust zero-VRAM extractive keyphrase summarizer in `audex-core` (Unicode + CJK bigram scoring, Windows filename sanitization, `"Transcript"` fallback; zero neural summarizer overhead).
-  - **Explicit model acquisition**: Isolated `audex-inference::downloader` module using synchronous `ureq` with `rustls` (`ring` crypto provider, zero CMake/NASM build requirement on Windows), `rustls-platform-verifier` (Windows OS root certificate store verification, including corporate root CAs), `socks-proxy`, and Windows system/environment proxy discovery (`Win32_Networking_WinHttp` + `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY`), with streaming progress, cancellation, and SHA-256 verification into `%LOCALAPPDATA%\Audex\models\`, plus zero-network offline local directory import. Audio capture and transcription paths never open network connections.
+  - **Model acquisition**: Isolated `audex-inference::downloader` module using synchronous `ureq` with `rustls` (`ring` crypto provider, zero CMake/NASM build requirement on Windows), `rustls-platform-verifier` (Windows OS root certificate store verification, including corporate root CAs), `socks-proxy`, and Windows system/environment proxy discovery (`Win32_Networking_WinHttp` + `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY`), with streaming progress, cancellation, and SHA-256 verification into `%LOCALAPPDATA%\Audex\models\`, plus zero-network offline local directory import (including `Silero VAD v6.3`). Automatic background download is strictly limited to `Silero VAD v6.3` (1.2 MB, MIT) when `Auto-listen` is active and VAD is uninstalled; all ASR profiles and optional add-on packs require explicit user-initiated download. Audio capture and transcription paths never open network connections.
 - **Concurrency & Runtime Model**: Pure OS threads + `crossbeam-channel` bounded pipelines (no async runtime such as `tokio`). Dedicated threads isolate real-time WASAPI capture callbacks, CPU Silero VAD, parent↔worker stdio IPC, user-triggered model downloads, and the Win32 UI message loop.
 - **Build & Toolchain**: Cargo workspace with an exact pinned Rust toolchain in `rust-toolchain.toml` and committed `Cargo.lock`.
 - **Packaging**: Portable `.zip` archive and WiX Toolset `.msi` Windows installer bundling `audex.exe` plus `onnxruntime.dll` and `DirectML.dll` (`onnxruntime-directml 1.24.4`), built cleanly via CI and release workflows (large ASR model weights are never bundled).
@@ -110,7 +110,7 @@ Generated with `cargo init` / Cargo workspace manifests. Direct runtime and test
 - `ort` — ONNX Runtime Rust bindings (`load-dynamic`) with DirectML, opt-in CUDA, and CPU execution providers in `audex-inference` — MIT OR Apache-2.0
 - `rustfft` — Pure-Rust FFT for Mel filterbank and spectrogram feature extraction in `audex-inference` — MIT OR Apache-2.0
 - `serde_json` — JSON parsing and serialization for model tokenizers, catalog manifests, and worker IPC messages — MIT OR Apache-2.0
-- `ureq` — Synchronous HTTPS client (`rustls-no-provider`, `platform-verifier`, `socks-proxy`, `gzip`) isolated in `audex-inference::downloader` for explicit user-initiated model downloads only — MIT OR Apache-2.0
+- `ureq` — Synchronous HTTPS client (`rustls-no-provider`, `platform-verifier`, `socks-proxy`, `gzip`) isolated in `audex-inference::downloader` for automatic `Silero VAD v6.3` setup in `Auto-listen` mode and explicit user-initiated ASR/add-on model downloads only — MIT OR Apache-2.0
 - `rustls` — Modern TLS 1.2/1.3 client with `ring` crypto provider paired with `ureq` and `rustls-platform-verifier` in `audex-inference::downloader` — Apache-2.0 OR ISC OR MIT
 - `jiff` — Local wall-clock date/time formatting for `<date> <time> <summary>.txt` filenames and `[HH:MM]` utterance timestamps — MIT OR Unlicense
 - `rstest` (dev) — Parameterized tests and fixtures — MIT OR Apache-2.0
@@ -157,7 +157,7 @@ audex/
         storage/                 # Plain-text transcript formatting, extractive filename summarizer, safe atomic writer
         ports.rs                 # Traits implemented by audio, inference, and UI adapters
     audex-audio/                 # WASAPI loopback + mic capture, rubato resampling, hot-plug recovery, RMS meters; depends only on audex-core
-    audex-inference/             # CPU Silero VAD, --inference-worker IPC & ASR/diarization/Conv-TasNet runners, isolated user-initiated downloader; depends only on audex-core
+    audex-inference/             # CPU Silero VAD, --inference-worker IPC & ASR/diarization/Conv-TasNet runners, isolated model downloader (auto Silero VAD + explicit ASR/add-ons); depends only on audex-core
     audex-ui/                    # Win32 tray, Settings & Model Catalog dialog, Direct2D/DirectWrite overlay; depends only on audex-core
     audex-app/                   # Thin binary entrypoint wiring adapters, HKCU Run autostart, and CLI flags (--inference-worker, --smoke, etc.)
 ```
@@ -227,7 +227,7 @@ Git hooks are managed via native Git `core.hooksPath` pointing to `.githooks/` (
 | Contract | Skipped | — | Not applicable: single standalone desktop executable with no separate services or external API callers. |
 | End-to-end (incl. Smoke) | Enabled | `assert_cmd` + real compiled `audex.exe` on Windows | Launches `audex.exe` in a throwaway profile directory, verifying startup migrations, initialization, user journeys, and clean exit (`--smoke` / desktop smoke check). |
 | Performance and load | Enabled | `criterion` + sustained audio-replay resource harness | Runs via `/perf-test` manual workflow on GitHub `windows-2025` (`$0`/month) for CPU latency, idle RAM, and idle CPU, plus local `task perf` on the developer's GPU for CUDA/DirectML VRAM and latency verification. |
-| Security | Enabled (cases); DAST skipped | `cargo-nextest` security test cases | Verifies zero audio/transcript network calls, zero raw audio files on disk, path traversal/reserved filename sanitization, and malformed file resilience. Web DAST (ZAP/Nuclei) is skipped because Audex exposes no network server or listening port. |
+| Security | Enabled (cases); DAST skipped | `cargo-nextest` security test cases | Verifies zero audio/transcript network calls, zero automatic network calls for ASR profiles or optional add-on packs (auto-download strictly scoped to pinned `Silero VAD v6.3` in `Auto-listen`), zero raw audio files on disk, path traversal/reserved filename sanitization, and malformed file resilience. Web DAST (ZAP/Nuclei) is skipped because Audex exposes no network server or listening port. |
 | Migration | Enabled | `cargo-nextest` + `tempfile` | Verifies `previous -> new` upgrade on raw previous-version files, sequential execution order, version/checksum recording, and failure if an already-applied migration changes. |
 
 ### Metrics to Test Subjects Mapping
@@ -236,7 +236,7 @@ Git hooks are managed via native Git `core.hooksPath` pointing to `.githooks/` (
 |---|---|
 | Live subtitle latency (`<= 500 ms` streaming / `<= 1.0 s` final) & VAD trigger (`<= 300 ms`) | Performance and load (`criterion` + sustained audio-replay harness on CI CPU & local GPU) |
 | Idle RAM (`<= 150 MB`), idle CPU (`<= 2%`), idle VRAM (`0 MB`), profile VRAM tiers | Performance and load (resource harness on CI + local GPU) |
-| Zero audio/transcript network upload, zero raw audio persisted, safe transcript output path | Security test cases + Integration + SAST/SCA |
+| Zero audio/transcript network upload, scoped Silero VAD auto-download boundary, zero raw audio persisted, safe transcript output path | Security test cases + Integration + SAST/SCA |
 | Windows 10/11 x64 compatibility & CPU/GPU fallback | End-to-end & Integration on `windows-2025` CI + local CUDA/DirectML verification |
 | English UI text & confirmed screen designs | Component (Direct2D WARP offscreen screenshot baselines) |
 | Safe config/state schema upgrades across releases | Migration tests |
@@ -304,4 +304,4 @@ No staging environment exists, so six timings are active. Public GitHub reposito
 - **Custom secrets**: None required (no CI AI reviewer API key, no cloud deployment credentials, no external test accounts). Built-in `GITHUB_TOKEN` with least-privilege job permissions handles PR risk labeling, `risk-gate`, CodeQL SARIF upload, and GitHub Releases asset publishing.
 - **External test accounts**: None.
 
-Last changed: #7 (2026-12-14)
+Last changed: #12 (2026-12-14)

@@ -4,7 +4,7 @@
 
 Issue `#4` requires:
 1. Generating concise `<date> <time> <summary>.txt` transcript filenames locally within the low-VRAM hardware budget.
-2. Explicit user-initiated HTTPS model downloads with progress, cancellation, and SHA-256 verification into `%LOCALAPPDATA%\Audex\models\` (with zero background network calls and zero network access from audio/transcription code), plus offline directory import.
+2. Scoped HTTPS model downloads with progress, cancellation, and SHA-256 verification into `%LOCALAPPDATA%\Audex\models\` (automatic download strictly limited to `Silero VAD v6.3` in `Auto-listen` per ADR `0014`, explicit user-initiated download only for all ASR profiles and optional add-on packs, and zero network access from audio/transcription code), plus offline directory import.
 3. Pure-Rust audio Mel/STFT feature extraction, JSON tokenizer/IPC handling, and local wall-clock timestamp formatting without introducing an async runtime (`tokio`).
 
 ## Options Compared
@@ -24,13 +24,13 @@ Issue `#4` requires:
 
 ## Decision
 
-Adopt the **pure-Rust extractive keyphrase filename summarizer** in `audex-core`, and add **`ureq`** (isolated strictly to `audex-inference::downloader` for explicit user-initiated model downloads), **`rustfft`**, **`serde_json`**, and **`jiff`** as direct workspace dependencies.
+Adopt the **pure-Rust extractive keyphrase filename summarizer** in `audex-core`, and add **`ureq`** (isolated strictly to `audex-inference::downloader` for automatic `Silero VAD v6.3` setup in `Auto-listen` and explicit user-initiated ASR/add-on downloads), **`rustfft`**, **`serde_json`**, and **`jiff`** as direct workspace dependencies.
 
 ## Reasons
 
 - Meets all performance, VRAM, and CJK/English reliability requirements with zero extra model downloads or neural hallucination risk.
 - Preserves the pure OS-thread runtime architecture (no `tokio`) and `#![deny(unsafe_code)]` in `audex-core`.
-- Keeps network capability strictly isolated to user-initiated model downloads so security tests and code review can enforce zero network access in audio capture and transcription paths.
+- Keeps network capability strictly isolated to `audex-inference::downloader` (scoped auto-download for `Silero VAD v6.3` in `Auto-listen` and explicit user-initiated downloads for ASR/add-ons) so security tests and code review can enforce zero network access in audio capture and transcription paths.
 
 ## Costs
 
@@ -41,4 +41,4 @@ Adopt the **pure-Rust extractive keyphrase filename summarizer** in `audex-core`
 
 - If a future non-MVP issue requests abstractive multi-paragraph meeting notes (rather than short filename titles) and users opt into a dedicated local LLM tier.
 
-Last changed: #4 (2026-12-14)
+Last changed: #12 (2026-12-14)
