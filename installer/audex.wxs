@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+<Wix
+    xmlns="http://wixtoolset.org/schemas/v4/wxs"
+    xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui"
+    xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
   <Package
       Name="Audex"
       Manufacturer="Audex Contributors"
@@ -7,9 +10,36 @@
       UpgradeCode="7E4D8C1F-9B6A-4E53-A1C2-8F3D0B2E5A94"
       Scope="perMachine">
     <MajorUpgrade
+        Schedule="afterInstallInitialize"
         AllowSameVersionUpgrades="yes"
         DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
     <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="AudexIcon" SourceFile="installer\assets\audex.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AudexIcon" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <SetProperty Id="ARPINSTALLLOCATION" Value="[INSTALLFOLDER]" After="CostFinalize" />
+
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <Property Id="INSTALLFOLDER" Secure="yes" />
+    <Property Id="INSTALLDESKTOPSHORTCUT" Secure="yes" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch Audex" />
+    <Property Id="WixShellExecTarget" Value="[#AudexExe]" />
+
+    <WixVariable Id="WixUIDialogBmp" Value="installer\assets\wix-dialog.bmp" />
+    <WixVariable Id="WixUIBannerBmp" Value="installer\assets\wix-banner.bmp" />
+
+    <util:CloseApplication
+        Id="CloseAudex"
+        Target="audex.exe"
+        CloseMessage="yes"
+        EndSessionMessage="yes"
+        ElevatedCloseMessage="yes"
+        ElevatedEndSessionMessage="yes"
+        Timeout="5"
+        TerminateProcess="1"
+        RebootPrompt="no" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="Audex" />
@@ -18,6 +48,8 @@
     <StandardDirectory Id="ProgramMenuFolder">
       <Directory Id="ApplicationProgramsFolder" Name="Audex" />
     </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder" />
 
     <StandardDirectory Id="System64Folder" />
 
@@ -39,7 +71,8 @@
           Name="Audex"
           Description="Real-time local Windows audio transcription"
           Target="[INSTALLFOLDER]audex.exe"
-          WorkingDirectory="INSTALLFOLDER" />
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="AudexIcon" />
       <RemoveFolder Id="CleanUpStartMenuFolder" On="uninstall" />
       <RegistryValue
           Root="HKCU"
@@ -50,6 +83,30 @@
           KeyPath="yes" />
     </Component>
 
+    <Component
+        Id="AudexDesktopShortcut"
+        Directory="DesktopFolder"
+        Guid="*"
+        Condition="INSTALLDESKTOPSHORTCUT">
+      <Shortcut
+          Id="ApplicationDesktopShortcut"
+          Name="Audex"
+          Description="Real-time local Windows audio transcription"
+          Target="[INSTALLFOLDER]audex.exe"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="AudexIcon" />
+      <RegistryValue
+          Root="HKCU"
+          Key="Software\Audex\Installer"
+          Name="desktop_shortcut"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+    </Component>
+
+    <CustomActionRef Id="Wix4ShellExec_X64" />
+    <CustomActionRef Id="WixUIValidatePath_X64" />
+
     <CustomAction
         Id="RemoveAutostartRunEntry"
         Directory="System64Folder"
@@ -58,6 +115,10 @@
         Return="ignore" />
 
     <InstallExecuteSequence>
+      <Custom
+          Action="override Wix4CloseApplications_X64"
+          Before="RemoveExistingProducts"
+          Condition="VersionNT &gt; 400 AND NOT UPGRADINGPRODUCTCODE" />
       <Custom
           Action="RemoveAutostartRunEntry"
           Before="RemoveFiles"
@@ -69,6 +130,219 @@
       <ComponentRef Id="OnnxRuntimeDll" />
       <ComponentRef Id="DirectMlDll" />
       <ComponentRef Id="AudexStartMenuShortcut" />
+      <ComponentRef Id="AudexDesktopShortcut" />
     </Feature>
+
+    <UI Id="AudexUI">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Tahoma" Size="8" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Tahoma" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Tahoma" Size="9" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+
+      <DialogRef Id="BrowseDlg" />
+      <DialogRef Id="CancelDlg" />
+      <DialogRef Id="DiskCostDlg" />
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="InvalidDirDlg" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+      <DialogRef Id="WelcomeDlg" />
+      <DialogRef Id="ExitDialog" />
+      <DialogRef Id="MaintenanceWelcomeDlg" />
+      <DialogRef Id="MaintenanceTypeDlg" />
+      <DialogRef Id="VerifyReadyDlg" />
+
+      <Dialog Id="AudexInstallDirDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control
+            Id="BannerBitmap"
+            Type="Bitmap"
+            X="0"
+            Y="0"
+            Width="370"
+            Height="44"
+            TabSkip="yes"
+            Text="WixUI_Bmp_Banner" />
+        <Control
+            Id="Title"
+            Type="Text"
+            X="15"
+            Y="6"
+            Width="280"
+            Height="15"
+            Transparent="yes"
+            NoPrefix="yes"
+            Text="{\WixUI_Font_Title}Destination Folder" />
+        <Control
+            Id="Description"
+            Type="Text"
+            X="25"
+            Y="23"
+            Width="280"
+            Height="15"
+            Transparent="yes"
+            NoPrefix="yes"
+            Text="Choose where to install Audex and optional shortcuts" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+
+        <Control
+            Id="FolderLabel"
+            Type="Text"
+            X="20"
+            Y="60"
+            Width="320"
+            Height="15"
+            NoPrefix="yes"
+            Text="Install Audex to:" />
+        <Control
+            Id="Folder"
+            Type="PathEdit"
+            X="20"
+            Y="78"
+            Width="256"
+            Height="18"
+            Property="WIXUI_INSTALLDIR"
+            Indirect="yes" />
+        <Control
+            Id="ChangeFolder"
+            Type="PushButton"
+            X="282"
+            Y="78"
+            Width="64"
+            Height="18"
+            Text="&amp;Change..." />
+
+        <Control Id="ShortcutLine" Type="Line" X="20" Y="110" Width="326" Height="0" />
+
+        <Control
+            Id="DesktopShortcutCheckBox"
+            Type="CheckBox"
+            X="20"
+            Y="124"
+            Width="280"
+            Height="17"
+            Property="INSTALLDESKTOPSHORTCUT"
+            CheckBoxValue="1"
+            Text="Create Desktop shortcut" />
+        <Control
+            Id="StartMenuNote"
+            Type="Text"
+            X="34"
+            Y="144"
+            Width="312"
+            Height="16"
+            NoPrefix="yes"
+            Text="A Start Menu shortcut (Audex) is always created." />
+
+        <Control
+            Id="AdminNote"
+            Type="Text"
+            X="20"
+            Y="184"
+            Width="326"
+            Height="30"
+            NoPrefix="yes"
+            Text="Click Install to begin installing Audex. Administrator permission is required for per-machine installation." />
+
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="&amp;Back" />
+        <Control
+            Id="Install"
+            Type="PushButton"
+            X="236"
+            Y="243"
+            Width="56"
+            Height="17"
+            Default="yes"
+            ElevationShield="yes"
+            Text="&amp;Install" />
+        <Control
+            Id="Cancel"
+            Type="PushButton"
+            X="304"
+            Y="243"
+            Width="56"
+            Height="17"
+            Cancel="yes"
+            Text="Cancel" />
+      </Dialog>
+
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="AudexInstallDirDlg" Condition="NOT Installed" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Condition="Installed AND PATCH" />
+
+      <Publish Dialog="AudexInstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" />
+      <Publish Dialog="AudexInstallDirDlg" Control="ChangeFolder" Property="_BrowseProperty" Value="[WIXUI_INSTALLDIR]" Order="1" />
+      <Publish Dialog="AudexInstallDirDlg" Control="ChangeFolder" Event="SpawnDialog" Value="BrowseDlg" Order="2" />
+      <Publish Dialog="AudexInstallDirDlg" Control="Install" Event="DoAction" Value="WixUIValidatePath_X64" Order="1" />
+      <Publish
+          Dialog="AudexInstallDirDlg"
+          Control="Install"
+          Event="SpawnDialog"
+          Value="InvalidDirDlg"
+          Condition='WIXUI_INSTALLDIR_VALID&lt;&gt;"1"'
+          Order="2" />
+      <Publish
+          Dialog="AudexInstallDirDlg"
+          Control="Install"
+          Event="SetTargetPath"
+          Value="[WIXUI_INSTALLDIR]"
+          Condition='WIXUI_INSTALLDIR_VALID="1"'
+          Order="3" />
+      <Publish
+          Dialog="AudexInstallDirDlg"
+          Control="Install"
+          Event="EndDialog"
+          Value="Return"
+          Condition='WIXUI_INSTALLDIR_VALID="1"'
+          Order="4" />
+      <Publish Dialog="AudexInstallDirDlg" Control="Cancel" Event="SpawnDialog" Value="CancelDlg" />
+
+      <Publish Dialog="BrowseDlg" Control="OK" Event="DoAction" Value="WixUIValidatePath_X64" Order="1" />
+      <Publish
+          Dialog="BrowseDlg"
+          Control="OK"
+          Event="SpawnDialog"
+          Value="InvalidDirDlg"
+          Condition='WIXUI_INSTALLDIR_VALID&lt;&gt;"1"'
+          Order="2" />
+      <Publish
+          Dialog="BrowseDlg"
+          Control="OK"
+          Event="SetTargetPath"
+          Value="[_BrowseProperty]"
+          Condition='WIXUI_INSTALLDIR_VALID="1"'
+          Order="3" />
+      <Publish
+          Dialog="BrowseDlg"
+          Control="OK"
+          Event="EndDialog"
+          Value="Return"
+          Condition='WIXUI_INSTALLDIR_VALID="1"'
+          Order="4" />
+
+      <Publish
+          Dialog="ExitDialog"
+          Control="Finish"
+          Event="DoAction"
+          Value="Wix4ShellExec_X64"
+          Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT Installed"
+          Order="1" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
+
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
+
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="AudexInstallDirDlg" Condition="NOT Installed" Order="1" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Condition="Installed AND NOT PATCH" Order="2" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Condition="Installed AND PATCH" Order="2" />
+
+      <ui:WixUI Id="WixUI_Common" />
+    </UI>
   </Package>
 </Wix>

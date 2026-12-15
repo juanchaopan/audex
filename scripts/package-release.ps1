@@ -143,6 +143,12 @@ try {
         throw "WiX MSI validation failed for '$msiPath'."
     }
 
+    $verifyMsiScript = Join-Path $PSScriptRoot 'verify-msi.ps1'
+    & $verifyMsiScript -MsiPath $msiPath -ExpectedVersion $msiVersion
+    if ($LASTEXITCODE -ne 0) {
+        throw "MSI database verification failed for '$msiPath'."
+    }
+
     Write-Host "Packaged and validated artifacts for v${version} (MSI version ${msiVersion}):"
     Get-Item -LiteralPath $zipPath, $msiPath | ForEach-Object {
         $sizeKb = [Math]::Round($_.Length / 1KB, 1)
