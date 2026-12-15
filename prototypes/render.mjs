@@ -26,9 +26,16 @@ const targets = [
   { file: "settings-audio-subtitles.html", width: 760, height: 710 },
   { file: "subtitle-overlay-active.html", width: 680, height: 320 },
   { file: "subtitle-overlay-idle.html", width: 680, height: 320 },
+  { file: "app-icon-sizes.html", width: 720, height: 420 },
+  { file: "installer-wizard-welcome.html", width: 620, height: 460 },
+  { file: "installer-wizard-folder.html", width: 620, height: 460 },
+  { file: "installer-wizard-progress.html", width: 620, height: 460 },
+  { file: "installer-wizard-complete.html", width: 620, height: 460 },
 ];
 
+const filter = process.argv.slice(2);
 for (const t of targets) {
+  if (filter.length > 0 && !filter.includes(t.file)) continue;
   const srcUrl = pathToFileURL(path.join(root, t.file)).href;
   const outPng = path.join(outDir, t.file.replace(/\.html$/, ".png"));
   execFileSync(

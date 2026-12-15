@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Audex Application Icon — Multi-Resolution Preview</title>
+  <link rel="stylesheet" href="shared.css" />
+  <style>
+    body {
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .panel {
+      background: #ffffff;
+      border: 1px solid #d1d5db;
+      border-radius: 8px;
+      padding: 16px 18px;
+      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.08);
+    }
+    .panel-header {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      margin-bottom: 14px;
+    }
+    .panel-title {
+      font-size: 15px;
+      font-weight: 600;
+      color: #111827;
+    }
+    .panel-sub {
+      font-size: 12px;
+      color: #5c5c5c;
+    }
+    .row-grid {
+      display: grid;
+      grid-template-columns: 180px 1fr;
+      gap: 18px;
+      align-items: center;
+    }
+    .hero-box {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      padding: 16px;
+    }
+    .surfaces {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .surface {
+      border-radius: 6px;
+      padding: 14px 16px;
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .surface.light {
+      background: #f3f4f6;
+      border: 1px solid #e5e7eb;
+      color: #374151;
+    }
+    .surface.dark {
+      background: #1f242d;
+      border: 1px solid #303744;
+      color: #d1d5db;
+    }
+    .size-item {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+    }
+    .size-label {
+      font-size: 11px;
+      font-weight: 500;
+      opacity: 0.9;
+    }
+    .spec-footer {
+      margin-top: 12px;
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: 11.5px;
+      color: #4b5563;
+    }
+    .swatch {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      background: #f3f4f6;
+      border: 1px solid #e5e7eb;
+      border-radius: 999px;
+      padding: 2px 9px;
+    }
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      display: inline-block;
+    }
+  </style>
+</head>
+<body>
+  <div class="panel">
+    <div class="panel-header">
+      <div class="panel-title">Audex Brand Application Icon (installer/assets/audex.ico)</div>
+      <div class="panel-sub">Embedded in audex.exe · Shortcuts · Installed Apps (ARPPRODUCTICON)</div>
+    </div>
+
+    <div class="row-grid">
+      <div class="hero-box">
+        <svg width="144" height="144" viewBox="0 0 256 256" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#0a74cf" />
+              <stop offset="100%" stop-color="#005ba8" />
+            </linearGradient>
+          </defs>
+          <rect x="16" y="16" width="224" height="224" rx="44" fill="url(#bg)" />
+          <!-- Crisp geometric "A" matching tray.rs -->
+          <path d="M120 62 L74 182 M120 62 L166 182 M90 144 L150 144"
+                fill="none" stroke="#ffffff" stroke-width="22" stroke-linecap="round" stroke-linejoin="round" />
+          <!-- Subtle cyan 3-bar audio waveform accent in lower-right -->
+          <rect x="174" y="156" width="12" height="32" rx="6" fill="#38bdf8" />
+          <rect x="192" y="138" width="12" height="50" rx="6" fill="#38bdf8" />
+          <rect x="210" y="162" width="12" height="26" rx="6" fill="#7dd3fc" />
+        </svg>
+        <div class="size-label" style="color:#374151;">256×256 PNG Frame (Vista+ Shell)</div>
+      </div>
+
+      <div class="surfaces">
+        <div class="surface light" id="light-strip"></div>
+        <div class="surface dark" id="dark-strip"></div>
+      </div>
+    </div>
+
+    <div class="spec-footer">
+      <span class="swatch"><span class="dot" style="background:#0067c0;"></span>Badge #0067C0</span>
+      <span class="swatch"><span class="dot" style="background:#ffffff;border:1px solid #cbd5e1;"></span>Geometric "A" #FFFFFF</span>
+      <span class="swatch"><span class="dot" style="background:#38bdf8;"></span>Waveform Accent #38BDF8</span>
+      <span class="swatch">Frames: 16 · 24 · 32 · 48 · 64 · 256 px (32bpp RGBA)</span>
+    </div>
+  </div>
+
+  <script>
+    const sizes = [64, 48, 32, 24, 16];
+    function makeSvg(px) {
+      return `<svg width="${px}" height="${px}" viewBox="0 0 256 256" xmlns="http://www.w3.org/2000/svg">
+        <rect x="16" y="16" width="224" height="224" rx="44" fill="#0067c0" />
+        <path d="M120 62 L74 182 M120 62 L166 182 M90 144 L150 144"
+              fill="none" stroke="#ffffff" stroke-width="24" stroke-linecap="round" stroke-linejoin="round" />
+        <rect x="174" y="156" width="13" height="32" rx="6.5" fill="#38bdf8" />
+        <rect x="192" y="138" width="13" height="50" rx="6.5" fill="#38bdf8" />
+        <rect x="210" y="162" width="13" height="26" rx="6.5" fill="#7dd3fc" />
+      </svg>`;
+    }
+    for (const id of ["light-strip", "dark-strip"]) {
+      const el = document.getElementById(id);
+      for (const px of sizes) {
+        el.innerHTML += `<div class="size-item">${makeSvg(px)}<span class="size-label">${px}px</span></div>`;
+      }
+    }
+  </script>
+</body>
+</html>

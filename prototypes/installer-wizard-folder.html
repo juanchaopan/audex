@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Audex Setup Wizard — Destination Folder</title>
+  <link rel="stylesheet" href="shared.css" />
+  <style>
+    .msi-shell {
+      width: 580px;
+      height: 420px;
+      margin: 20px auto;
+      background: #f0f0f0;
+      border: 1px solid #8a8a8a;
+      border-radius: 6px;
+      box-shadow: var(--shadow-win);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .msi-titlebar {
+      height: 32px;
+      padding: 0 10px 0 12px;
+      background: #ffffff;
+      border-bottom: 1px solid #d9d9d9;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: #1a1a1a;
+    }
+    .msi-banner {
+      height: 68px;
+      padding: 12px 18px 12px 22px;
+      background: #ffffff;
+      border-bottom: 1px solid #d4d4d4;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .banner-title {
+      font-size: 14px;
+      font-weight: 600;
+      color: #111827;
+    }
+    .banner-sub {
+      font-size: 12px;
+      color: #4b5563;
+      margin-top: 3px;
+    }
+    .msi-content {
+      flex: 1;
+      padding: 24px 26px;
+      background: #f0f0f0;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    .path-block {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .path-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .msi-input {
+      flex: 1;
+      height: 26px;
+      padding: 0 8px;
+      background: #ffffff;
+      border: 1px solid #7a7a7a;
+      font-size: 12.5px;
+      color: #1a1a1a;
+      display: flex;
+      align-items: center;
+    }
+    .msi-check-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12.5px;
+      color: #1a1a1a;
+      margin-top: 4px;
+    }
+    .win-checkbox {
+      width: 14px;
+      height: 14px;
+      background: #ffffff;
+      border: 1px solid #5c5c5c;
+      border-radius: 2px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .note-text {
+      font-size: 11.5px;
+      color: #555555;
+      margin-left: 22px;
+    }
+    .msi-footer {
+      height: 50px;
+      padding: 0 18px;
+      background: #f0f0f0;
+      border-top: 1px solid #d4d4d4;
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+    .msi-btn {
+      min-width: 82px;
+      height: 26px;
+      padding: 0 14px;
+      font-size: 12px;
+      border-radius: 3px;
+      border: 1px solid #adadad;
+      background: #e1e1e1;
+      color: #1a1a1a;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+    }
+    .msi-btn.default {
+      border: 1.5px solid #0067c0;
+      background: #e5f1fb;
+      font-weight: 500;
+    }
+    .shield {
+      width: 12px;
+      height: 13px;
+      display: inline-block;
+    }
+  </style>
+</head>
+<body>
+  <div class="msi-shell">
+    <div class="msi-titlebar">
+      <div class="titlebar-left">
+        <svg width="16" height="16" viewBox="0 0 256 256"><rect x="16" y="16" width="224" height="224" rx="44" fill="#0067c0"/><path d="M120 62 L74 182 M120 62 L166 182 M90 144 L150 144" fill="none" stroke="#fff" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/><rect x="174" y="156" width="14" height="32" rx="7" fill="#38bdf8"/><rect x="192" y="138" width="14" height="50" rx="7" fill="#38bdf8"/><rect x="210" y="162" width="14" height="26" rx="7" fill="#7dd3fc"/></svg>
+        <span>Audex Setup</span>
+      </div>
+      <div class="win-controls"><span>&#x2715;</span></div>
+    </div>
+
+    <div class="msi-banner">
+      <div>
+        <div class="banner-title">Destination Folder</div>
+        <div class="banner-sub">Choose where to install Audex and optional shortcuts</div>
+      </div>
+      <svg width="42" height="42" viewBox="0 0 256 256"><rect x="16" y="16" width="224" height="224" rx="44" fill="#0067c0"/><path d="M120 62 L74 182 M120 62 L166 182 M90 144 L150 144" fill="none" stroke="#fff" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/><rect x="174" y="156" width="13" height="32" rx="6.5" fill="#38bdf8"/><rect x="192" y="138" width="13" height="50" rx="6.5" fill="#38bdf8"/><rect x="210" y="162" width="13" height="26" rx="6.5" fill="#7dd3fc"/></svg>
+    </div>
+
+    <div class="msi-content">
+      <div class="path-block">
+        <div style="font-size:12.5px;color:#1a1a1a;">Install Audex to:</div>
+        <div class="path-row">
+          <div class="msi-input">C:\Program Files\Audex\</div>
+          <span class="msi-btn">Change...</span>
+        </div>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:5px;padding-top:6px;border-top:1px solid #d8d8d8;">
+        <div class="msi-check-row">
+          <span class="win-checkbox"></span>
+          <span>Create Desktop shortcut</span>
+        </div>
+        <div class="note-text">A Start Menu shortcut (Audex) is always created.</div>
+      </div>
+
+      <div style="font-size:11.5px;color:#555555;margin-top:auto;">
+        Click Install to begin installing Audex. Administrator permission is required for per-machine installation.
+      </div>
+    </div>
+
+    <div class="msi-footer">
+      <span class="msi-btn">&lt; Back</span>
+      <span class="msi-btn default">
+        <svg class="shield" viewBox="0 0 16 16"><path d="M8 1 L14 3.2 V7.8 C14 11.4 11.4 14.1 8 15 C4.6 14.1 2 11.4 2 7.8 V3.2 Z" fill="#0067c0" stroke="#004578" stroke-width="1"/><path d="M8 2.2 V13.7 C10.7 12.9 12.8 10.6 12.8 7.8 V4.0 Z" fill="#facc15"/></svg>
+        Install
+      </span>
+      <span class="msi-btn" style="margin-left:10px;">Cancel</span>
+    </div>
+  </div>
+</body>
+</html>

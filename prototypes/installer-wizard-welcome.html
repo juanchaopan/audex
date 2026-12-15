@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Audex Setup Wizard — Welcome</title>
+  <link rel="stylesheet" href="shared.css" />
+  <style>
+    .msi-shell {
+      width: 580px;
+      height: 420px;
+      margin: 20px auto;
+      background: #f0f0f0;
+      border: 1px solid #8a8a8a;
+      border-radius: 6px;
+      box-shadow: var(--shadow-win);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .msi-titlebar {
+      height: 32px;
+      padding: 0 10px 0 12px;
+      background: #ffffff;
+      border-bottom: 1px solid #d9d9d9;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: #1a1a1a;
+    }
+    .msi-body {
+      flex: 1;
+      display: flex;
+      background: #ffffff;
+    }
+    .msi-sidebar {
+      width: 186px;
+      background: linear-gradient(165deg, #004e8c 0%, #0067c0 55%, #0078d4 100%);
+      color: #ffffff;
+      padding: 28px 18px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      border-right: 1px solid #d1d5db;
+    }
+    .sidebar-brand {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+      margin-top: 18px;
+    }
+    .sidebar-title {
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: 0.3px;
+    }
+    .sidebar-sub {
+      font-size: 11px;
+      color: rgba(255, 255, 255, 0.85);
+      text-align: center;
+    }
+    .sidebar-footer {
+      font-size: 10.5px;
+      color: rgba(255, 255, 255, 0.72);
+      text-align: center;
+    }
+    .msi-main {
+      flex: 1;
+      padding: 28px 26px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .msi-heading {
+      font-size: 18px;
+      font-weight: 600;
+      color: #111827;
+      line-height: 1.3;
+    }
+    .msi-text {
+      font-size: 12.5px;
+      color: #333333;
+      line-height: 1.55;
+    }
+    .msi-footer {
+      height: 50px;
+      padding: 0 18px;
+      background: #f0f0f0;
+      border-top: 1px solid #d4d4d4;
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+    .msi-btn {
+      min-width: 82px;
+      height: 26px;
+      padding: 0 14px;
+      font-size: 12px;
+      border-radius: 3px;
+      border: 1px solid #adadad;
+      background: #e1e1e1;
+      color: #1a1a1a;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .msi-btn.default {
+      border: 1.5px solid #0067c0;
+      background: #e5f1fb;
+      font-weight: 500;
+    }
+    .msi-btn.disabled {
+      color: #8c8c8c;
+      border-color: #cccccc;
+      background: #ececec;
+    }
+  </style>
+</head>
+<body>
+  <div class="msi-shell">
+    <div class="msi-titlebar">
+      <div class="titlebar-left">
+        <svg width="16" height="16" viewBox="0 0 256 256"><rect x="16" y="16" width="224" height="224" rx="44" fill="#0067c0"/><path d="M120 62 L74 182 M120 62 L166 182 M90 144 L150 144" fill="none" stroke="#fff" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/><rect x="174" y="156" width="14" height="32" rx="7" fill="#38bdf8"/><rect x="192" y="138" width="14" height="50" rx="7" fill="#38bdf8"/><rect x="210" y="162" width="14" height="26" rx="7" fill="#7dd3fc"/></svg>
+        <span>Audex Setup</span>
+      </div>
+      <div class="win-controls"><span>&#x2715;</span></div>
+    </div>
+
+    <div class="msi-body">
+      <div class="msi-sidebar">
+        <div class="sidebar-brand">
+          <svg width="80" height="80" viewBox="0 0 256 256">
+            <rect x="16" y="16" width="224" height="224" rx="44" fill="rgba(255,255,255,0.16)" stroke="rgba(255,255,255,0.35)" stroke-width="6"/>
+            <path d="M120 62 L74 182 M120 62 L166 182 M90 144 L150 144" fill="none" stroke="#ffffff" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+            <rect x="174" y="156" width="12" height="32" rx="6" fill="#38bdf8"/>
+            <rect x="192" y="138" width="12" height="50" rx="6" fill="#38bdf8"/>
+            <rect x="210" y="162" width="12" height="26" rx="6" fill="#7dd3fc"/>
+          </svg>
+          <div class="sidebar-title">Audex</div>
+          <div class="sidebar-sub">Local Windows Audio Transcription</div>
+        </div>
+        <div class="sidebar-footer">100% Local · Zero Cloud Upload</div>
+      </div>
+
+      <div class="msi-main">
+        <div class="msi-heading">Welcome to the Audex Setup Wizard</div>
+        <div class="msi-text">
+          The Setup Wizard will install Audex on your computer. Click Next to continue or Cancel to exit the Setup Wizard.
+        </div>
+        <div class="msi-text" style="color:#555555;">
+          If an earlier version of Audex is currently running, Setup will close it cleanly before updating application files.
+        </div>
+      </div>
+    </div>
+
+    <div class="msi-footer">
+      <span class="msi-btn disabled">&lt; Back</span>
+      <span class="msi-btn default">Next &gt;</span>
+      <span class="msi-btn" style="margin-left:10px;">Cancel</span>
+    </div>
+  </div>
+</body>
+</html>
