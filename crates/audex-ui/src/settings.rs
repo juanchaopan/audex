@@ -23,12 +23,13 @@ use audex_core::ports::TrayState;
 use crossbeam_channel::Sender;
 use tracing::warn;
 use windows::Win32::Foundation::{
-    COLORREF, ERROR_CANCELLED, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
+    COLORREF, ERROR_CANCELLED, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, CreateFontW, CreateSolidBrush, FONT_CHARSET, FONT_CLIP_PRECISION,
     FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_NORMAL, GetSysColorBrush, HBRUSH, HDC, InvalidateRect,
-    OPAQUE, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+    OPAQUE, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
+    SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Controls::{
@@ -36,6 +37,9 @@ use windows::Win32::UI::Controls::{
     INITCOMMONCONTROLSEX, InitCommonControlsEx, NMHDR, PBM_SETPOS, PBM_SETRANGE, PROGRESS_CLASSW,
     TBM_SETPOS, TBM_SETRANGE, TCIF_TEXT, TCITEMW, TCM_GETCURSEL, TCM_INSERTITEMW, TCN_SELCHANGE,
     TRACKBAR_CLASSW, WC_TABCONTROLW,
+};
+use windows::Win32::UI::HiDpi::{
+    AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
 use windows::Win32::UI::Shell::{
@@ -45,14 +49,16 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON,
     BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST,
-    CreateWindowExW, DefWindowProcW, EN_CHANGE, ES_AUTOHSCROLL, GetSystemMetrics, HMENU, ICON_BIG,
-    ICON_SMALL, IDC_ARROW, IDCANCEL, IsIconic, IsWindowVisible, LB_ADDSTRING, LB_GETCURSEL,
-    LB_RESETCONTENT, LB_SETCURSEL, LB_SETHORIZONTALEXTENT, LBN_SELCHANGE, LBS_NOTIFY, LoadCursorW,
-    SM_CXICON, SM_CXSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SYSTEM_METRICS_INDEX,
-    SendMessageW, SetForegroundWindow, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
-    WM_COMMAND, WM_CTLCOLORSTATIC, WM_HSCROLL, WM_NCDESTROY, WM_NOTIFY, WM_SETFONT, WM_SETICON,
-    WM_USER, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_GROUP, WS_HSCROLL,
-    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    CreateWindowExW, DefWindowProcW, EN_CHANGE, ES_AUTOHSCROLL, GetWindowRect, HMENU, HWND_BOTTOM,
+    ICON_BIG, ICON_SMALL, IDC_ARROW, IDCANCEL, IsIconic, IsWindowVisible, LB_ADDSTRING,
+    LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, LB_SETHORIZONTALEXTENT, LBN_SELCHANGE, LBS_NOTIFY,
+    LoadCursorW, MINMAXINFO, SM_CXICON, SM_CXSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_METRICS_INDEX, SendMessageW,
+    SetForegroundWindow, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
+    WM_COMMAND, WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_GETMINMAXINFO, WM_HSCROLL, WM_NCDESTROY,
+    WM_NOTIFY, WM_SETFONT, WM_SETICON, WM_SETREDRAW, WM_USER, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_GROUP, WS_HSCROLL, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -66,9 +72,19 @@ use crate::win_util::{
 };
 
 const SETTINGS_CLASS_NAME: &str = "AudexSettingsWindowClass";
-const SETTINGS_WIDTH: i32 = 760;
-const SETTINGS_HEIGHT: i32 = 760;
-const MODEL_LIST_HORIZONTAL_EXTENT_PX: usize = 1200;
+/// Logical (96-DPI) client-area width of the Audex Settings window in pixels.
+pub const SETTINGS_LOGICAL_CLIENT_WIDTH: i32 = 744;
+/// Logical (96-DPI) client-area height of the Audex Settings window in pixels, providing
+/// generous bottom margin (`20` logical px) below the `Save` and `Close` buttons.
+pub const SETTINGS_LOGICAL_CLIENT_HEIGHT: i32 = 706;
+const DEFAULT_DPI: u32 = 96;
+const MIN_SETTINGS_DPI: u32 = 48;
+const MAX_SETTINGS_DPI: u32 = 480;
+const SETTINGS_UI_FONT_LOGICAL_PX: i32 = 15;
+const MODEL_LIST_HORIZONTAL_EXTENT_LOGICAL_PX: i32 = 1200;
+const SETTINGS_WINDOW_STYLE: WINDOW_STYLE = WINDOW_STYLE(
+    WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_CLIPCHILDREN.0,
+);
 
 // Child control IDs
 const IDC_TAB_CONTROL: isize = 2000;
@@ -1009,8 +1025,114 @@ pub fn open_folder_in_explorer(path: &Path) -> Result<(), UiError> {
     Ok(())
 }
 
+/// Normalizes a Win32 DPI value, falling back to `96` when `0` and clamping to `48..=480`.
+const fn effective_dpi(dpi: u32) -> u32 {
+    if dpi == 0 {
+        DEFAULT_DPI
+    } else if dpi < MIN_SETTINGS_DPI {
+        MIN_SETTINGS_DPI
+    } else if dpi > MAX_SETTINGS_DPI {
+        MAX_SETTINGS_DPI
+    } else {
+        dpi
+    }
+}
+
+/// Scales a 96-DPI logical pixel coordinate or dimension to physical pixels for `dpi`,
+/// rounding to the nearest integer (`(logical_px * clamped_dpi + 48) / 96` for non-negative
+/// values) and treating `0` as `96` DPI.
+pub fn scale_logical_px(logical_px: i32, dpi: u32) -> i32 {
+    let clamped_dpi = i64::from(effective_dpi(dpi));
+    let numerator = i64::from(logical_px) * clamped_dpi;
+    let rounded = if numerator >= 0 {
+        (numerator + 48) / 96
+    } else {
+        (numerator - 48) / 96
+    };
+    i32::try_from(rounded).unwrap_or(if rounded >= 0 { i32::MAX } else { i32::MIN })
+}
+
+fn compute_outer_size_for_client_and_nc_dpi(
+    content_dpi: u32,
+    nc_dpi: u32,
+) -> Result<(i32, i32), UiError> {
+    let eff_content_dpi = effective_dpi(content_dpi);
+    let eff_nc_dpi = effective_dpi(nc_dpi);
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: scale_logical_px(SETTINGS_LOGICAL_CLIENT_WIDTH, eff_content_dpi),
+        bottom: scale_logical_px(SETTINGS_LOGICAL_CLIENT_HEIGHT, eff_content_dpi),
+    };
+    // SAFETY: `rect` is a valid writable `RECT`, `SETTINGS_WINDOW_STYLE` has no menu, and
+    // `eff_nc_dpi` is clamped to `48..=480`.
+    unsafe {
+        AdjustWindowRectExForDpi(
+            &raw mut rect,
+            SETTINGS_WINDOW_STYLE,
+            false,
+            WINDOW_EX_STYLE(0),
+            eff_nc_dpi,
+        )
+    }
+    .map_err(win_err("AdjustWindowRectExForDpi"))?;
+    Ok((rect.right - rect.left, rect.bottom - rect.top))
+}
+
+/// Computes the exact outer Win32 window `(width, height)` for the Audex Settings window at `dpi`
+/// by scaling the 96-DPI logical client area and adding DPI-accurate non-client borders and title
+/// bar via `AdjustWindowRectExForDpi`.
+pub fn compute_settings_outer_size(dpi: u32) -> Result<(i32, i32), UiError> {
+    compute_outer_size_for_client_and_nc_dpi(dpi, dpi)
+}
+
+fn scaled_model_list_horizontal_extent(dpi: u32) -> usize {
+    usize::try_from(scale_logical_px(
+        MODEL_LIST_HORIZONTAL_EXTENT_LOGICAL_PX,
+        dpi,
+    ))
+    .unwrap_or(1200)
+}
+
+fn window_dpi(hwnd: HWND) -> u32 {
+    // SAFETY: `hwnd` is a valid top-level Win32 window handle on this UI thread.
+    let raw = unsafe { GetDpiForWindow(hwnd) };
+    effective_dpi(raw)
+}
+
+fn enforce_tab_z_order(tab: HWND) {
+    // SAFETY: `tab` is a valid `WC_TABCONTROLW` child control; moving it to `HWND_BOTTOM` keeps
+    // every tab-page sibling control above the tab frame so `WC_TABCONTROLW` never overpaints them.
+    let _ = unsafe {
+        SetWindowPos(
+            tab,
+            Some(HWND_BOTTOM),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    };
+}
+
+fn force_repaint_settings(hwnd: HWND) {
+    // SAFETY: `hwnd` is a valid top-level Settings window on the UI thread; invalidating and
+    // immediately painting the window and all visible child controls prevents blank regions after
+    // tab switches, reopen from tray, or DPI relayout.
+    let _ = unsafe {
+        RedrawWindow(
+            Some(hwnd),
+            None,
+            None,
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        )
+    };
+}
+
 struct SettingsControls {
     tab: HWND,
+    placements: Vec<(HWND, [i32; 4])>,
     general_controls: Vec<HWND>,
     models_controls: Vec<HWND>,
     audio_controls: Vec<HWND>,
@@ -1045,16 +1167,19 @@ struct SettingsControls {
     font_value_label: HWND,
     footer_status: HWND,
     save_btn: HWND,
+    #[cfg_attr(not(test), allow(dead_code))]
+    close_btn: HWND,
 }
 
 struct SettingsWindowContext {
     state: SettingsFormState,
     controls: Rc<SettingsControls>,
     event_tx: Sender<UiEvent>,
-    _font: OwnedFont,
-    _icon_big: OwnedIcon,
-    _icon_small: OwnedIcon,
+    font: OwnedFont,
+    icon_big: OwnedIcon,
+    icon_small: OwnedIcon,
     error_bg_brush: OwnedBrush,
+    outer_size: (i32, i32),
     suppress_change_events: bool,
     is_valid: bool,
     vad_is_error: bool,
@@ -1103,10 +1228,10 @@ impl Win32SettingsWindow {
         let hinstance = current_hinstance()?;
         register_settings_class(hinstance)?;
 
-        let (x, y) = centered_window_origin(SETTINGS_WIDTH, SETTINGS_HEIGHT);
+        let (init_w, init_h) = compute_settings_outer_size(DEFAULT_DPI)?;
+        let (init_x, init_y) = centered_window_origin(init_w, init_h);
         let class_wide = to_wide_null(SETTINGS_CLASS_NAME);
         let title_wide = to_wide_null("Audex Settings");
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 
         // SAFETY: Class is registered above and UTF-16 strings are null-terminated.
         let hwnd = unsafe {
@@ -1114,11 +1239,11 @@ impl Win32SettingsWindow {
                 WINDOW_EX_STYLE(0),
                 PCWSTR(class_wide.as_ptr()),
                 PCWSTR(title_wide.as_ptr()),
-                style,
-                x,
-                y,
-                SETTINGS_WIDTH,
-                SETTINGS_HEIGHT,
+                SETTINGS_WINDOW_STYLE,
+                init_x,
+                init_y,
+                init_w,
+                init_h,
                 None,
                 None,
                 Some(hinstance),
@@ -1129,14 +1254,18 @@ impl Win32SettingsWindow {
 
         let mut guard = PendingWindowGuard::new(hwnd);
 
-        let font = create_ui_font();
+        let dpi = window_dpi(hwnd);
+        let (outer_w, outer_h) = compute_settings_outer_size(dpi)?;
+        let (x, y) = centered_window_origin(outer_w, outer_h);
+
+        let font = create_ui_font_for_dpi(dpi);
         let icon_big = OwnedIcon::from_raw(create_tray_hicon_sized(
             TrayState::Monitoring,
-            system_icon_size(SM_CXICON, 32),
+            system_icon_size_for_dpi(SM_CXICON, dpi, 32),
         )?);
         let icon_small = OwnedIcon::from_raw(create_tray_hicon_sized(
             TrayState::Monitoring,
-            system_icon_size(SM_CXSMICON, 16),
+            system_icon_size_for_dpi(SM_CXSMICON, dpi, 16),
         )?);
         let icon_big_handle = icon_big.handle();
         let icon_small_handle = icon_small.handle();
@@ -1147,16 +1276,20 @@ impl Win32SettingsWindow {
         let state = SettingsFormState::from_config(initial_config, default_output_dir);
         let is_valid = state.can_save();
         let vad_is_error = state.vad_row_view().is_error;
-        let controls = Rc::new(build_settings_controls(hwnd, hinstance, font.0, &state)?);
+        let controls = Rc::new(build_settings_controls(
+            hwnd, hinstance, font.0, dpi, &state,
+        )?);
+        enforce_tab_z_order(controls.tab);
 
         let context = Rc::new(RefCell::new(SettingsWindowContext {
             state,
             controls: Rc::clone(&controls),
             event_tx,
-            _font: font,
-            _icon_big: icon_big,
-            _icon_small: icon_small,
+            font,
+            icon_big,
+            icon_small,
             error_bg_brush,
+            outer_size: (outer_w, outer_h),
             suppress_change_events: false,
             is_valid,
             vad_is_error,
@@ -1165,10 +1298,19 @@ impl Win32SettingsWindow {
         let hwnd = guard.disarm();
         attach_window_context(hwnd, &context);
 
-        // SAFETY: `hwnd` is a valid top-level window on the UI thread, and both `HICON` handles
-        // are owned by `SettingsWindowContext` for the entire lifetime of `hwnd` (destroyed only
-        // after `DestroyWindow` completes in `Drop`).
+        // SAFETY: `hwnd` is a valid top-level window on the UI thread with `SettingsWindowContext`
+        // attached (so `WM_GETMINMAXINFO` allows exact DPI-scaled dimensions), and both `HICON`
+        // handles are owned by `SettingsWindowContext` for the entire lifetime of `hwnd`.
         unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                x,
+                y,
+                outer_w,
+                outer_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
             SendMessageW(
                 hwnd,
                 WM_SETICON,
@@ -1204,8 +1346,7 @@ impl Win32SettingsWindow {
 
     /// Shows the Settings window, restoring it if minimized, and brings it to the foreground.
     pub fn show_and_focus(&self) {
-        let should_refresh_audio =
-            self.context.borrow().state.active_tab == SettingsTab::AudioSubtitles;
+        let active_tab = self.context.borrow().state.active_tab;
         // SAFETY: `self.hwnd` is a valid top-level window on the UI thread; no `RefCell` borrow is held.
         unsafe {
             let show_cmd = if IsIconic(self.hwnd).as_bool() {
@@ -1216,9 +1357,12 @@ impl Win32SettingsWindow {
             let _ = ShowWindow(self.hwnd, show_cmd);
             let _ = SetForegroundWindow(self.hwnd);
         }
-        if should_refresh_audio {
-            refresh_audio_meters_from_ctx(&self.context);
+        match active_tab {
+            SettingsTab::Models => refresh_models_list_and_selection(&self.context),
+            SettingsTab::AudioSubtitles => refresh_audio_meters_from_ctx(&self.context),
+            SettingsTab::General => {}
         }
+        force_repaint_settings(self.hwnd);
     }
 
     /// Hides the Settings window without exiting the tray application.
@@ -1310,9 +1454,10 @@ fn init_common_controls() {
     });
 }
 
-fn system_icon_size(metric: SYSTEM_METRICS_INDEX, fallback: u32) -> u32 {
-    // SAFETY: `GetSystemMetrics` is a pure read-only Win32 query for system icon dimensions.
-    let raw = unsafe { GetSystemMetrics(metric) };
+fn system_icon_size_for_dpi(metric: SYSTEM_METRICS_INDEX, dpi: u32, fallback: u32) -> u32 {
+    let eff_dpi = effective_dpi(dpi);
+    // SAFETY: `GetSystemMetricsForDpi` is a pure read-only Win32 query for DPI-scaled icon sizes.
+    let raw = unsafe { GetSystemMetricsForDpi(metric, eff_dpi) };
     u32::try_from(raw)
         .ok()
         .filter(|&px| px > 0)
@@ -1320,12 +1465,13 @@ fn system_icon_size(metric: SYSTEM_METRICS_INDEX, fallback: u32) -> u32 {
         .clamp(16, 256)
 }
 
-fn create_ui_font() -> OwnedFont {
+fn create_ui_font_for_dpi(dpi: u32) -> OwnedFont {
     let face = to_wide_null("Segoe UI");
+    let font_height = -scale_logical_px(SETTINGS_UI_FONT_LOGICAL_PX, dpi);
     // SAFETY: `CreateFontW` creates a standard logical font; `OwnedFont` calls `DeleteObject` on drop.
     let font = unsafe {
         CreateFontW(
-            -15,
+            font_height,
             0,
             0,
             0,
@@ -1348,8 +1494,18 @@ fn centered_window_origin(width: i32, height: i32) -> (i32, i32) {
     let Ok(rect) = primary_work_area() else {
         return (120, 80);
     };
-    let x = rect.left + ((rect.right - rect.left - width) / 2).max(20);
-    let y = rect.top + ((rect.bottom - rect.top - height) / 2).max(20);
+    let avail_w = rect.right - rect.left;
+    let avail_h = rect.bottom - rect.top;
+    let x = if width >= avail_w {
+        rect.left
+    } else {
+        rect.left + (avail_w - width) / 2
+    };
+    let y = if height >= avail_h {
+        rect.top
+    } else {
+        rect.top + (avail_h - height) / 2
+    };
     (x, y)
 }
 
@@ -1378,7 +1534,7 @@ fn create_child(
             spec.ex_style,
             spec.class,
             PCWSTR(text_wide.as_ptr()),
-            WS_CHILD | WS_VISIBLE | spec.style,
+            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | spec.style,
             spec.x,
             spec.y,
             spec.w,
@@ -1409,19 +1565,21 @@ struct ControlFactory {
     parent: HWND,
     hinstance: HINSTANCE,
     font: windows::Win32::Graphics::Gdi::HFONT,
+    dpi: u32,
+    placements: Vec<(HWND, [i32; 4])>,
 }
 
 impl ControlFactory {
     fn child(
-        &self,
+        &mut self,
         class: PCWSTR,
         text: &str,
         style: WINDOW_STYLE,
         ex_style: WINDOW_EX_STYLE,
-        bounds: [i32; 4],
+        logical_bounds: [i32; 4],
         id: isize,
     ) -> Result<HWND, UiError> {
-        create_child(
+        let child = create_child(
             self.parent,
             self.hinstance,
             self.font,
@@ -1430,16 +1588,18 @@ impl ControlFactory {
                 text,
                 style,
                 ex_style,
-                x: bounds[0],
-                y: bounds[1],
-                w: bounds[2],
-                h: bounds[3],
+                x: scale_logical_px(logical_bounds[0], self.dpi),
+                y: scale_logical_px(logical_bounds[1], self.dpi),
+                w: scale_logical_px(logical_bounds[2], self.dpi),
+                h: scale_logical_px(logical_bounds[3], self.dpi),
                 id,
             },
-        )
+        )?;
+        self.placements.push((child, logical_bounds));
+        Ok(child)
     }
 
-    fn label(&self, text: &str, bounds: [i32; 4], id: isize) -> Result<HWND, UiError> {
+    fn label(&mut self, text: &str, bounds: [i32; 4], id: isize) -> Result<HWND, UiError> {
         self.child(
             w!("STATIC"),
             text,
@@ -1450,7 +1610,13 @@ impl ControlFactory {
         )
     }
 
-    fn button(&self, text: &str, bounds: [i32; 4], id: isize, style: u32) -> Result<HWND, UiError> {
+    fn button(
+        &mut self,
+        text: &str,
+        bounds: [i32; 4],
+        id: isize,
+        style: u32,
+    ) -> Result<HWND, UiError> {
         self.child(
             w!("BUTTON"),
             text,
@@ -1462,7 +1628,7 @@ impl ControlFactory {
     }
 
     fn edit(
-        &self,
+        &mut self,
         text: &str,
         extra_style: u32,
         bounds: [i32; 4],
@@ -1478,7 +1644,7 @@ impl ControlFactory {
         )
     }
 
-    fn progress(&self, bounds: [i32; 4], id: isize) -> Result<HWND, UiError> {
+    fn progress(&mut self, bounds: [i32; 4], id: isize) -> Result<HWND, UiError> {
         let bar = self.child(
             PROGRESS_CLASSW,
             "",
@@ -1517,12 +1683,15 @@ fn build_settings_controls(
     parent: HWND,
     hinstance: HINSTANCE,
     font: windows::Win32::Graphics::Gdi::HFONT,
+    dpi: u32,
     state: &SettingsFormState,
 ) -> Result<SettingsControls, UiError> {
-    let f = ControlFactory {
+    let mut f = ControlFactory {
         parent,
         hinstance,
         font,
+        dpi,
+        placements: Vec::new(),
     };
     let tab = f.child(
         WC_TABCONTROLW,
@@ -1536,9 +1705,9 @@ fn build_settings_controls(
     insert_tab_item(tab, 1, "Models");
     insert_tab_item(tab, 2, "Audio & Subtitles");
 
-    let general = build_general_tab(&f)?;
-    let models = build_models_tab(&f, state)?;
-    let audio = build_audio_tab(&f)?;
+    let general = build_general_tab(&mut f)?;
+    let models = build_models_tab(&mut f, state)?;
+    let audio = build_audio_tab(&mut f)?;
 
     let footer_status = f.label("Settings valid", [18, 658, 504, 24], IDC_FOOTER_STATUS)?;
     let save_btn = f.button(
@@ -1547,7 +1716,7 @@ fn build_settings_controls(
         IDC_SAVE_BTN,
         u32::try_from(BS_DEFPUSHBUTTON).unwrap_or(1),
     )?;
-    let _close_btn = f.button(
+    let close_btn = f.button(
         "Close",
         [638, 654, 90, 32],
         IDC_CLOSE_BTN,
@@ -1556,6 +1725,7 @@ fn build_settings_controls(
 
     Ok(SettingsControls {
         tab,
+        placements: f.placements,
         general_controls: general.all,
         models_controls: models.all,
         audio_controls: audio.all,
@@ -1590,6 +1760,7 @@ fn build_settings_controls(
         font_value_label: audio.font_value_label,
         footer_status,
         save_btn,
+        close_btn,
     })
 }
 
@@ -1605,7 +1776,7 @@ struct GeneralTabHandles {
     worker_idle_edit: HWND,
 }
 
-fn build_general_tab(f: &ControlFactory) -> Result<GeneralTabHandles, UiError> {
+fn build_general_tab(f: &mut ControlFactory) -> Result<GeneralTabHandles, UiError> {
     let push = u32::try_from(BS_PUSHBUTTON).unwrap_or(0);
     let radio = u32::try_from(BS_AUTORADIOBUTTON).unwrap_or(9);
     let check = u32::try_from(BS_AUTOCHECKBOX).unwrap_or(3);
@@ -1702,7 +1873,11 @@ struct ModelsTabHandles {
     attributions_label: HWND,
 }
 
-fn create_model_listbox(f: &ControlFactory, bounds: [i32; 4], id: isize) -> Result<HWND, UiError> {
+fn create_model_listbox(
+    f: &mut ControlFactory,
+    bounds: [i32; 4],
+    id: isize,
+) -> Result<HWND, UiError> {
     let list = f.child(
         w!("LISTBOX"),
         "",
@@ -1715,12 +1890,13 @@ fn create_model_listbox(f: &ControlFactory, bounds: [i32; 4], id: isize) -> Resu
         bounds,
         id,
     )?;
+    let horizontal_extent = scaled_model_list_horizontal_extent(f.dpi);
     // SAFETY: `list` is a valid `LISTBOX`; setting horizontal extent enables scrolling for long rows.
     unsafe {
         SendMessageW(
             list,
             LB_SETHORIZONTALEXTENT,
-            Some(WPARAM(MODEL_LIST_HORIZONTAL_EXTENT_PX)),
+            Some(WPARAM(horizontal_extent)),
             None,
         );
     }
@@ -1728,7 +1904,7 @@ fn create_model_listbox(f: &ControlFactory, bounds: [i32; 4], id: isize) -> Resu
 }
 
 fn build_models_tab(
-    f: &ControlFactory,
+    f: &mut ControlFactory,
     state: &SettingsFormState,
 ) -> Result<ModelsTabHandles, UiError> {
     let push = u32::try_from(BS_PUSHBUTTON).unwrap_or(0);
@@ -1855,7 +2031,7 @@ struct AudioTabHandles {
     font_value_label: HWND,
 }
 
-fn build_audio_tab(f: &ControlFactory) -> Result<AudioTabHandles, UiError> {
+fn build_audio_tab(f: &mut ControlFactory) -> Result<AudioTabHandles, UiError> {
     let check = u32::try_from(BS_AUTOCHECKBOX).unwrap_or(3);
     let lbl_capture = f.label("Live Dual-Source WASAPI Capture", [36, 56, 320, 22], 0)?;
     let recovery_status = f.label(
@@ -1954,6 +2130,7 @@ fn switch_visible_tab(controls: &SettingsControls, tab: SettingsTab) {
     show_tab(&controls.general_controls, tab == SettingsTab::General);
     show_tab(&controls.models_controls, tab == SettingsTab::Models);
     show_tab(&controls.audio_controls, tab == SettingsTab::AudioSubtitles);
+    enforce_tab_z_order(controls.tab);
 }
 
 fn sync_controls_from_state(ctx_rc: &Rc<RefCell<SettingsWindowContext>>) {
@@ -2169,7 +2346,10 @@ fn populate_model_listbox(
     empty_placeholder: &str,
 ) {
     // SAFETY: `list` is a valid Win32 `LISTBOX` child control; no `RefCell` borrow is held.
+    // Wrapping bulk updates in `WM_SETREDRAW(0..1)` followed by `RedrawWindow` prevents flicker
+    // and guarantees immediate painting with zero blank regions.
     unsafe {
+        SendMessageW(list, WM_SETREDRAW, Some(WPARAM(0)), None);
         SendMessageW(list, LB_RESETCONTENT, None, None);
         if lines.is_empty() {
             let wide = to_wide_null(empty_placeholder);
@@ -2193,6 +2373,13 @@ fn populate_model_listbox(
             let sel = selected_index.unwrap_or(usize::MAX);
             SendMessageW(list, LB_SETCURSEL, Some(WPARAM(sel)), None);
         }
+        SendMessageW(list, WM_SETREDRAW, Some(WPARAM(1)), None);
+        let _ = RedrawWindow(
+            Some(list),
+            None,
+            None,
+            RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_UPDATENOW,
+        );
     }
 }
 
@@ -2667,6 +2854,209 @@ fn register_settings_class(hinstance: HINSTANCE) -> Result<(), UiError> {
     )
 }
 
+fn handle_dpi_changed(
+    hwnd: HWND,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    ctx_rc: &Rc<RefCell<SettingsWindowContext>>,
+) {
+    let low_word = u32::try_from(wparam.0 & 0xFFFF).unwrap_or(0);
+    let new_dpi = if low_word > 0 {
+        effective_dpi(low_word)
+    } else {
+        window_dpi(hwnd)
+    };
+    let nc_dpi = window_dpi(hwnd);
+    let Ok((outer_w, outer_h)) = compute_outer_size_for_client_and_nc_dpi(new_dpi, nc_dpi) else {
+        return;
+    };
+
+    let suggested_ptr = lparam.0 as *const RECT;
+    let (anchor_x, anchor_y) = if suggested_ptr.is_null() {
+        let mut current = RECT::default();
+        // SAFETY: `hwnd` is a valid top-level window handle on this UI thread.
+        if unsafe { GetWindowRect(hwnd, &raw mut current) }.is_ok() {
+            (current.left, current.top)
+        } else {
+            centered_window_origin(outer_w, outer_h)
+        }
+    } else {
+        // SAFETY: `WM_DPICHANGED` passes a valid pointer to Windows' suggested `RECT` in `lparam`.
+        let suggested = unsafe { *suggested_ptr };
+        (suggested.left, suggested.top)
+    };
+
+    let controls = {
+        let Ok(mut ctx) = ctx_rc.try_borrow_mut() else {
+            return;
+        };
+        ctx.outer_size = (outer_w, outer_h);
+        Rc::clone(&ctx.controls)
+    };
+
+    // SAFETY: `hwnd` is a valid top-level window handle on the UI thread; no `RefCell` borrow held.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            anchor_x,
+            anchor_y,
+            outer_w,
+            outer_h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
+
+    // Create the new DPI-scaled font and apply it to every child control BEFORE replacing
+    // `ctx.font` so the previous `HFONT` is dropped only after no control references it.
+    let new_font = create_ui_font_for_dpi(new_dpi);
+    let new_font_handle = new_font.0;
+    if !new_font_handle.is_invalid() {
+        for &(child, _) in &controls.placements {
+            // SAFETY: Each `child` is a valid child HWND owned by `hwnd`; `new_font_handle` stays
+            // alive until moved into `ctx.font` immediately after this loop.
+            unsafe {
+                SendMessageW(
+                    child,
+                    WM_SETFONT,
+                    Some(WPARAM(new_font_handle.0 as usize)),
+                    Some(LPARAM(0)),
+                );
+            }
+        }
+        if let Ok(mut ctx) = ctx_rc.try_borrow_mut() {
+            ctx.font = new_font;
+        }
+    }
+
+    // Refresh icons for the new monitor DPI if creation succeeds; send `WM_SETICON` before
+    // dropping the previous `OwnedIcon` handles.
+    if let (Ok(raw_big), Ok(raw_small)) = (
+        create_tray_hicon_sized(
+            TrayState::Monitoring,
+            system_icon_size_for_dpi(SM_CXICON, new_dpi, 32),
+        ),
+        create_tray_hicon_sized(
+            TrayState::Monitoring,
+            system_icon_size_for_dpi(SM_CXSMICON, new_dpi, 16),
+        ),
+    ) {
+        let new_big = OwnedIcon::from_raw(raw_big);
+        let new_small = OwnedIcon::from_raw(raw_small);
+        // SAFETY: `hwnd` is valid; new `HICON` handles are kept alive in `ctx` before old icons drop.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(new_big.handle().0 as isize)),
+            );
+            SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(new_small.handle().0 as isize)),
+            );
+        }
+        if let Ok(mut ctx) = ctx_rc.try_borrow_mut() {
+            ctx.icon_big = new_big;
+            ctx.icon_small = new_small;
+        }
+    }
+
+    for &(child, [lx, ly, lw, lh]) in &controls.placements {
+        let sx = scale_logical_px(lx, new_dpi);
+        let sy = scale_logical_px(ly, new_dpi);
+        let sw = scale_logical_px(lw, new_dpi);
+        let sh = scale_logical_px(lh, new_dpi);
+        // SAFETY: `child` is a valid child HWND owned by `hwnd`; no `RefCell` borrow is held.
+        let _ = unsafe { SetWindowPos(child, None, sx, sy, sw, sh, SWP_NOZORDER | SWP_NOACTIVATE) };
+    }
+
+    let scaled_extent = scaled_model_list_horizontal_extent(new_dpi);
+    // SAFETY: Both handles are valid `LISTBOX` child controls owned by `hwnd`.
+    unsafe {
+        SendMessageW(
+            controls.installed_model_list,
+            LB_SETHORIZONTALEXTENT,
+            Some(WPARAM(scaled_extent)),
+            None,
+        );
+        SendMessageW(
+            controls.available_model_list,
+            LB_SETHORIZONTALEXTENT,
+            Some(WPARAM(scaled_extent)),
+            None,
+        );
+    }
+
+    enforce_tab_z_order(controls.tab);
+    force_repaint_settings(hwnd);
+}
+
+fn handle_get_minmax_info(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    ctx_rc: &Rc<RefCell<SettingsWindowContext>>,
+) -> LRESULT {
+    let mmi_ptr = lparam.0 as *mut MINMAXINFO;
+    if mmi_ptr.is_null() {
+        // SAFETY: Delegate when `lparam` is null.
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    // SAFETY: Let `DefWindowProcW` populate default monitor track limits, then ensure
+    // `ptMaxTrackSize` allows the exact DPI-scaled Settings dimensions so `Save` and
+    // `Close` are never truncated on smaller displays.
+    let _ = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    if let Ok(ctx) = ctx_rc.try_borrow() {
+        let (outer_w, outer_h) = ctx.outer_size;
+        // SAFETY: `WM_GETMINMAXINFO` passes a valid writable `MINMAXINFO` pointer.
+        unsafe {
+            let mmi = &mut *mmi_ptr;
+            mmi.ptMaxTrackSize.x = mmi.ptMaxTrackSize.x.max(outer_w);
+            mmi.ptMaxTrackSize.y = mmi.ptMaxTrackSize.y.max(outer_h);
+        }
+    }
+    LRESULT(0)
+}
+
+fn handle_settings_notify(
+    hwnd: HWND,
+    lparam: LPARAM,
+    ctx_rc: &Rc<RefCell<SettingsWindowContext>>,
+) -> bool {
+    let hdr_ptr = lparam.0 as *const NMHDR;
+    if hdr_ptr.is_null() {
+        return false;
+    }
+    // SAFETY: `WM_NOTIFY` passes a valid pointer to an `NMHDR` struct in `lparam`.
+    let hdr = unsafe { *hdr_ptr };
+    let controls = ctx_rc.try_borrow().ok().map(|ctx| Rc::clone(&ctx.controls));
+    if let Some(controls) = controls
+        && hdr.hwndFrom == controls.tab
+        && hdr.code == TCN_SELCHANGE
+    {
+        // SAFETY: `controls.tab` is a valid `WC_TABCONTROLW`; no `RefCell` borrow held.
+        let idx = unsafe { SendMessageW(controls.tab, TCM_GETCURSEL, None, None) }.0;
+        let new_tab = SettingsTab::from_index(idx);
+        if let Ok(mut ctx) = ctx_rc.try_borrow_mut() {
+            ctx.state.active_tab = new_tab;
+        }
+        switch_visible_tab(&controls, new_tab);
+        refresh_validation_ui(ctx_rc);
+        match new_tab {
+            SettingsTab::Models => refresh_models_list_and_selection(ctx_rc),
+            SettingsTab::AudioSubtitles => refresh_audio_meters_from_ctx(ctx_rc),
+            SettingsTab::General => {}
+        }
+        force_repaint_settings(hwnd);
+        return true;
+    }
+    false
+}
+
 unsafe extern "system" fn settings_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -2690,29 +3080,14 @@ unsafe extern "system" fn settings_wnd_proc(
             let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
             LRESULT(0)
         }
+        WM_GETMINMAXINFO => handle_get_minmax_info(hwnd, msg, wparam, lparam, &ctx_rc),
+        WM_DPICHANGED => {
+            handle_dpi_changed(hwnd, wparam, lparam, &ctx_rc);
+            LRESULT(0)
+        }
         WM_NOTIFY => {
-            let hdr_ptr = lparam.0 as *const NMHDR;
-            if !hdr_ptr.is_null() {
-                // SAFETY: `WM_NOTIFY` passes a valid pointer to an `NMHDR` struct in `lparam`.
-                let hdr = unsafe { *hdr_ptr };
-                let controls = ctx_rc.try_borrow().ok().map(|ctx| Rc::clone(&ctx.controls));
-                if let Some(controls) = controls
-                    && hdr.hwndFrom == controls.tab
-                    && hdr.code == TCN_SELCHANGE
-                {
-                    // SAFETY: `controls.tab` is a valid `WC_TABCONTROLW`; no `RefCell` borrow held.
-                    let idx = unsafe { SendMessageW(controls.tab, TCM_GETCURSEL, None, None) }.0;
-                    let new_tab = SettingsTab::from_index(idx);
-                    if let Ok(mut ctx) = ctx_rc.try_borrow_mut() {
-                        ctx.state.active_tab = new_tab;
-                    }
-                    switch_visible_tab(&controls, new_tab);
-                    refresh_validation_ui(&ctx_rc);
-                    if new_tab == SettingsTab::AudioSubtitles {
-                        refresh_audio_meters_from_ctx(&ctx_rc);
-                    }
-                    return LRESULT(0);
-                }
+            if handle_settings_notify(hwnd, lparam, &ctx_rc) {
+                return LRESULT(0);
             }
             // SAFETY: Delegate unhandled notifications to `DefWindowProcW`.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -3604,5 +3979,373 @@ mod tests {
         send_button_click(window.hwnd(), IDC_MODEL_DOWNLOAD);
         send_button_click(window.hwnd(), IDC_MODEL_CANCEL);
         assert!(event_rx.try_recv().is_err());
+    }
+
+    fn send_dpi_changed(hwnd: HWND, dpi: u32) {
+        let (outer_w, outer_h) = compute_settings_outer_size(dpi).expect("outer size for dpi");
+        let suggested = RECT {
+            left: 40,
+            top: 40,
+            right: 40 + outer_w,
+            bottom: 40 + outer_h,
+        };
+        let dpi_word = dpi as usize;
+        let wparam = WPARAM(dpi_word | (dpi_word << 16));
+        // SAFETY: `hwnd` is a valid `Win32SettingsWindow` on the current thread and `suggested`
+        // remains alive for the duration of the synchronous `SendMessageW` call.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_DPICHANGED,
+                Some(wparam),
+                Some(LPARAM((&raw const suggested) as isize)),
+            );
+        }
+    }
+
+    fn switch_tab_via_notify(hwnd: HWND, tab_ctrl: HWND, tab: SettingsTab) {
+        use windows::Win32::UI::Controls::TCM_SETCURSEL;
+
+        // SAFETY: `tab_ctrl` is a valid `WC_TABCONTROLW` child control owned by `hwnd`.
+        unsafe {
+            SendMessageW(tab_ctrl, TCM_SETCURSEL, Some(WPARAM(tab as usize)), None);
+        }
+        let nmhdr = NMHDR {
+            hwndFrom: tab_ctrl,
+            idFrom: usize::try_from(IDC_TAB_CONTROL).unwrap_or(0),
+            code: TCN_SELCHANGE,
+        };
+        // SAFETY: `hwnd` is valid and `nmhdr` remains alive for synchronous `SendMessageW`.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_NOTIFY,
+                Some(WPARAM(nmhdr.idFrom)),
+                Some(LPARAM((&raw const nmhdr) as isize)),
+            );
+        }
+    }
+
+    fn child_rect_in_parent_client(parent: HWND, child: HWND) -> RECT {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::ScreenToClient;
+
+        let mut rect = RECT::default();
+        // SAFETY: `child` is a valid Win32 control handle on the current thread.
+        unsafe { GetWindowRect(child, &raw mut rect) }.expect("GetWindowRect(child)");
+        let mut tl = POINT {
+            x: rect.left,
+            y: rect.top,
+        };
+        let mut br = POINT {
+            x: rect.right,
+            y: rect.bottom,
+        };
+        // SAFETY: `parent` is valid and `tl`/`br` are valid writable `POINT` structs.
+        unsafe {
+            let _ = ScreenToClient(parent, &raw mut tl);
+            let _ = ScreenToClient(parent, &raw mut br);
+        }
+        RECT {
+            left: tl.x,
+            top: tl.y,
+            right: br.x,
+            bottom: br.y,
+        }
+    }
+
+    fn is_window_below_in_z_order(upper: HWND, lower: HWND) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{GW_HWNDNEXT, GetWindow};
+
+        let mut cur = upper;
+        for _ in 0..256 {
+            // SAFETY: `cur` is a valid sibling child `HWND`; `GW_HWNDNEXT` walks toward the bottom
+            // of the sibling z-order.
+            let Ok(next) = (unsafe { GetWindow(cur, GW_HWNDNEXT) }) else {
+                return false;
+            };
+            if next.is_invalid() {
+                return false;
+            }
+            if next == lower {
+                return true;
+            }
+            cur = next;
+        }
+        false
+    }
+
+    #[test]
+    fn settings_outer_size_and_logical_bounds_fit_with_margin_across_hidpi_scales() {
+        // Verify scale_logical_px fallback and clamping behavior.
+        assert_eq!(scale_logical_px(100, 0), 100);
+        assert_eq!(scale_logical_px(100, 96), 100);
+        assert_eq!(scale_logical_px(100, 10), 50); // clamped to 48 DPI
+        assert_eq!(scale_logical_px(100, 960), 500); // clamped to 480 DPI
+        assert_eq!(scale_logical_px(15, 144), 23);
+
+        let (event_tx, _event_rx) = crossbeam_channel::bounded::<UiEvent>(8);
+        let window = Win32SettingsWindow::create(&AppConfig::default(), default_docs(), event_tx)
+            .expect("create hidden Win32SettingsWindow");
+        let controls = Rc::clone(&window.context.borrow().controls);
+
+        assert!(
+            controls.placements.iter().any(|&(h, _)| h == controls.tab),
+            "tab control must be tracked in placements"
+        );
+        assert!(
+            controls
+                .placements
+                .iter()
+                .any(|&(h, _)| h == controls.save_btn),
+            "Save button must be tracked in placements"
+        );
+        assert!(
+            controls
+                .placements
+                .iter()
+                .any(|&(h, _)| h == controls.close_btn),
+            "Close button must be tracked in placements"
+        );
+
+        for dpi in [96_u32, 120, 144, 168, 192] {
+            let scaled_client_w = scale_logical_px(SETTINGS_LOGICAL_CLIENT_WIDTH, dpi);
+            let scaled_client_h = scale_logical_px(SETTINGS_LOGICAL_CLIENT_HEIGHT, dpi);
+            let (outer_w, outer_h) =
+                compute_settings_outer_size(dpi).expect("compute outer size for dpi");
+            assert!(
+                outer_w > scaled_client_w,
+                "outer width {outer_w} must exceed scaled client width {scaled_client_w} at {dpi} DPI"
+            );
+            assert!(
+                outer_h > scaled_client_h,
+                "outer height {outer_h} must exceed scaled client height {scaled_client_h} at {dpi} DPI"
+            );
+
+            let min_margin = scale_logical_px(12, dpi);
+            for &(child, [lx, ly, lw, lh]) in &controls.placements {
+                let sx = scale_logical_px(lx, dpi);
+                let sy = scale_logical_px(ly, dpi);
+                let sw = scale_logical_px(lw, dpi);
+                let sh = scale_logical_px(lh, dpi);
+                assert!(
+                    sx >= 0 && sy >= 0 && sw > 0 && sh > 0,
+                    "control bounds must be positive at {dpi} DPI: [{sx}, {sy}, {sw}, {sh}]"
+                );
+                assert!(
+                    sx + sw <= scaled_client_w && sy + sh <= scaled_client_h,
+                    "control [{sx}, {sy}, {sw}, {sh}] exceeds scaled client {scaled_client_w}x{scaled_client_h} at {dpi} DPI"
+                );
+                if child == controls.save_btn || child == controls.close_btn {
+                    let bottom_margin = scaled_client_h - (sy + sh);
+                    assert!(
+                        bottom_margin >= min_margin,
+                        "footer button bottom margin {bottom_margin} < {min_margin} at {dpi} DPI"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn win32_settings_window_wm_dpichanged_scales_client_and_footer_buttons_without_clipping() {
+        use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+
+        let (event_tx, _event_rx) = crossbeam_channel::bounded::<UiEvent>(8);
+        let window = Win32SettingsWindow::create(&AppConfig::default(), default_docs(), event_tx)
+            .expect("create hidden Win32SettingsWindow");
+        let controls = Rc::clone(&window.context.borrow().controls);
+
+        for dpi in [96_u32, 120, 144, 168, 192] {
+            send_dpi_changed(window.hwnd(), dpi);
+
+            let mut client = RECT::default();
+            // SAFETY: `window.hwnd()` is a valid top-level window handle on this UI thread.
+            unsafe { GetClientRect(window.hwnd(), &raw mut client) }.expect("GetClientRect");
+            let expected_w = scale_logical_px(SETTINGS_LOGICAL_CLIENT_WIDTH, dpi);
+            let expected_h = scale_logical_px(SETTINGS_LOGICAL_CLIENT_HEIGHT, dpi);
+            let client_w = client.right - client.left;
+            let client_h = client.bottom - client.top;
+            assert_eq!(
+                (client_w, client_h),
+                (expected_w, expected_h),
+                "client rect must match DPI-scaled logical size at {dpi} DPI"
+            );
+
+            let min_margin = scale_logical_px(12, dpi);
+            let save_rect = child_rect_in_parent_client(window.hwnd(), controls.save_btn);
+            let close_rect = child_rect_in_parent_client(window.hwnd(), controls.close_btn);
+            for (name, rect) in [("Save", save_rect), ("Close", close_rect)] {
+                assert!(
+                    rect.left >= 0
+                        && rect.top >= 0
+                        && rect.right <= client_w
+                        && rect.bottom <= client_h,
+                    "{name} button {rect:?} clipped outside {client_w}x{client_h} client at {dpi} DPI"
+                );
+                let bottom_margin = client_h - rect.bottom;
+                assert!(
+                    bottom_margin >= min_margin,
+                    "{name} button bottom margin {bottom_margin} < {min_margin} at {dpi} DPI"
+                );
+            }
+            assert!(
+                save_rect.right < close_rect.left,
+                "Save ({save_rect:?}) and Close ({close_rect:?}) must not overlap at {dpi} DPI"
+            );
+        }
+    }
+
+    #[test]
+    fn win32_settings_window_clipping_styles_and_tab_z_order() {
+        use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongPtrW};
+
+        let (event_tx, _event_rx) = crossbeam_channel::bounded::<UiEvent>(8);
+        let window = Win32SettingsWindow::create(&AppConfig::default(), default_docs(), event_tx)
+            .expect("create hidden Win32SettingsWindow");
+        let controls = Rc::clone(&window.context.borrow().controls);
+
+        // SAFETY: `window.hwnd()` is a valid top-level window handle on this UI thread.
+        let top_style = unsafe { GetWindowLongPtrW(window.hwnd(), GWL_STYLE) }.cast_unsigned();
+        assert_ne!(
+            top_style & (WS_CLIPCHILDREN.0 as usize),
+            0,
+            "Settings window must set WS_CLIPCHILDREN"
+        );
+
+        for (name, ctrl) in [
+            ("tab", controls.tab),
+            ("installed_model_list", controls.installed_model_list),
+            ("available_model_list", controls.available_model_list),
+            ("save_btn", controls.save_btn),
+            ("close_btn", controls.close_btn),
+        ] {
+            // SAFETY: `ctrl` is a valid child window handle owned by `window`.
+            let style = unsafe { GetWindowLongPtrW(ctrl, GWL_STYLE) }.cast_unsigned();
+            assert_ne!(
+                style & (WS_CLIPSIBLINGS.0 as usize),
+                0,
+                "{name} must set WS_CLIPSIBLINGS"
+            );
+        }
+
+        assert!(
+            is_window_below_in_z_order(controls.installed_model_list, controls.tab),
+            "tab control must sit below installed_model_list in sibling z-order"
+        );
+        assert!(
+            is_window_below_in_z_order(controls.available_model_list, controls.tab),
+            "tab control must sit below available_model_list in sibling z-order"
+        );
+
+        // Verify tab remains at HWND_BOTTOM after tab switch and WM_DPICHANGED.
+        switch_tab_via_notify(window.hwnd(), controls.tab, SettingsTab::Models);
+        send_dpi_changed(window.hwnd(), 144);
+        assert!(
+            is_window_below_in_z_order(controls.installed_model_list, controls.tab),
+            "tab control must stay below installed_model_list after tab switch and DPI change"
+        );
+        assert!(
+            is_window_below_in_z_order(controls.available_model_list, controls.tab),
+            "tab control must stay below available_model_list after tab switch and DPI change"
+        );
+    }
+
+    #[test]
+    fn win32_tab_switches_and_hide_reopen_during_download_repaint_both_model_lists() {
+        use windows::Win32::Graphics::Gdi::GetUpdateRect;
+
+        let (event_tx, _event_rx) = crossbeam_channel::bounded::<UiEvent>(16);
+        let mut window =
+            Win32SettingsWindow::create(&AppConfig::default(), default_docs(), event_tx)
+                .expect("create Win32SettingsWindow");
+        let controls = Rc::clone(&window.context.borrow().controls);
+        let active_asr_id = AppConfig::default().active_model_profile;
+
+        let mut statuses = HashMap::new();
+        statuses.insert(
+            "parakeet-tdt-0.6b-v3-int8".to_owned(),
+            ModelInstallStatus::Installed,
+        );
+        window.update_model_statuses(statuses);
+        window.show_and_focus();
+
+        // Switch General -> Models and confirm both model listboxes are visible and painted.
+        switch_tab_via_notify(window.hwnd(), controls.tab, SettingsTab::Models);
+        for (name, list) in [
+            ("installed_model_list", controls.installed_model_list),
+            ("available_model_list", controls.available_model_list),
+        ] {
+            // SAFETY: `list` is a valid child listbox handle on this UI thread.
+            let visible = unsafe { IsWindowVisible(list) }.as_bool();
+            assert!(visible, "{name} must be visible on General -> Models");
+            // SAFETY: Passing `None` with `erase = false` queries whether a dirty paint rect remains.
+            let has_dirty = unsafe { GetUpdateRect(list, None, false) }.as_bool();
+            assert!(
+                !has_dirty,
+                "{name} must have no unrepainted dirty region after General -> Models"
+            );
+        }
+
+        // Switch Models -> Audio & Subtitles -> Models.
+        switch_tab_via_notify(window.hwnd(), controls.tab, SettingsTab::AudioSubtitles);
+        switch_tab_via_notify(window.hwnd(), controls.tab, SettingsTab::Models);
+        for (name, list) in [
+            ("installed_model_list", controls.installed_model_list),
+            ("available_model_list", controls.available_model_list),
+        ] {
+            // SAFETY: `list` is a valid child listbox handle on this UI thread.
+            assert!(
+                unsafe { IsWindowVisible(list) }.as_bool(),
+                "{name} must be visible on Audio & Subtitles -> Models"
+            );
+            // SAFETY: Query whether any unrepainted dirty region remains.
+            assert!(
+                !unsafe { GetUpdateRect(list, None, false) }.as_bool(),
+                "{name} must have no unrepainted dirty region after Audio & Subtitles -> Models"
+            );
+        }
+
+        // Hide Settings, push live download progress while hidden, then reopen via show_and_focus.
+        window.hide();
+        assert!(!window.is_visible());
+        window.update_download_progress(&active_asr_id, 65, 100);
+        window.show_and_focus();
+        assert!(window.is_visible());
+
+        let available_items = listbox_items(controls.available_model_list);
+        assert!(
+            available_items.iter().any(|line| line.contains("65%")),
+            "available_model_list must show updated 65% progress after reopen: {available_items:?}"
+        );
+        let expected_installed_name =
+            audex_core::catalog::find_profile("parakeet-tdt-0.6b-v3-int8")
+                .expect("catalog entry")
+                .display_name;
+        let installed_items = listbox_items(controls.installed_model_list);
+        assert!(
+            installed_items
+                .iter()
+                .any(|line| line.contains(expected_installed_name)),
+            "installed_model_list must retain installed models after reopen: {installed_items:?}"
+        );
+
+        for (name, list) in [
+            ("installed_model_list", controls.installed_model_list),
+            ("available_model_list", controls.available_model_list),
+        ] {
+            // SAFETY: `list` is a valid child listbox handle on this UI thread.
+            assert!(
+                unsafe { IsWindowVisible(list) }.as_bool(),
+                "{name} must be visible after hide/progress/show_and_focus"
+            );
+            // SAFETY: Query whether any unrepainted dirty region remains.
+            assert!(
+                !unsafe { GetUpdateRect(list, None, false) }.as_bool(),
+                "{name} must have no unrepainted dirty region after hide/progress/show_and_focus"
+            );
+        }
+
+        window.hide();
     }
 }
