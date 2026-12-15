@@ -5,61 +5,67 @@
 /// when completing the operation automatically starts listening.
 pub const AUTO_START_LISTENING_NOTE: &str = "Listening started automatically.";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum PolicyState {
+    #[default]
+    Ready,
+    WaitingForModels,
+    ManuallyPaused,
+}
+
 /// Pure per-run in-memory policy tracking manual pause and pending model-ready
 /// auto-start as defined in `.docs/design/rules.md` Sections 1 & 5.
 ///
-/// Every application run starts with `manually_paused = false` and
-/// `waiting_for_models = false`.
+/// Every application run starts in the ready state (neither manually paused nor
+/// waiting for required models).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AutoStartPolicy {
-    manually_paused: bool,
-    waiting_for_models: bool,
+    state: PolicyState,
 }
 
 impl AutoStartPolicy {
-    /// Creates a fresh per-run policy with both flags cleared.
+    /// Creates a fresh per-run policy with both manual pause and model-wait cleared.
     pub const fn new() -> Self {
         Self {
-            manually_paused: false,
-            waiting_for_models: false,
+            state: PolicyState::Ready,
         }
     }
 
     /// Returns `true` if the user explicitly paused listening via `Stop Listening`
     /// during this application run.
     pub const fn is_manually_paused(&self) -> bool {
-        self.manually_paused
+        matches!(self.state, PolicyState::ManuallyPaused)
     }
 
     /// Returns `true` if Audex is waiting for required local models to become ready
     /// so it can automatically start listening.
     pub const fn is_waiting_for_models(&self) -> bool {
-        self.waiting_for_models
+        matches!(self.state, PolicyState::WaitingForModels)
     }
 
     /// Records that active listening started successfully (`Monitoring` or `Listening`).
     ///
-    /// Clears both `manually_paused` and `waiting_for_models`.
+    /// Clears both manual pause and waiting-for-models state.
     pub fn on_listening_started(&mut self) {
-        self.manually_paused = false;
-        self.waiting_for_models = false;
+        self.state = PolicyState::Ready;
     }
 
     /// Records an explicit user click on `Stop Listening` in the tray menu.
     ///
-    /// Sets `manually_paused = true` and clears `waiting_for_models = false` so
+    /// Transitions into manual pause and clears any pending model wait so
     /// background model downloads, offline imports, mode switches, or `Set Active`
     /// changes never re-enable listening automatically during this run.
     pub fn on_manual_stop(&mut self) {
-        self.manually_paused = true;
-        self.waiting_for_models = false;
+        self.state = PolicyState::ManuallyPaused;
     }
 
     /// Records an explicit user click on `Start Listening` in the tray menu.
     ///
-    /// Clears `manually_paused = false` before evaluating readiness and opening capture.
+    /// Clears manual pause before evaluating readiness and opening capture.
     pub fn on_manual_start_attempt(&mut self) {
-        self.manually_paused = false;
+        if self.state == PolicyState::ManuallyPaused {
+            self.state = PolicyState::Ready;
+        }
     }
 
     /// Records that listening could not start or had to stop because required local
@@ -67,21 +73,23 @@ impl AutoStartPolicy {
     /// model, after rebuilding the model cache, or after switching to a mode/profile
     /// with missing files).
     ///
-    /// Arms `waiting_for_models = true` only when the user has not manually paused;
-    /// never overrides an existing `manually_paused = true`.
+    /// Arms waiting-for-models only when the user has not manually paused;
+    /// never overrides an active manual pause.
     pub fn on_missing_models_blocked(&mut self) {
-        if !self.manually_paused {
-            self.waiting_for_models = true;
+        if self.state != PolicyState::ManuallyPaused {
+            self.state = PolicyState::WaitingForModels;
         }
     }
 
     /// Records a non-model initialization or runtime failure (such as WASAPI audio
     /// hardware unavailability or Silero VAD runtime load failure).
     ///
-    /// Clears `waiting_for_models = false` so unrelated model downloads do not
-    /// re-trigger hardware or runtime errors.
+    /// Clears waiting-for-models so unrelated model downloads do not re-trigger
+    /// hardware or runtime errors, while preserving manual pause if set.
     pub fn on_non_model_error(&mut self) {
-        self.waiting_for_models = false;
+        if self.state == PolicyState::WaitingForModels {
+            self.state = PolicyState::Ready;
+        }
     }
 
     /// Returns `true` when all required models becoming ready should automatically
@@ -90,12 +98,13 @@ impl AutoStartPolicy {
     /// Auto-start triggers only when listening is not already active, the user has
     /// not manually paused, and the policy is armed waiting for required models.
     pub const fn should_auto_start_when_models_ready(&self, is_currently_active: bool) -> bool {
-        !is_currently_active && !self.manually_paused && self.waiting_for_models
+        !is_currently_active && matches!(self.state, PolicyState::WaitingForModels)
     }
 }
 
 /// Appends [`AUTO_START_LISTENING_NOTE`] to a notification `body` when `started`
-/// is `true`, avoiding double spaces when `body` is empty or ends with whitespace.
+/// is `true`, inserting sentence-ending punctuation when `body` does not already
+/// end with `.`, `!`, or `?` and avoiding double spaces.
 ///
 /// When `started` is `false`, returns `body` unchanged.
 pub fn append_auto_start_note(body: &str, started: bool) -> String {
@@ -106,8 +115,10 @@ pub fn append_auto_start_note(body: &str, started: bool) -> String {
     let trimmed = body.trim_end();
     if trimmed.is_empty() {
         AUTO_START_LISTENING_NOTE.to_owned()
-    } else {
+    } else if trimmed.ends_with(['.', '!', '?']) {
         format!("{trimmed} {AUTO_START_LISTENING_NOTE}")
+    } else {
+        format!("{trimmed}. {AUTO_START_LISTENING_NOTE}")
     }
 }
 
@@ -263,6 +274,21 @@ mod tests {
         assert_eq!(
             append_auto_start_note("Imported 2 model(s).\n", true),
             "Imported 2 model(s). Listening started automatically."
+        );
+        assert_eq!(
+            append_auto_start_note(
+                "Imported: Silero VAD. Failed: Streaming English: download is currently in progress; cancel it first",
+                true
+            ),
+            "Imported: Silero VAD. Failed: Streaming English: download is currently in progress; cancel it first. Listening started automatically."
+        );
+        assert_eq!(
+            append_auto_start_note("All models ready!", true),
+            "All models ready! Listening started automatically."
+        );
+        assert_eq!(
+            append_auto_start_note("Ready to transcribe?", true),
+            "Ready to transcribe? Listening started automatically."
         );
     }
 
