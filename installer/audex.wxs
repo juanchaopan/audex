@@ -10,7 +10,7 @@
       UpgradeCode="7E4D8C1F-9B6A-4E53-A1C2-8F3D0B2E5A94"
       Scope="perMachine">
     <MajorUpgrade
-        Schedule="afterInstallInitialize"
+        Schedule="afterInstallExecute"
         AllowSameVersionUpgrades="yes"
         DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
     <MediaTemplate EmbedCab="yes" />
@@ -22,6 +22,20 @@
 
     <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
     <Property Id="INSTALLFOLDER" Secure="yes" />
+    <Property Id="SAVED_INSTALLFOLDER">
+      <RegistrySearch
+          Id="FindSavedInstallFolder"
+          Root="HKLM"
+          Key="Software\Audex\Installer"
+          Name="InstallDir"
+          Type="raw" />
+    </Property>
+    <SetProperty
+        Id="INSTALLFOLDER"
+        Value="[SAVED_INSTALLFOLDER]"
+        Before="CostFinalize"
+        Sequence="both"
+        Condition="NOT INSTALLFOLDER AND SAVED_INSTALLFOLDER" />
     <Property Id="INSTALLDESKTOPSHORTCUT" Secure="yes" />
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch Audex" />
@@ -55,6 +69,12 @@
 
     <Component Id="AudexExecutable" Directory="INSTALLFOLDER" Guid="*">
       <File Id="AudexExe" Source="$(var.BinPath)" KeyPath="yes" />
+      <RegistryValue
+          Root="HKLM"
+          Key="Software\Audex\Installer"
+          Name="InstallDir"
+          Type="string"
+          Value="[INSTALLFOLDER]" />
     </Component>
 
     <Component Id="OnnxRuntimeDll" Directory="INSTALLFOLDER" Guid="*">
@@ -70,7 +90,7 @@
           Id="ApplicationStartMenuShortcut"
           Name="Audex"
           Description="Real-time local Windows audio transcription"
-          Target="[INSTALLFOLDER]audex.exe"
+          Target="[#AudexExe]"
           WorkingDirectory="INSTALLFOLDER"
           Icon="AudexIcon" />
       <RemoveFolder Id="CleanUpStartMenuFolder" On="uninstall" />
@@ -87,12 +107,12 @@
         Id="AudexDesktopShortcut"
         Directory="DesktopFolder"
         Guid="*"
-        Condition="INSTALLDESKTOPSHORTCUT">
+        Condition='INSTALLDESKTOPSHORTCUT = "1"'>
       <Shortcut
           Id="ApplicationDesktopShortcut"
           Name="Audex"
           Description="Real-time local Windows audio transcription"
-          Target="[INSTALLFOLDER]audex.exe"
+          Target="[#AudexExe]"
           WorkingDirectory="INSTALLFOLDER"
           Icon="AudexIcon" />
       <RegistryValue
@@ -117,8 +137,8 @@
     <InstallExecuteSequence>
       <Custom
           Action="override Wix4CloseApplications_X64"
-          Before="RemoveExistingProducts"
-          Condition="VersionNT &gt; 400 AND NOT UPGRADINGPRODUCTCODE" />
+          Before="RemoveFiles"
+          Condition='(NOT Installed OR REMOVE="ALL") AND VersionNT &gt; 400 AND NOT UPGRADINGPRODUCTCODE' />
       <Custom
           Action="RemoveAutostartRunEntry"
           Before="RemoveFiles"

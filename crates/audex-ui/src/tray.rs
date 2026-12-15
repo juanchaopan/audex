@@ -27,8 +27,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CheckMenuRadioItem, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, GetCursorPos, HCURSOR, HICON, ICONINFO, MF_BYCOMMAND, MF_GRAYED, MF_SEPARATOR,
-    MF_STRING, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PostMessageW, PostQuitMessage,
+    DefWindowProcW, EndMenu, GetCursorPos, HCURSOR, HICON, ICONINFO, MF_BYCOMMAND, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PostMessageW, PostQuitMessage,
     RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
     TrackPopupMenu, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION,
     WM_LBUTTONDBLCLK, WM_NCDESTROY, WM_NULL, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP,
@@ -483,7 +483,6 @@ struct TrayWindowContext {
     taskbar_created_msg: u32,
     show_settings_msg: u32,
     event_tx: Sender<UiEvent>,
-    dropping: bool,
 }
 
 impl TrayWindowContext {
@@ -557,7 +556,6 @@ impl Win32TrayHost {
             taskbar_created_msg,
             show_settings_msg,
             event_tx,
-            dropping: false,
         }));
 
         let hwnd = guard.disarm();
@@ -640,9 +638,6 @@ impl Win32TrayHost {
 
 impl Drop for Win32TrayHost {
     fn drop(&mut self) {
-        if let Ok(mut ctx) = self.context.try_borrow_mut() {
-            ctx.dropping = true;
-        }
         let data = base_notify_data(self.hwnd);
         // SAFETY: Removes our registered icon cleanly from the Windows notification area.
         let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &raw const data) };
@@ -684,6 +679,9 @@ fn emit_non_blocking(tx: &Sender<UiEvent>, event: UiEvent) {
 }
 
 fn request_graceful_exit(event_tx: &Sender<UiEvent>) {
+    // SAFETY: `EndMenu` safely dismisses any active modal popup menu on the calling UI thread
+    // so `TrackPopupMenu` exits immediately and does not stall `run_desktop_ui_loop` shutdown.
+    let _ = unsafe { EndMenu() };
     if let Err(err) = event_tx.try_send(UiEvent::ExitRequested) {
         warn!(
             error = %err,
@@ -827,7 +825,7 @@ unsafe extern "system" fn tray_wnd_proc(
 
     // Copy lightweight metadata inside a strictly scoped borrow and release it before any Win32
     // call (especially modal `TrackPopupMenu` or `DefWindowProcW`).
-    let (taskbar_created_msg, show_settings_msg, event_tx, dropping) = {
+    let (taskbar_created_msg, show_settings_msg, event_tx) = {
         let Ok(ctx) = ctx_rc.try_borrow() else {
             // SAFETY: Re-entrant call while borrowed; delegate safely to default proc.
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -836,7 +834,6 @@ unsafe extern "system" fn tray_wnd_proc(
             ctx.taskbar_created_msg,
             ctx.show_settings_msg,
             ctx.event_tx.clone(),
-            ctx.dropping,
         )
     };
 
@@ -894,12 +891,13 @@ unsafe extern "system" fn tray_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
-            if !dropping {
-                request_graceful_exit(&event_tx);
-                // SAFETY: The tray host window was destroyed externally outside `Win32TrayHost::drop`;
-                // post `WM_QUIT` so `GetMessageW` never stays alive without a tray host window.
-                unsafe { PostQuitMessage(0) };
-            }
+            // Normal `Win32TrayHost::drop` detaches `GWLP_USERDATA` before `DestroyWindow`, so
+            // `WM_DESTROY` only reaches this branch on external destruction. Emit directly and post
+            // a single `WM_QUIT` to avoid double `PostQuitMessage(0)` when `event_tx` is full/closed.
+            emit_non_blocking(&event_tx, UiEvent::ExitRequested);
+            // SAFETY: The tray host window was destroyed externally outside `Win32TrayHost::drop`;
+            // post `WM_QUIT` so `GetMessageW` never stays alive without a tray host window.
+            unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
         WM_POWERBROADCAST => {

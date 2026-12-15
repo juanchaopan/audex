@@ -26,13 +26,15 @@ function Assert-Condition {
     }
 }
 
-function Invoke-MsiQuery {
+function Invoke-MsiView {
     param(
         [object]$Database,
-        [string]$Sql
+        [string]$Sql,
+        [scriptblock]$RecordMapper,
+        [switch]$FirstOnly
     )
 
-    $rows = New-Object System.Collections.Generic.List[object]
+    $results = New-Object System.Collections.Generic.List[object]
     $view = $Database.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $Database, @($Sql))
     try {
         $view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null) | Out-Null
@@ -42,14 +44,13 @@ function Invoke-MsiQuery {
                 break
             }
             try {
-                $fieldCount = [int]$record.GetType().InvokeMember('FieldCount', 'GetProperty', $null, $record, $null)
-                $values = New-Object string[] $fieldCount
-                for ($i = 1; $i -le $fieldCount; $i++) {
-                    $values[$i - 1] = [string]$record.GetType().InvokeMember('StringData', 'GetProperty', $null, $record, @($i))
-                }
-                $rows.Add($values)
+                $mapped = & $RecordMapper $record
+                $results.Add($mapped)
             } finally {
                 [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($record)
+            }
+            if ($FirstOnly) {
+                break
             }
         }
     } finally {
@@ -60,7 +61,24 @@ function Invoke-MsiQuery {
         }
     }
 
-    return ,$rows
+    return ,$results
+}
+
+function Invoke-MsiQuery {
+    param(
+        [object]$Database,
+        [string]$Sql
+    )
+
+    return ,(Invoke-MsiView -Database $Database -Sql $Sql -RecordMapper {
+        param($record)
+        $fieldCount = [int]$record.GetType().InvokeMember('FieldCount', 'GetProperty', $null, $record, $null)
+        $values = New-Object string[] $fieldCount
+        for ($i = 1; $i -le $fieldCount; $i++) {
+            $values[$i - 1] = [string]$record.GetType().InvokeMember('StringData', 'GetProperty', $null, $record, @($i))
+        }
+        return ,$values
+    })
 }
 
 function Get-MsiStreamSize {
@@ -71,25 +89,14 @@ function Get-MsiStreamSize {
     )
 
     $sql = "SELECT ``Data`` FROM ``$Table`` WHERE ``Name``='$Name'"
-    $view = $Database.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $Database, @($sql))
-    try {
-        $view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null) | Out-Null
-        $record = $view.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $view, $null)
-        if ($null -eq $record) {
-            return -1
-        }
-        try {
-            return [int]$record.GetType().InvokeMember('DataSize', 'GetProperty', $null, $record, @(1))
-        } finally {
-            [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($record)
-        }
-    } finally {
-        try {
-            $view.GetType().InvokeMember('Close', 'InvokeMethod', $null, $view, $null) | Out-Null
-        } finally {
-            [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($view)
-        }
+    $sizes = Invoke-MsiView -Database $Database -Sql $sql -FirstOnly -RecordMapper {
+        param($record)
+        [int]$record.GetType().InvokeMember('DataSize', 'GetProperty', $null, $record, @(1))
     }
+    if ($sizes.Count -eq 0) {
+        return -1
+    }
+    return [int]$sizes[0]
 }
 
 $installer = New-Object -ComObject WindowsInstaller.Installer
@@ -170,7 +177,7 @@ try {
             Directory = 'ApplicationProgramsFolder'
             Name      = 'Audex'
             Component = 'AudexStartMenuShortcut'
-            Target    = '[INSTALLFOLDER]audex.exe'
+            Target    = '[#AudexExe]'
             WkDir     = 'INSTALLFOLDER'
             Icon      = 'AudexIcon'
         }
@@ -178,7 +185,7 @@ try {
             Directory = 'DesktopFolder'
             Name      = 'Audex'
             Component = 'AudexDesktopShortcut'
-            Target    = '[INSTALLFOLDER]audex.exe'
+            Target    = '[#AudexExe]'
             WkDir     = 'INSTALLFOLDER'
             Icon      = 'AudexIcon'
         }
@@ -204,8 +211,42 @@ try {
     }
     Assert-Condition ($components.ContainsKey('AudexDesktopShortcut')) "Component 'AudexDesktopShortcut' is missing."
     if ($components.ContainsKey('AudexDesktopShortcut')) {
-        Assert-Condition ($components['AudexDesktopShortcut'].Condition -eq 'INSTALLDESKTOPSHORTCUT') "Component 'AudexDesktopShortcut' condition expected 'INSTALLDESKTOPSHORTCUT', got '$($components['AudexDesktopShortcut'].Condition)'."
+        Assert-Condition ($components['AudexDesktopShortcut'].Condition -eq 'INSTALLDESKTOPSHORTCUT = "1"') "Component 'AudexDesktopShortcut' condition expected 'INSTALLDESKTOPSHORTCUT = `"1`"', got '$($components['AudexDesktopShortcut'].Condition)'."
     }
+
+    # 4b. Remember INSTALLFOLDER across Repair & Major Upgrades (Registry, RegLocator, AppSearch)
+    $regLocators = @{}
+    foreach ($row in (Invoke-MsiQuery -Database $database -Sql 'SELECT `Signature_`, `Root`, `Key`, `Name`, `Type` FROM `RegLocator`')) {
+        $regLocators[$row[0]] = @{
+            Root = [int]$row[1]
+            Key  = $row[2]
+            Name = $row[3]
+            Type = [int]$row[4]
+        }
+    }
+    Assert-Condition ($regLocators.ContainsKey('FindSavedInstallFolder')) "RegLocator 'FindSavedInstallFolder' is missing."
+    if ($regLocators.ContainsKey('FindSavedInstallFolder')) {
+        $loc = $regLocators['FindSavedInstallFolder']
+        Assert-Condition ($loc.Root -eq 2) "RegLocator 'FindSavedInstallFolder' Root expected 2 (HKLM), got $($loc.Root)."
+        Assert-Condition ($loc.Key -eq 'Software\Audex\Installer') "RegLocator 'FindSavedInstallFolder' Key expected 'Software\Audex\Installer', got '$($loc.Key)'."
+        Assert-Condition ($loc.Name -eq 'InstallDir') "RegLocator 'FindSavedInstallFolder' Name expected 'InstallDir', got '$($loc.Name)'."
+        Assert-Condition (($loc.Type -band 2) -ne 0) "RegLocator 'FindSavedInstallFolder' Type must include raw value flag (bit 1), got $($loc.Type)."
+    }
+
+    $appSearches = @{}
+    foreach ($row in (Invoke-MsiQuery -Database $database -Sql 'SELECT `Property`, `Signature_` FROM `AppSearch`')) {
+        $appSearches[$row[0]] = $row[1]
+    }
+    Assert-Condition ($appSearches.ContainsKey('SAVED_INSTALLFOLDER') -and $appSearches['SAVED_INSTALLFOLDER'] -eq 'FindSavedInstallFolder') "AppSearch must map 'SAVED_INSTALLFOLDER' to 'FindSavedInstallFolder'."
+
+    $hasInstallDirReg = $false
+    foreach ($row in (Invoke-MsiQuery -Database $database -Sql 'SELECT `Root`, `Key`, `Name`, `Value`, `Component_` FROM `Registry`')) {
+        if ([int]$row[0] -eq 2 -and $row[1] -eq 'Software\Audex\Installer' -and $row[2] -eq 'InstallDir' -and $row[3] -eq '[INSTALLFOLDER]' -and $row[4] -eq 'AudexExecutable') {
+            $hasInstallDirReg = $true
+            break
+        }
+    }
+    Assert-Condition $hasInstallDirReg "Registry table must save HKLM Software\Audex\Installer\InstallDir = '[INSTALLFOLDER]' in component 'AudexExecutable'."
 
     # 5. Wix4CloseApplication table & InstallExecuteSequence ordering
     $closeRows = Invoke-MsiQuery -Database $database -Sql 'SELECT `CloseApplication`, `Target`, `Attributes`, `TerminateExitCode`, `Timeout` FROM `Wix4CloseApplication`'
@@ -232,17 +273,42 @@ try {
     }
 
     $execSeq = @{}
-    foreach ($row in (Invoke-MsiQuery -Database $database -Sql 'SELECT `Action`, `Sequence` FROM `InstallExecuteSequence`')) {
-        $execSeq[$row[0]] = [int]$row[1]
+    foreach ($row in (Invoke-MsiQuery -Database $database -Sql 'SELECT `Action`, `Condition`, `Sequence` FROM `InstallExecuteSequence`')) {
+        $execSeq[$row[0]] = @{
+            Condition = $row[1]
+            Sequence  = [int]$row[2]
+        }
     }
-    foreach ($action in @('InstallInitialize', 'Wix4CloseApplications_X64', 'RemoveExistingProducts', 'RemoveFiles', 'InstallFiles', 'InstallFinalize')) {
+    foreach ($action in @('AppSearch', 'SetINSTALLFOLDER', 'CostFinalize', 'InstallInitialize', 'Wix4CloseApplications_X64', 'RemoveFiles', 'InstallFiles', 'RemoveExistingProducts', 'InstallFinalize')) {
         Assert-Condition ($execSeq.ContainsKey($action)) "InstallExecuteSequence is missing '$action'."
     }
-    if ($execSeq.ContainsKey('InstallInitialize') -and $execSeq.ContainsKey('Wix4CloseApplications_X64') -and $execSeq.ContainsKey('RemoveExistingProducts') -and $execSeq.ContainsKey('RemoveFiles') -and $execSeq.ContainsKey('InstallFiles')) {
-        Assert-Condition ($execSeq['Wix4CloseApplications_X64'] -gt $execSeq['InstallInitialize']) "Wix4CloseApplications_X64 must run after InstallInitialize so deferred termination is valid."
-        Assert-Condition ($execSeq['Wix4CloseApplications_X64'] -lt $execSeq['RemoveExistingProducts']) "Wix4CloseApplications_X64 must run before RemoveExistingProducts so running older versions close before upgrade removal."
-        Assert-Condition ($execSeq['Wix4CloseApplications_X64'] -lt $execSeq['RemoveFiles']) "Wix4CloseApplications_X64 must run before RemoveFiles so uninstall closes running Audex cleanly."
-        Assert-Condition ($execSeq['Wix4CloseApplications_X64'] -lt $execSeq['InstallFiles']) "Wix4CloseApplications_X64 must run before InstallFiles."
+    if ($execSeq.ContainsKey('AppSearch') -and $execSeq.ContainsKey('SetINSTALLFOLDER') -and $execSeq.ContainsKey('CostFinalize')) {
+        Assert-Condition ($execSeq['AppSearch'].Sequence -lt $execSeq['SetINSTALLFOLDER'].Sequence) "AppSearch must run before SetINSTALLFOLDER in InstallExecuteSequence."
+        Assert-Condition ($execSeq['SetINSTALLFOLDER'].Sequence -lt $execSeq['CostFinalize'].Sequence) "SetINSTALLFOLDER must run before CostFinalize in InstallExecuteSequence."
+        Assert-Condition ($execSeq['SetINSTALLFOLDER'].Condition -eq 'NOT INSTALLFOLDER AND SAVED_INSTALLFOLDER') "SetINSTALLFOLDER condition in InstallExecuteSequence expected 'NOT INSTALLFOLDER AND SAVED_INSTALLFOLDER', got '$($execSeq['SetINSTALLFOLDER'].Condition)'."
+    }
+    if ($execSeq.ContainsKey('InstallInitialize') -and $execSeq.ContainsKey('Wix4CloseApplications_X64') -and $execSeq.ContainsKey('RemoveFiles') -and $execSeq.ContainsKey('InstallFiles') -and $execSeq.ContainsKey('RemoveExistingProducts') -and $execSeq.ContainsKey('InstallFinalize')) {
+        Assert-Condition ($execSeq['InstallInitialize'].Sequence -lt $execSeq['Wix4CloseApplications_X64'].Sequence) "Wix4CloseApplications_X64 must run after InstallInitialize so deferred termination is valid."
+        Assert-Condition ($execSeq['Wix4CloseApplications_X64'].Sequence -lt $execSeq['RemoveFiles'].Sequence) "Wix4CloseApplications_X64 must run before RemoveFiles so uninstall and upgrade close running Audex before modifying files."
+        Assert-Condition ($execSeq['RemoveFiles'].Sequence -lt $execSeq['InstallFiles'].Sequence) "RemoveFiles must run before InstallFiles."
+        Assert-Condition ($execSeq['InstallFiles'].Sequence -lt $execSeq['RemoveExistingProducts'].Sequence) "RemoveExistingProducts must run after InstallFiles (MajorUpgrade Schedule='afterInstallExecute')."
+        Assert-Condition ($execSeq['RemoveExistingProducts'].Sequence -lt $execSeq['InstallFinalize'].Sequence) "RemoveExistingProducts must run before InstallFinalize."
+        $closeCond = $execSeq['Wix4CloseApplications_X64'].Condition
+        Assert-Condition ($closeCond -like '*(NOT Installed OR REMOVE="ALL")*' -and $closeCond -like '*NOT UPGRADINGPRODUCTCODE*') "Wix4CloseApplications_X64 condition must exclude non-uninstall repair and older-product upgrade pass, got '$closeCond'."
+    }
+
+    $uiSeq = @{}
+    foreach ($row in (Invoke-MsiQuery -Database $database -Sql 'SELECT `Action`, `Condition`, `Sequence` FROM `InstallUISequence`')) {
+        $uiSeq[$row[0]] = @{
+            Condition = $row[1]
+            Sequence  = [int]$row[2]
+        }
+    }
+    if ($uiSeq.ContainsKey('AppSearch') -and $uiSeq.ContainsKey('SetINSTALLFOLDER') -and $uiSeq.ContainsKey('CostFinalize')) {
+        Assert-Condition ($uiSeq['AppSearch'].Sequence -lt $uiSeq['SetINSTALLFOLDER'].Sequence) "AppSearch must run before SetINSTALLFOLDER in InstallUISequence."
+        Assert-Condition ($uiSeq['SetINSTALLFOLDER'].Sequence -lt $uiSeq['CostFinalize'].Sequence) "SetINSTALLFOLDER must run before CostFinalize in InstallUISequence."
+    } else {
+        Assert-Condition $false "InstallUISequence must include AppSearch, SetINSTALLFOLDER, and CostFinalize so interactive upgrades pre-populate the saved folder."
     }
 
     # 6. Dialog & ControlEvent checks (4-screen English wizard, no LicenseAgreementDlg)
@@ -323,6 +389,7 @@ try {
         }
     }
     Assert-Condition ($customActions.ContainsKey('SetARPINSTALLLOCATION') -and $customActions['SetARPINSTALLLOCATION'].Source -eq 'ARPINSTALLLOCATION' -and $customActions['SetARPINSTALLLOCATION'].Target -eq '[INSTALLFOLDER]') "CustomAction SetARPINSTALLLOCATION must set ARPINSTALLLOCATION=[INSTALLFOLDER]."
+    Assert-Condition ($customActions.ContainsKey('SetINSTALLFOLDER') -and $customActions['SetINSTALLFOLDER'].Source -eq 'INSTALLFOLDER' -and $customActions['SetINSTALLFOLDER'].Target -eq '[SAVED_INSTALLFOLDER]') "CustomAction SetINSTALLFOLDER must restore INSTALLFOLDER=[SAVED_INSTALLFOLDER]."
     Assert-Condition ($customActions.ContainsKey('RemoveAutostartRunEntry') -and $customActions['RemoveAutostartRunEntry'].Target -like '*HKCU\Software\Microsoft\Windows\CurrentVersion\Run*') "CustomAction RemoveAutostartRunEntry must remove HKCU Run Audex entry."
     Assert-Condition ($customActions.ContainsKey('Wix4ShellExec_X64') -and $customActions['Wix4ShellExec_X64'].Source -eq 'Wix4UtilCA_X64' -and $customActions['Wix4ShellExec_X64'].Target -eq 'WixShellExec') "CustomAction Wix4ShellExec_X64 must invoke WixShellExec from Wix4UtilCA_X64."
     Assert-Condition ($customActions.ContainsKey('Wix4CloseApplications_X64') -and $customActions['Wix4CloseApplications_X64'].Target -eq 'WixCloseApplications') "CustomAction Wix4CloseApplications_X64 must exist."

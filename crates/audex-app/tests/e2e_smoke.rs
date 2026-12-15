@@ -17,6 +17,7 @@ use audex_inference::ipc::{
     IpcAudioChunk, WorkerInitConfig, WorkerRequest, WorkerResponse, read_worker_response,
     write_audio_chunk, write_request,
 };
+use audex_ui::PNG_MAGIC;
 
 fn resolve_audex_bin_path() -> Option<PathBuf> {
     let bin_path = std::env::var("AUDEX_BIN").ok()?;
@@ -393,7 +394,6 @@ fn read_u32_be(bytes: &[u8], offset: usize) -> u32 {
 #[test]
 fn installer_app_icon_has_all_required_resolutions_and_valid_frames() {
     const EXPECTED_SIZES: [u32; 6] = [16, 24, 32, 48, 64, 256];
-    const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
     const ICONDIR_LEN: usize = 6;
     const ICONDIRENTRY_LEN: usize = 16;
     const BITMAPINFOHEADER_LEN: usize = 40;
@@ -465,7 +465,7 @@ fn installer_app_icon_has_all_required_resolutions_and_valid_frames() {
         let payload = &bytes[payload_offset..payload_end];
         if width == 256 {
             assert!(
-                payload.len() >= 24 && payload.starts_with(PNG_SIGNATURE),
+                payload.len() >= 24 && payload.starts_with(&PNG_MAGIC),
                 "256px icon frame must be PNG-compressed"
             );
             assert_eq!(&payload[12..16], b"IHDR", "256px PNG must begin with IHDR");
@@ -600,27 +600,34 @@ mod win32_pe_resources {
         counter.count
     }
 
-    fn query_version_string(version_block: &[u32], lang_cp: &str, key: &str) -> String {
-        let sub_block = to_wide_null(&format!("\\StringFileInfo\\{lang_cp}\\{key}"));
+    fn query_version_value(version_block: &[u32], sub_block: &str) -> (*const c_void, usize) {
+        let wide_sub_block = to_wide_null(sub_block);
         let mut value_ptr: *mut c_void = std::ptr::null_mut();
         let mut value_len: u32 = 0;
 
-        // SAFETY: `version_block` holds the buffer populated by `GetFileVersionInfoW`, `sub_block`
-        // is NUL-terminated UTF-16, and out-pointers are valid stack locations.
+        // SAFETY: `version_block` holds the buffer populated by `GetFileVersionInfoW`,
+        // `wide_sub_block` is NUL-terminated UTF-16, and out-pointers are valid stack locations.
         let ok = unsafe {
             VerQueryValueW(
                 version_block.as_ptr().cast(),
-                PCWSTR(sub_block.as_ptr()),
+                PCWSTR(wide_sub_block.as_ptr()),
                 &raw mut value_ptr,
                 &raw mut value_len,
             )
         };
         assert!(
-            ok.as_bool() && !value_ptr.is_null() && value_len > 0,
-            "missing StringFileInfo entry {lang_cp}\\{key}"
+            ok.as_bool() && !value_ptr.is_null(),
+            "VerQueryValueW failed for VERSIONINFO sub-block '{sub_block}'"
         );
+        let len = usize::try_from(value_len).expect("VerQueryValueW length fits usize");
+        (value_ptr.cast_const(), len)
+    }
 
-        let wide_len = usize::try_from(value_len).expect("value_len fits usize");
+    fn query_version_string(version_block: &[u32], lang_cp: &str, key: &str) -> String {
+        let sub_block = format!("\\StringFileInfo\\{lang_cp}\\{key}");
+        let (value_ptr, wide_len) = query_version_value(version_block, &sub_block);
+        assert!(wide_len > 0, "empty StringFileInfo entry {lang_cp}\\{key}");
+
         // SAFETY: `VerQueryValueW` guarantees `value_ptr` points to `wide_len` UTF-16 code units
         // inside `version_block` (which is 4-byte aligned and outlives this slice).
         let slice = unsafe { std::slice::from_raw_parts(value_ptr.cast::<u16>(), wide_len) };
@@ -658,25 +665,10 @@ mod win32_pe_resources {
 
     fn verify_fixed_file_info(version_block: &[u32], pkg_version: &str) {
         const VS_FFI_SIGNATURE: u32 = 0xFEEF_04BD;
-        let root_query = to_wide_null("\\");
-        let mut fixed_ptr: *mut c_void = std::ptr::null_mut();
-        let mut fixed_len: u32 = 0;
-
-        // SAFETY: `version_block` is a valid `GetFileVersionInfoW` buffer and `root_query` is NUL-terminated.
-        let ok = unsafe {
-            VerQueryValueW(
-                version_block.as_ptr().cast(),
-                PCWSTR(root_query.as_ptr()),
-                &raw mut fixed_ptr,
-                &raw mut fixed_len,
-            )
-        };
+        let (fixed_ptr, fixed_len) = query_version_value(version_block, "\\");
         assert!(
-            ok.as_bool()
-                && !fixed_ptr.is_null()
-                && usize::try_from(fixed_len).expect("fixed_len fits usize")
-                    >= std::mem::size_of::<VS_FIXEDFILEINFO>(),
-            "failed to query VS_FIXEDFILEINFO from VERSIONINFO"
+            fixed_len >= std::mem::size_of::<VS_FIXEDFILEINFO>(),
+            "VS_FIXEDFILEINFO size {fixed_len} is smaller than expected"
         );
 
         // SAFETY: `VerQueryValueW` returned a non-null pointer to at least `size_of::<VS_FIXEDFILEINFO>()`
@@ -720,21 +712,10 @@ mod win32_pe_resources {
     }
 
     fn read_translation_code(version_block: &[u32]) -> String {
-        let trans_query = to_wide_null("\\VarFileInfo\\Translation");
-        let mut trans_ptr: *mut c_void = std::ptr::null_mut();
-        let mut trans_len: u32 = 0;
-
-        // SAFETY: `version_block` is a valid `GetFileVersionInfoW` buffer and `trans_query` is NUL-terminated.
-        let ok = unsafe {
-            VerQueryValueW(
-                version_block.as_ptr().cast(),
-                PCWSTR(trans_query.as_ptr()),
-                &raw mut trans_ptr,
-                &raw mut trans_len,
-            )
-        };
+        let (trans_ptr, trans_len) =
+            query_version_value(version_block, "\\VarFileInfo\\Translation");
         assert!(
-            ok.as_bool() && !trans_ptr.is_null() && trans_len >= 4,
+            trans_len >= 4,
             "VERSIONINFO is missing VarFileInfo\\Translation"
         );
 
