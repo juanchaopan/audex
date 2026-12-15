@@ -600,7 +600,14 @@ mod win32_pe_resources {
         counter.count
     }
 
-    fn query_version_value(version_block: &[u32], sub_block: &str) -> (*const c_void, usize) {
+    fn version_block_bytes(version_block: &[u32]) -> Vec<u8> {
+        version_block
+            .iter()
+            .flat_map(|word| word.to_ne_bytes())
+            .collect()
+    }
+
+    fn query_version_bytes(version_block: &[u32], sub_block: &str, elem_size: usize) -> Vec<u8> {
         let wide_sub_block = to_wide_null(sub_block);
         let mut value_ptr: *mut c_void = std::ptr::null_mut();
         let mut value_len: u32 = 0;
@@ -619,21 +626,45 @@ mod win32_pe_resources {
             ok.as_bool() && !value_ptr.is_null(),
             "VerQueryValueW failed for VERSIONINFO sub-block '{sub_block}'"
         );
-        let len = usize::try_from(value_len).expect("VerQueryValueW length fits usize");
-        (value_ptr.cast_const(), len)
+
+        let base_addr = version_block.as_ptr() as usize;
+        let value_addr = value_ptr as usize;
+        let byte_len = usize::try_from(value_len)
+            .expect("VerQueryValueW length fits usize")
+            .checked_mul(elem_size)
+            .expect("VerQueryValueW byte length overflow");
+        let total_bytes = std::mem::size_of_val(version_block);
+        let offset = value_addr
+            .checked_sub(base_addr)
+            .expect("VerQueryValueW pointer preceded version_block");
+        let end = offset
+            .checked_add(byte_len)
+            .expect("VerQueryValueW slice end overflow");
+        assert!(
+            end <= total_bytes,
+            "VerQueryValueW slice {offset}..{end} exceeded version_block ({total_bytes} bytes)"
+        );
+        let all_bytes = version_block_bytes(version_block);
+        all_bytes[offset..end].to_vec()
     }
 
     fn query_version_string(version_block: &[u32], lang_cp: &str, key: &str) -> String {
         let sub_block = format!("\\StringFileInfo\\{lang_cp}\\{key}");
-        let (value_ptr, wide_len) = query_version_value(version_block, &sub_block);
-        assert!(wide_len > 0, "empty StringFileInfo entry {lang_cp}\\{key}");
+        let bytes = query_version_bytes(version_block, &sub_block, std::mem::size_of::<u16>());
+        let (chunks, remainder) = bytes.as_chunks::<2>();
+        assert!(
+            !chunks.is_empty() && remainder.is_empty(),
+            "invalid StringFileInfo entry {lang_cp}\\{key} (byte length {})",
+            bytes.len()
+        );
 
-        // SAFETY: `VerQueryValueW` guarantees `value_ptr` points to `wide_len` UTF-16 code units
-        // inside `version_block` (which is 4-byte aligned and outlives this slice).
-        let slice = unsafe { std::slice::from_raw_parts(value_ptr.cast::<u16>(), wide_len) };
-        let trimmed = match slice.iter().position(|&c| c == 0) {
-            Some(nul) => &slice[..nul],
-            None => slice,
+        let units: Vec<u16> = chunks
+            .iter()
+            .map(|&chunk| u16::from_ne_bytes(chunk))
+            .collect();
+        let trimmed = match units.iter().position(|&c| c == 0) {
+            Some(nul) => &units[..nul],
+            None => &units,
         };
         String::from_utf16(trimmed).expect("StringFileInfo value must be valid UTF-16")
     }
@@ -663,19 +694,31 @@ mod win32_pe_resources {
         buffer
     }
 
+    fn read_u32_ne(bytes: &[u8], offset: usize) -> u32 {
+        let slice = bytes
+            .get(offset..offset + 4)
+            .expect("VS_FIXEDFILEINFO field within bounds");
+        u32::from_ne_bytes([slice[0], slice[1], slice[2], slice[3]])
+    }
+
     fn verify_fixed_file_info(version_block: &[u32], pkg_version: &str) {
         const VS_FFI_SIGNATURE: u32 = 0xFEEF_04BD;
-        let (fixed_ptr, fixed_len) = query_version_value(version_block, "\\");
+        const OFF_SIGNATURE: usize = std::mem::offset_of!(VS_FIXEDFILEINFO, dwSignature);
+        const OFF_FILE_VER_MS: usize = std::mem::offset_of!(VS_FIXEDFILEINFO, dwFileVersionMS);
+        const OFF_FILE_VER_LS: usize = std::mem::offset_of!(VS_FIXEDFILEINFO, dwFileVersionLS);
+        const OFF_PROD_VER_MS: usize = std::mem::offset_of!(VS_FIXEDFILEINFO, dwProductVersionMS);
+        const OFF_PROD_VER_LS: usize = std::mem::offset_of!(VS_FIXEDFILEINFO, dwProductVersionLS);
+
+        let bytes = query_version_bytes(version_block, "\\", 1);
         assert!(
-            fixed_len >= std::mem::size_of::<VS_FIXEDFILEINFO>(),
-            "VS_FIXEDFILEINFO size {fixed_len} is smaller than expected"
+            bytes.len() >= std::mem::size_of::<VS_FIXEDFILEINFO>(),
+            "VS_FIXEDFILEINFO size {} is smaller than expected",
+            bytes.len()
         );
 
-        // SAFETY: `VerQueryValueW` returned a non-null pointer to at least `size_of::<VS_FIXEDFILEINFO>()`
-        // bytes inside the 4-byte aligned `version_block` buffer; `read_unaligned` is safe regardless of alignment.
-        let fixed = unsafe { fixed_ptr.cast::<VS_FIXEDFILEINFO>().read_unaligned() };
+        let signature = read_u32_ne(&bytes, OFF_SIGNATURE);
         assert_eq!(
-            fixed.dwSignature, VS_FFI_SIGNATURE,
+            signature, VS_FFI_SIGNATURE,
             "unexpected VS_FIXEDFILEINFO signature"
         );
 
@@ -691,37 +734,29 @@ mod win32_pe_resources {
         );
         let (major, minor, patch) = (parts[0], parts[1], parts[2]);
 
-        assert_eq!(fixed.dwFileVersionMS >> 16, major, "FileVersion major");
-        assert_eq!(fixed.dwFileVersionMS & 0xFFFF, minor, "FileVersion minor");
-        assert_eq!(fixed.dwFileVersionLS >> 16, patch, "FileVersion patch");
-        assert_eq!(
-            fixed.dwProductVersionMS >> 16,
-            major,
-            "ProductVersion major"
-        );
-        assert_eq!(
-            fixed.dwProductVersionMS & 0xFFFF,
-            minor,
-            "ProductVersion minor"
-        );
-        assert_eq!(
-            fixed.dwProductVersionLS >> 16,
-            patch,
-            "ProductVersion patch"
-        );
+        let file_version_high = read_u32_ne(&bytes, OFF_FILE_VER_MS);
+        let file_version_low = read_u32_ne(&bytes, OFF_FILE_VER_LS);
+        let product_version_high = read_u32_ne(&bytes, OFF_PROD_VER_MS);
+        let product_version_low = read_u32_ne(&bytes, OFF_PROD_VER_LS);
+
+        assert_eq!(file_version_high >> 16, major, "FileVersion major");
+        assert_eq!(file_version_high & 0xFFFF, minor, "FileVersion minor");
+        assert_eq!(file_version_low >> 16, patch, "FileVersion patch");
+        assert_eq!(product_version_high >> 16, major, "ProductVersion major");
+        assert_eq!(product_version_high & 0xFFFF, minor, "ProductVersion minor");
+        assert_eq!(product_version_low >> 16, patch, "ProductVersion patch");
     }
 
     fn read_translation_code(version_block: &[u32]) -> String {
-        let (trans_ptr, trans_len) =
-            query_version_value(version_block, "\\VarFileInfo\\Translation");
+        let bytes = query_version_bytes(version_block, "\\VarFileInfo\\Translation", 1);
         assert!(
-            trans_len >= 4,
+            bytes.len() >= 4,
             "VERSIONINFO is missing VarFileInfo\\Translation"
         );
 
-        // SAFETY: `VerQueryValueW` guarantees at least 4 bytes (two `u16` values: lang ID and code page).
-        let pair = unsafe { std::slice::from_raw_parts(trans_ptr.cast::<u16>(), 2) };
-        format!("{:04x}{:04x}", pair[0], pair[1])
+        let lang = u16::from_ne_bytes([bytes[0], bytes[1]]);
+        let codepage = u16::from_ne_bytes([bytes[2], bytes[3]]);
+        format!("{lang:04x}{codepage:04x}")
     }
 
     pub fn assert_binary_embeds_icon_and_version_metadata(bin_path: &Path) {
