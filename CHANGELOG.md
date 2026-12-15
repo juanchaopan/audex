@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-15
+
+### Added
+
+- feat(installer): add interactive MSI wizard, embedded icon, and clean close (#15)
+
 ## [0.3.0] - 2026-12-15
 
 ### Added
