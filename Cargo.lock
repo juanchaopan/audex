@@ -61,7 +61,7 @@ dependencies = [
 
 [[package]]
 name = "audex-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -80,7 +80,7 @@ dependencies = [
 
 [[package]]
 name = "audex-audio"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "audex-core",
  "crossbeam-channel",
@@ -93,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "audex-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "criterion",
  "jiff",
@@ -110,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "audex-inference"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "audex-core",
  "crossbeam-channel",
@@ -129,7 +129,7 @@ dependencies = [
 
 [[package]]
 name = "audex-ui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "audex-core",
  "crossbeam-channel",
