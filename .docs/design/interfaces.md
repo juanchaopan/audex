@@ -1,16 +1,19 @@
 # Audex — Interfaces Design
 
-## 1. CLI Entrypoint (`audex.exe`)
+## 1. CLI Entrypoint (`audex.exe`) & Embedded Windows Resources
 
-`audex.exe` is compiled with the Windows GUI subsystem (`IMAGE_SUBSYSTEM_WINDOWS_GUI`) so launching it from Windows Explorer, the Start Menu, or `HKCU Run` sign-in autostart never opens a persistent console window.
+`audex.exe` is compiled with the Windows GUI subsystem (`IMAGE_SUBSYSTEM_WINDOWS_GUI`) so launching it from Windows Explorer, the Start Menu, a Desktop shortcut, or `HKCU Run` sign-in autostart never opens a persistent console window.
 
+- **Embedded PE resources (`crates/audex-app/build.rs` via `winresource`)**:
+  - Embeds the canonical multi-resolution Windows icon `installer/assets/audex.ico` (32bpp RGBA frames at `16×16`, `24×24`, `32×32`, `48×48`, `64×64`, and `256×256`: blue `#0067C0` rounded square, white geometric `"A"`, and cyan `#38BDF8` 3-bar audio waveform accent).
+  - Embeds Windows `VERSIONINFO` metadata derived from workspace `Cargo.toml`: `FileVersion`, `ProductVersion`, `ProductName` (`Audex`), `FileDescription` (`Real-time local Windows audio transcription`), `OriginalFilename` (`audex.exe`), and `InternalName` (`audex`).
 - When invoked with redirected/piped stdio (for example `--inference-worker`, `assert_cmd`, or shell redirection), `audex.exe` uses the inherited pipes directly without modifying console attachment.
 - When invoked interactively from a terminal with an explicit CLI action flag (`--version`, `--migrate`, `--rebuild-cache`, `--smoke`) and no redirected stdout/stderr handle, `audex.exe` attaches to the parent console (`AttachConsole(ATTACH_PARENT_PROCESS)`) so diagnostic output and exit behavior remain visible.
 - Normal resident tray launches (no action flag) never attach or allocate a console window.
 
 | Flag | Purpose | Exit Behavior |
 |---|---|---|
-| *(no action flag)* | Launch resident Windows tray application with zero console window (single-instance guarded via named mutex) | Runs until user clicks `Exit` in tray menu |
+| *(no action flag)* | Launch resident Windows tray application with zero console window (single-instance guarded via named mutex `Local\AudexSingleInstance`) | Runs until user clicks `Exit` in tray menu or OS sends `WM_CLOSE` / `WM_ENDSESSION` |
 | `--inference-worker` | Internal child worker process spawned by parent on speech onset / Always-on start; reads IPC commands from stdin and writes events to stdout | Exits cleanly on `Shutdown` command or parent EOF, releasing 100% GPU VRAM |
 | `--version` | Print `audex <version>` | Exits `0` |
 | `--migrate` | Run sequential local config migrations (`V1 -> V2`) and exit | Exits `0` on success, non-zero on error |
@@ -57,6 +60,11 @@ Worker -> Parent (`WorkerResponse`):
 - `SubtitleRenderer`: renders active subtitle lines (finalized + partial, speaker pills, `[Overlap]` badge, configurable font size, CJK/HiDPI support) or clears/hides when idle.
 - `TrayNotifier`: updates tray icon state (`Idle`, `Monitoring`, `Listening`, `Transcribing`, `Error`), tooltip text, and non-blocking Windows tray notifications.
 - `AutostartManager`: reads and writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Audex`.
+- **`Win32TrayHost` Graceful Shutdown Message Contract (`crates/audex-ui/src/tray.rs`)**:
+  - `WM_CLOSE`: Emits `UiEvent::ExitRequested` (falling back to `PostQuitMessage(0)` if the event channel is full or closed) and returns `LRESULT(0)` without delegating to `DefWindowProcW`, so the UI loop and coordinator thread flush active transcripts, shut down `--inference-worker`, remove the tray icon (`NIM_DELETE`), and release `Local\AudexSingleInstance` cleanly.
+  - `WM_QUERYENDSESSION`: Returns `LRESULT(1)` (`TRUE`) immediately so Windows Restart Manager and Windows sign-out know Audex accepts graceful shutdown.
+  - `WM_ENDSESSION`: When `wparam.0 != 0` (session ending), emits `UiEvent::ExitRequested` (with `PostQuitMessage(0)` fallback) and returns `LRESULT(0)`.
+  - `WM_DESTROY`: When the window is destroyed externally (outside `Win32TrayHost::drop`), emits `UiEvent::ExitRequested` and posts `PostQuitMessage(0)` so the message loop never remains running without a tray host window.
 - **Desktop Settings Window (`audex-ui`)**:
   - Attaches the programmatic Audex `"A"` icon (`ICON_BIG` and `ICON_SMALL`) to the Settings window so `WM_GETICON`, title bar, taskbar button, and Alt+Tab display the Audex icon.
   - **Per-Monitor HiDPI sizing (`100%`–`200%` / `96`–`192` DPI)**: Computes the outer Settings window dimensions from the scaled logical client area via `AdjustWindowRectExForDpi` and scales control bounds, margins, and UI font metrics using `GetDpiForWindow` (updating geometry and font cleanly on `WM_DPICHANGED` across monitors) so the bottom `Save` and `Close` buttons and all three tabs always have full bottom margin and never clip.
@@ -82,4 +90,23 @@ Worker -> Parent (`WorkerResponse`):
   - User selects a local folder via `Import Offline Folder…`.
   - Importer validates required filenames and SHA-256 digests against the pinned catalog entry (including `silero-vad-v6.3`, ASR profiles, and add-on packs), copies verified files atomically into `%LOCALAPPDATA%\Audex\models\<profile-id>\`, writes `manifest.json`, and makes the zero-network profile immediately usable.
 
-Last changed: #12 (2026-12-14)
+## 5. Windows MSI Installer Interface (`installer/audex.wxs`)
+
+- **Scope & Upgrade**: `Scope="perMachine"`, `UpgradeCode="7E4D8C1F-9B6A-4E53-A1C2-8F3D0B2E5A94"`, `MajorUpgrade` with `AllowSameVersionUpgrades="yes"` and downgrade error `"A newer version of [ProductName] is already installed."`
+- **Public MSI Properties & Windows Installed Apps Metadata**:
+
+| Property | Default | Purpose |
+|---|---|---|
+| `INSTALLFOLDER` (`WIXUI_INSTALLDIR`) | `C:\Program Files\Audex\` | Target installation folder editable in the wizard (`Change...`) or via `msiexec INSTALLFOLDER=...` |
+| `INSTALLDESKTOPSHORTCUT` | *(unset / unchecked)* | Set to `1` to create the optional Desktop `Audex` shortcut (`DesktopFolder`) |
+| `WIXUI_EXITDIALOGOPTIONALCHECKBOX` | `1` (checked) | Controls the Completion page `Launch Audex` checkbox (`WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT="Launch Audex"`) |
+| `WixShellExecTarget` | `[#AudexExe]` | Target binary launched non-elevated via `WixShellExec` when `Finish` is clicked with `Launch Audex` checked |
+| `ARPPRODUCTICON` | `AudexIcon` (`installer/assets/audex.ico`) | Application icon displayed in Windows Installed Apps / Add or Remove Programs |
+| `ARPINSTALLLOCATION` | `[INSTALLFOLDER]` (set after `CostFinalize`) | Populates `InstallLocation` in Windows Installed Apps |
+
+- **Shortcuts & Cleanup**:
+  - Start Menu shortcut (`ProgramMenuFolder\Audex\Audex.lnk`) is always created with `Icon="AudexIcon"` and removed cleanly on uninstall.
+  - Optional Desktop shortcut (`DesktopFolder\Audex.lnk`) is created when `INSTALLDESKTOPSHORTCUT="1"` with `Icon="AudexIcon"` and removed cleanly on uninstall.
+  - Uninstall (`REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE`) removes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Audex`.
+
+Last changed: #15 (2026-12-15)

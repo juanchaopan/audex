@@ -79,9 +79,17 @@ stateDiagram-v2
   - When `enable_overlap_separation` is on, `overlap-convtasnet` is installed, and `pyannote` detects a 2-speaker overlap window, that window is separated into two streams via `Conv-TasNet` (4 s chunks) and transcribed independently, tagged with `[Overlap]`.
   - If `overlap-convtasnet` is not installed or >2 remote speakers overlap simultaneously, Audex degrades cleanly to single-stream ASR annotated with `[Overlap]`.
 
-## 5. Concurrent Changes, Settings Models Rules & Single-Instance Rules
+## 5. Concurrent Changes, Settings Models Rules, Single-Instance & MSI Upgrade Lifecycle
 
 - **Duplicate app launch**: Startup acquires a per-user Windows named mutex (`Local\AudexSingleInstance`). A second launch signals the existing instance to bring its Settings window to the foreground and exits immediately without opening duplicate audio streams.
+- **Graceful OS shutdown & zero-zombie guarantee**:
+  - Receiving `WM_CLOSE`, `WM_ENDSESSION` (`wparam != 0`), or an external `WM_DESTROY` on `Win32TrayHost` triggers graceful application shutdown (`UiEvent::ExitRequested` with `PostQuitMessage(0)` fallback), flushing any active transcript, stopping WASAPI capture and `--inference-worker`, removing the tray icon (`NIM_DELETE`), and releasing `Local\AudexSingleInstance`.
+  - `Win32TrayHost` never lets `DefWindowProcW` destroy the tray window while leaving the coordinator thread or single-instance mutex alive.
+- **MSI interactive wizard & clean-close upgrade lifecycle**:
+  - Running the `.msi` interactively walks through four English pages (no EULA page): **Welcome** -> **Destination Folder** (`C:\Program Files\Audex\` default + `Change...` + optional `Create Desktop shortcut` checkbox unchecked by default) -> **Installing Progress** -> **Completed** (`Finish` button + default-checked `Launch Audex` checkbox).
+  - During install, major/same-version upgrade, or uninstall, `<util:CloseApplication Target="audex.exe" CloseMessage="yes" EndSessionMessage="yes" ElevatedCloseMessage="yes" ElevatedEndSessionMessage="yes" Timeout="5" TerminateProcess="1" RebootPrompt="no" />` sends `WM_CLOSE` first and waits up to 5 seconds for graceful shutdown. If an older version (such as `0.3.0`, which lacked `WM_CLOSE` handling) remains alive after the timeout, the fallback terminates it cleanly before file replacement/removal so no headless zombie process remains and no reboot is required.
+  - Leaving `Launch Audex` checked and clicking `Finish` starts the newly installed `audex.exe` via `WixShellExec` in the interactive user's non-elevated session; unchecking it exits Setup without launching Audex.
+  - Launching `Audex` from the Start Menu or optional Desktop shortcut after install/upgrade either starts Audex cleanly or focuses the Settings window of the running instance.
 - **Settings window icon, HiDPI scaling & repainting**:
   - The native `Audex Settings` window sets both `ICON_BIG` and `ICON_SMALL` to the Audex `"A"` icon so the title bar, taskbar button, and Alt+Tab switcher match the system tray branding.
   - Outer Settings window size is computed from the scaled logical client rect via `AdjustWindowRectExForDpi` (`96`–`192` DPI / `100%`–`200%` scaling) and updates dynamically on `WM_DPICHANGED`, ensuring `Save`, `Close`, and all tab controls always have visible bottom margin and zero clipping.
@@ -113,6 +121,10 @@ stateDiagram-v2
 | Error Kind | User Sees | What Happens to Data |
 |---|---|---|
 | Invalid Settings input (UNC path, `..`, out-of-range font/timeout) | Red inline error banner in Settings; `Save` disabled | Previous valid `config.toml` remains unchanged |
+| Invalid or unwritable install path in MSI wizard | Native MSI `InvalidDirDlg` error dialog; stays on Destination Folder screen | No files written or modified |
+| MSI downgrade attempt (older installer over newer installed version) | Native MSI error dialog: `"A newer version of Audex is already installed."` | Existing newer installation remains intact |
+| User cancels MSI wizard or declines UAC prompt | Setup rolls back and shows cancellation page | Existing installation, user config, and transcripts remain untouched |
+| Running older `audex.exe` (e.g., `0.3.0`) ignores `WM_CLOSE` during MSI upgrade/uninstall | Installer waits up to 5 s then terminates the unresponsive instance without reboot prompt | Files upgrade/remove cleanly; no zombie process or mutex lockout |
 | Missing active ASR model (or missing `Silero VAD v6.3` when not auto-downloading) on startup or `Start Listening` | Tray switches to `Error`; `Models Required` notification explicitly names every missing required model and directs the user to `Settings -> Models` (Download / Retry / Import Offline) | No ASR/add-on auto-downloads; no WASAPI handles opened; no transcript lost |
 | Automatic `Silero VAD v6.3` download fails (offline, proxy, TLS, HTTP, SHA-256 mismatch) | Compact `Auto-Listen VAD` row shows concise English error with `Retry` enabled; tray switches to `Error` (in `Auto-listen`, unless manually paused) and posts a tray notification with the error reason | Partial `.part` file deleted immediately; TLS verification never bypassed; `Import Offline Folder…` can still install VAD offline |
 | Audio hardware unavailable or Silero VAD load fails on startup or when enabling listening | Tray switches to `Error`; tray notification names the audio/VAD failure | Zero WASAPI handles opened; no retry loop on unrelated model downloads; no transcript lost |
@@ -125,7 +137,9 @@ stateDiagram-v2
 
 ## 7. Notifications & Permissions
 
-- **Permissions**: Runs strictly under the signed-in Windows user account with zero elevation/admin requirements. Writes only inside `%APPDATA%\Audex\`, `%LOCALAPPDATA%\Audex\models\`, `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Audex` (only when `launch_at_signin` is enabled), and the user-configured output folder. Windows system proxy discovery reads the current user's WinHTTP/Internet Settings only.
+- **Permissions**:
+  - **Runtime (`audex.exe`)**: Runs strictly under the signed-in Windows user account with zero elevation/admin requirements (including when launched from the MSI Completion page via `WixShellExec`). Writes only inside `%APPDATA%\Audex\`, `%LOCALAPPDATA%\Audex\models\`, `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Audex` (only when `launch_at_signin` is enabled), and the user-configured output folder. Windows system proxy discovery reads the current user's WinHTTP/Internet Settings only.
+  - **Installer (`audex-*.msi`)**: Uses `perMachine` scope and requests UAC elevation only during installation/upgrade/uninstall to write `C:\Program Files\Audex\` and shortcuts.
 - **Notifications**: Tray tooltip always shows current state and active model (or `Downloading Silero VAD v6.3...` while waiting for initial auto-VAD download). Launching with required models installed auto-starts listening silently (tray icon and tooltip update without a startup balloon). Non-blocking Windows tray balloon/toast notifications fire for: transcript saved (session end), audio device lost/recovered, model download finished/failed (including automatic `Silero VAD v6.3` failures and completions noting when listening started automatically), offline import finished/failed (noting when listening started automatically), explicit `Models Required` prompt naming every missing required model (on startup or manual start), and worker/storage errors.
 
 ## 8. Animations
@@ -133,4 +147,4 @@ stateDiagram-v2
 - Floating subtitle overlay fade-in / fade-out on idle auto-hide and live WASAPI audio meter smoothing are lightweight visual polish only.
 - Because Direct2D WARP offscreen component tests render deterministic static frames, screenshot baselines capture **start and end states only** (overlay visible with sample utterances vs. idle auto-hidden state; static meter levels), not intermediate animation frames.
 
-Last changed: #12 (2026-12-14)
+Last changed: #15 (2026-12-15)
