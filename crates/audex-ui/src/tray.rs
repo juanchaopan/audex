@@ -28,10 +28,11 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CheckMenuRadioItem, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, GetCursorPos, HCURSOR, HICON, ICONINFO, MF_BYCOMMAND, MF_GRAYED, MF_SEPARATOR,
-    MF_STRING, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PostMessageW, RegisterWindowMessageW,
-    SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu,
-    WM_COMMAND, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_NCDESTROY, WM_NULL, WM_POWERBROADCAST,
-    WM_RBUTTONUP, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
+    MF_STRING, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PostMessageW, PostQuitMessage,
+    RegisterWindowMessageW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
+    TrackPopupMenu, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION,
+    WM_LBUTTONDBLCLK, WM_NCDESTROY, WM_NULL, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_RBUTTONUP,
+    WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -482,6 +483,7 @@ struct TrayWindowContext {
     taskbar_created_msg: u32,
     show_settings_msg: u32,
     event_tx: Sender<UiEvent>,
+    dropping: bool,
 }
 
 impl TrayWindowContext {
@@ -555,6 +557,7 @@ impl Win32TrayHost {
             taskbar_created_msg,
             show_settings_msg,
             event_tx,
+            dropping: false,
         }));
 
         let hwnd = guard.disarm();
@@ -637,6 +640,9 @@ impl Win32TrayHost {
 
 impl Drop for Win32TrayHost {
     fn drop(&mut self) {
+        if let Ok(mut ctx) = self.context.try_borrow_mut() {
+            ctx.dropping = true;
+        }
         let data = base_notify_data(self.hwnd);
         // SAFETY: Removes our registered icon cleanly from the Windows notification area.
         let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &raw const data) };
@@ -674,6 +680,18 @@ fn add_notify_icon(hwnd: HWND, icon: HICON, tooltip: &str) -> Result<(), UiError
 fn emit_non_blocking(tx: &Sender<UiEvent>, event: UiEvent) {
     if let Err(err) = tx.try_send(event) {
         warn!(error = %err, "dropping UI event because event channel is full or closed");
+    }
+}
+
+fn request_graceful_exit(event_tx: &Sender<UiEvent>) {
+    if let Err(err) = event_tx.try_send(UiEvent::ExitRequested) {
+        warn!(
+            error = %err,
+            "UI event channel is full or closed during graceful exit; posting WM_QUIT directly"
+        );
+        // SAFETY: `PostQuitMessage(0)` posts `WM_QUIT` to the current UI thread's message queue
+        // so `GetMessageW` exits cleanly even when `event_tx` is saturated or disconnected.
+        unsafe { PostQuitMessage(0) };
     }
 }
 
@@ -809,7 +827,7 @@ unsafe extern "system" fn tray_wnd_proc(
 
     // Copy lightweight metadata inside a strictly scoped borrow and release it before any Win32
     // call (especially modal `TrackPopupMenu` or `DefWindowProcW`).
-    let (taskbar_created_msg, show_settings_msg, event_tx) = {
+    let (taskbar_created_msg, show_settings_msg, event_tx, dropping) = {
         let Ok(ctx) = ctx_rc.try_borrow() else {
             // SAFETY: Re-entrant call while borrowed; delegate safely to default proc.
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -818,6 +836,7 @@ unsafe extern "system" fn tray_wnd_proc(
             ctx.taskbar_created_msg,
             ctx.show_settings_msg,
             ctx.event_tx.clone(),
+            ctx.dropping,
         )
     };
 
@@ -863,6 +882,26 @@ unsafe extern "system" fn tray_wnd_proc(
             // SAFETY: Delegate unhandled `WM_COMMAND` to `DefWindowProcW`.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
+        WM_CLOSE => {
+            request_graceful_exit(&event_tx);
+            LRESULT(0)
+        }
+        WM_QUERYENDSESSION => LRESULT(1),
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                request_graceful_exit(&event_tx);
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            if !dropping {
+                request_graceful_exit(&event_tx);
+                // SAFETY: The tray host window was destroyed externally outside `Win32TrayHost::drop`;
+                // post `WM_QUIT` so `GetMessageW` never stays alive without a tray host window.
+                unsafe { PostQuitMessage(0) };
+            }
+            LRESULT(0)
+        }
         WM_POWERBROADCAST => {
             let power_event = u32::try_from(wparam.0).unwrap_or(0);
             if power_event == PBT_APMSUSPEND {
@@ -881,9 +920,37 @@ unsafe extern "system" fn tray_wnd_proc(
 
 #[cfg(test)]
 mod tests {
-    use crossbeam_channel::bounded;
+    use crossbeam_channel::{TryRecvError, bounded};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DestroyWindow, IsWindow, MSG, PM_REMOVE, PeekMessageW, SendMessageW, WM_PAINT, WM_QUIT,
+    };
 
     use super::*;
+
+    fn drain_wm_quit() -> bool {
+        let mut msg = MSG::default();
+        let mut saw_quit = false;
+        // Win32 synthesizes `WM_QUIT` only after all posted messages ahead of it on the thread
+        // queue have been removed, so drain queued messages first (stopping on `WM_PAINT` to avoid
+        // spinning on an unvalidated paint rect).
+        for _ in 0..256 {
+            // SAFETY: `PeekMessageW` with `None` HWND safely inspects and removes pending
+            // messages on the current test thread.
+            if !unsafe { PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                break;
+            }
+            if msg.message == WM_QUIT {
+                saw_quit = true;
+            } else if msg.message == WM_PAINT {
+                break;
+            }
+        }
+        // SAFETY: Final explicit `WM_QUIT` range check in case `WM_PAINT` interrupted the loop.
+        while unsafe { PeekMessageW(&raw mut msg, None, WM_QUIT, WM_QUIT, PM_REMOVE) }.as_bool() {
+            saw_quit = true;
+        }
+        saw_quit
+    }
 
     #[test]
     fn listening_menu_item_uses_distinct_command_ids_for_start_and_stop() {
@@ -921,5 +988,194 @@ mod tests {
 
         assert!(!handle_tray_menu_command(9999, &tx));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn wm_close_emits_exit_requested_and_keeps_tray_window_alive() {
+        let _ = drain_wm_quit();
+        let (tx, rx) = bounded(4);
+        let host = Win32TrayHost::create(
+            TrayState::Idle,
+            ListeningMode::VoiceActivated,
+            "Audex — Test",
+            tx.clone(),
+        )
+        .expect("create tray host");
+        let hwnd = host.hwnd();
+
+        // SAFETY: `hwnd` is a live `Win32TrayHost` window on the current thread.
+        let result = unsafe { SendMessageW(hwnd, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0))) };
+        assert_eq!(result, LRESULT(0));
+        assert_eq!(rx.try_recv(), Ok(UiEvent::ExitRequested));
+        // SAFETY: `IsWindow` safely validates whether `hwnd` is still alive.
+        assert!(
+            unsafe { IsWindow(Some(hwnd)) }.as_bool(),
+            "WM_CLOSE must not destroy the tray host window via DefWindowProcW"
+        );
+        assert!(
+            !drain_wm_quit(),
+            "WM_CLOSE must not post WM_QUIT when event_tx accepted ExitRequested"
+        );
+
+        drop(host);
+        // SAFETY: `IsWindow` safely verifies the window was destroyed on normal Drop.
+        assert!(!unsafe { IsWindow(Some(hwnd)) }.as_bool());
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+        assert!(!drain_wm_quit());
+    }
+
+    #[test]
+    fn wm_close_posts_wm_quit_fallback_when_event_channel_is_full_or_closed() {
+        // Case 1: event channel is full.
+        let _ = drain_wm_quit();
+        let (full_tx, full_rx) = bounded(1);
+        full_tx
+            .try_send(UiEvent::OpenSettings)
+            .expect("saturate event channel");
+        let full_host = Win32TrayHost::create(
+            TrayState::Idle,
+            ListeningMode::VoiceActivated,
+            "Audex — Full Channel Test",
+            full_tx,
+        )
+        .expect("create tray host with full channel");
+
+        // SAFETY: `full_host.hwnd()` is a live window on the current thread.
+        let full_res =
+            unsafe { SendMessageW(full_host.hwnd(), WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0))) };
+        assert_eq!(full_res, LRESULT(0));
+        assert!(
+            drain_wm_quit(),
+            "WM_CLOSE must post WM_QUIT fallback when event channel is full"
+        );
+        assert_eq!(full_rx.try_recv(), Ok(UiEvent::OpenSettings));
+        assert_eq!(full_rx.try_recv(), Err(TryRecvError::Empty));
+        drop(full_host);
+        assert!(!drain_wm_quit());
+
+        // Case 2: event channel receiver is dropped/closed.
+        let _ = drain_wm_quit();
+        let (closed_tx, closed_rx) = bounded(1);
+        let closed_host = Win32TrayHost::create(
+            TrayState::Idle,
+            ListeningMode::VoiceActivated,
+            "Audex — Closed Channel Test",
+            closed_tx,
+        )
+        .expect("create tray host with closed channel");
+        drop(closed_rx);
+
+        // SAFETY: `closed_host.hwnd()` is a live window on the current thread.
+        let closed_res = unsafe {
+            SendMessageW(
+                closed_host.hwnd(),
+                WM_CLOSE,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            )
+        };
+        assert_eq!(closed_res, LRESULT(0));
+        assert!(
+            drain_wm_quit(),
+            "WM_CLOSE must post WM_QUIT fallback when event channel is closed"
+        );
+        drop(closed_host);
+        assert!(!drain_wm_quit());
+    }
+
+    #[test]
+    fn wm_queryendsession_returns_true_and_wm_endsession_respects_wparam() {
+        let _ = drain_wm_quit();
+        let (tx, rx) = bounded(4);
+        let host = Win32TrayHost::create(
+            TrayState::Monitoring,
+            ListeningMode::VoiceActivated,
+            "Audex — Session End Test",
+            tx.clone(),
+        )
+        .expect("create tray host");
+        let hwnd = host.hwnd();
+
+        // SAFETY: `hwnd` is a live `Win32TrayHost` window on the current thread.
+        let query_res =
+            unsafe { SendMessageW(hwnd, WM_QUERYENDSESSION, Some(WPARAM(0)), Some(LPARAM(0))) };
+        assert_eq!(
+            query_res,
+            LRESULT(1),
+            "WM_QUERYENDSESSION must return TRUE (1)"
+        );
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+
+        // Canceled session end (`WPARAM(0)`) must not request exit.
+        // SAFETY: `hwnd` is a live `Win32TrayHost` window on the current thread.
+        let cancel_res =
+            unsafe { SendMessageW(hwnd, WM_ENDSESSION, Some(WPARAM(0)), Some(LPARAM(0))) };
+        assert_eq!(cancel_res, LRESULT(0));
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+        assert!(!drain_wm_quit());
+
+        // Active session end (`WPARAM(1)`) must emit `UiEvent::ExitRequested`.
+        // SAFETY: `hwnd` is a live `Win32TrayHost` window on the current thread.
+        let end_res =
+            unsafe { SendMessageW(hwnd, WM_ENDSESSION, Some(WPARAM(1)), Some(LPARAM(0))) };
+        assert_eq!(end_res, LRESULT(0));
+        assert_eq!(rx.try_recv(), Ok(UiEvent::ExitRequested));
+        assert!(!drain_wm_quit());
+
+        drop(host);
+        assert!(!drain_wm_quit());
+    }
+
+    #[test]
+    fn external_destroy_emits_exit_and_posts_wm_quit_while_normal_drop_does_not() {
+        // Normal drop must not emit `ExitRequested` or post `WM_QUIT`.
+        let _ = drain_wm_quit();
+        let (normal_tx, normal_rx) = bounded(4);
+        let normal_host = Win32TrayHost::create(
+            TrayState::Idle,
+            ListeningMode::VoiceActivated,
+            "Audex — Normal Drop Test",
+            normal_tx.clone(),
+        )
+        .expect("create tray host for normal drop");
+        drop(normal_host);
+        assert_eq!(
+            normal_rx.try_recv(),
+            Err(TryRecvError::Empty),
+            "normal Drop must not emit UiEvent::ExitRequested"
+        );
+        assert!(
+            !drain_wm_quit(),
+            "normal Drop must not post WM_QUIT to the thread queue"
+        );
+
+        // External `DestroyWindow` outside Drop must emit `ExitRequested` and post `WM_QUIT`.
+        let _ = drain_wm_quit();
+        let (ext_tx, ext_rx) = bounded(4);
+        let ext_host = Win32TrayHost::create(
+            TrayState::Idle,
+            ListeningMode::VoiceActivated,
+            "Audex — External Destroy Test",
+            ext_tx.clone(),
+        )
+        .expect("create tray host for external destroy");
+        let hwnd = ext_host.hwnd();
+
+        // SAFETY: Simulating external Win32 destruction of the tray window on its owning thread.
+        unsafe { DestroyWindow(hwnd) }.expect("external DestroyWindow should succeed");
+        assert_eq!(
+            ext_rx.try_recv(),
+            Ok(UiEvent::ExitRequested),
+            "unexpected WM_DESTROY must emit UiEvent::ExitRequested"
+        );
+        assert!(
+            drain_wm_quit(),
+            "unexpected WM_DESTROY must post WM_QUIT to terminate the UI loop"
+        );
+
+        // Dropping the Rust wrapper afterwards must remain clean and idempotent.
+        drop(ext_host);
+        assert_eq!(ext_rx.try_recv(), Err(TryRecvError::Empty));
+        assert!(!drain_wm_quit());
     }
 }
