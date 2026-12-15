@@ -38,7 +38,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 pub use overlay::{
+    OVERLAY_BASE_MAX_HEIGHT_DIP, OVERLAY_BASE_WIDTH_DIP, OVERLAY_SCREEN_MARGIN_DIP,
     WarpOverlayPresenter, WarpSubtitleRenderer, Win32SubtitleOverlayWindow,
+    measure_overlay_surface_dip, overlay_dimensions_dip, render_subtitle_snapshot_fitted_png,
     render_subtitle_snapshot_png, render_subtitle_surface_png,
 };
 pub use settings::{
