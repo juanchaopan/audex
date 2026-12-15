@@ -1,0 +1,8 @@
+audio_cache/
+ort-cuda-cache/
+target/
+*.wav
+*.onnx
+*.dll
+*.nupkg
+

@@ -1,0 +1,10 @@
+﻿{
+    "name":  "cpu_cpu",
+    "exit_code":  null,
+    "vram_before_mib":  0,
+    "vram_peak_mib":  0,
+    "vram_active_mib":  0,
+    "vram_delta_mib":  0,
+    "vram_after_exit":  0,
+    "stderr":  "READY_FOR_VRAM_SAMPLE (holding 2500 ms)"
+}

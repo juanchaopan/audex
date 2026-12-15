@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "whisper-dml-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+audex-inference = { path = "../../crates/audex-inference" }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "cuda", "directml"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+windows = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }

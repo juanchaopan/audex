@@ -1,0 +1,83 @@
+{
+  "ort_dll": "target\\ort-runtime\\onnxruntime.dll",
+  "enc_ep": "DirectML(HighPerf)",
+  "dec_ep": "DirectML(HighPerf)",
+  "auto_lang": true,
+  "no_kv_cache": true,
+  "repeat": 1,
+  "enc_load_ms": 551.5219999999999,
+  "dec_load_ms": 1608.5907000000002,
+  "rss_mb_before_load": 4.97265625,
+  "rss_mb_after_load": 254.8671875,
+  "rss_mb_after_run": 486.10546875,
+  "private_mb_after_run": 1194.5234375,
+  "clips": [
+    {
+      "clip": "real_en_1.wav",
+      "duration_s": 6.625,
+      "mel_ms": 8.6149,
+      "enc_ms": 404.9416,
+      "dec_ms": 2711.1256,
+      "total_ms": 3124.6821,
+      "rtf": 0.47165012830188674,
+      "enc_shape": [
+        1,
+        1500,
+        512
+      ],
+      "enc_has_non_finite": false,
+      "enc_l2_norm": 1265.1700243997236,
+      "enc_first4": [
+        -1.6411659,
+        -0.59091437,
+        -0.8975158,
+        -0.64746416
+      ],
+      "dec_steps": 26,
+      "ms_per_token": 104.27406153846154,
+      "dec_has_non_finite": false,
+      "detected_lang_token": "id=50259",
+      "nospeech_prob": 0.004584098,
+      "initial_dec_kv_shape": [
+        1,
+        8,
+        0,
+        64
+      ],
+      "final_dec_kv_shape": [
+        1,
+        8,
+        0,
+        64
+      ],
+      "tokens": [
+        2381,
+        2440,
+        1818,
+        6691,
+        11,
+        264,
+        5566,
+        34887,
+        576,
+        1442,
+        493,
+        510,
+        293,
+        456,
+        11,
+        264,
+        2339,
+        31509,
+        6555,
+        295,
+        264,
+        18872,
+        1625,
+        13
+      ],
+      "text": "After early nightfall, the yellow lamps would light up here and there, the squalid quarter of the brothels.",
+      "error": null
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+﻿{
+    "name":  "dml_cpu_hp_repeat3",
+    "exit_code":  0,
+    "vram_before_mib":  0,
+    "vram_peak_mib":  386,
+    "vram_active_mib":  386,
+    "vram_delta_mib":  386,
+    "vram_after_exit":  0,
+    "stderr":  "READY_FOR_VRAM_SAMPLE (holding 1500 ms)"
+}
