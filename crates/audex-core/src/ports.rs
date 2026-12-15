@@ -2,6 +2,7 @@
 //! from Win32, WASAPI, and ONNX Runtime.
 
 use std::fmt;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -169,12 +170,38 @@ pub enum NotificationLevel {
     Error,
 }
 
+/// Optional click action attached to a [`TrayNotification`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationAction {
+    /// Reveal the saved local plain-text transcript file in Windows File Explorer.
+    RevealTranscript(PathBuf),
+}
+
 /// Non-blocking Windows system tray notification payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrayNotification {
     pub level: NotificationLevel,
     pub title: String,
     pub body: String,
+    #[serde(default)]
+    pub action: Option<NotificationAction>,
+}
+
+impl TrayNotification {
+    /// Constructs a [`TrayNotification`] with no attached click action.
+    pub fn new(
+        level: NotificationLevel,
+        title: impl Into<String>,
+        body: impl Into<String>,
+    ) -> Self {
+        Self {
+            level,
+            title: title.into(),
+            body: body.into(),
+            action: None,
+        }
+    }
 }
 
 /// One formatted line displayed in the floating subtitle overlay.
@@ -526,6 +553,29 @@ mod tests {
                 text: "Audex ready".to_owned(),
                 is_final: true,
             })
+        );
+    }
+
+    #[test]
+    fn tray_notification_action_defaults_to_none_and_round_trips_reveal_transcript() {
+        let legacy_json = r#"{"level":"info","title":"Hello","body":"World"}"#;
+        let parsed: TrayNotification =
+            serde_json::from_str(legacy_json).expect("deserialize without action field");
+        assert_eq!(parsed.action, None);
+
+        let transcript = PathBuf::from(r"C:\Users\tester\Documents\Audex Transcripts\note.txt");
+        let clickable = TrayNotification {
+            level: NotificationLevel::Info,
+            title: "Transcript Saved".to_owned(),
+            body: "Saved transcript: note.txt".to_owned(),
+            action: Some(NotificationAction::RevealTranscript(transcript.clone())),
+        };
+        let encoded = serde_json::to_string(&clickable).expect("serialize clickable notification");
+        let decoded: TrayNotification =
+            serde_json::from_str(&encoded).expect("deserialize clickable notification");
+        assert_eq!(
+            decoded.action,
+            Some(NotificationAction::RevealTranscript(transcript))
         );
     }
 }

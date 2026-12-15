@@ -16,8 +16,9 @@ use crate::pipeline::state_machine::{
 };
 use crate::ports::{
     AudioDeviceEvent, AudioSource, DualAudioFrame, InferenceBackend, MAX_SUBTITLE_LINES,
-    NotificationLevel, OverlayPresenter, PortError, SpeakerLabel, SubtitleLine, SubtitleSnapshot,
-    TrayNotification, TrayNotifier, TrayState, UtteranceEvent, VoiceActivityDetector,
+    NotificationAction, NotificationLevel, OverlayPresenter, PortError, SpeakerLabel, SubtitleLine,
+    SubtitleSnapshot, TrayNotification, TrayNotifier, TrayState, UtteranceEvent,
+    VoiceActivityDetector,
 };
 use crate::storage::{StorageError, TranscriptMetadata, TranscriptSessionWriter, WriteOutcome};
 
@@ -451,37 +452,36 @@ where
             AudioDeviceEvent::DeviceChanged {
                 source,
                 device_name,
-            } => TrayNotification {
-                level: NotificationLevel::Info,
-                title: "Audio Device Changed".to_owned(),
-                body: format!("{source} audio switched to {device_name}."),
-            },
-            AudioDeviceEvent::DeviceLost { source, reason } => TrayNotification {
-                level: NotificationLevel::Warning,
-                title: "Audio Device Disconnected".to_owned(),
-                body: format!(
+            } => TrayNotification::new(
+                NotificationLevel::Info,
+                "Audio Device Changed",
+                format!("{source} audio switched to {device_name}."),
+            ),
+            AudioDeviceEvent::DeviceLost { source, reason } => TrayNotification::new(
+                NotificationLevel::Warning,
+                "Audio Device Disconnected",
+                format!(
                     "{source} audio device lost ({reason}). Reconnecting automatically; active transcript preserved."
                 ),
-            },
+            ),
             AudioDeviceEvent::DeviceRecovered {
                 source,
                 device_name,
-            } => TrayNotification {
-                level: NotificationLevel::Info,
-                title: "Audio Device Recovered".to_owned(),
-                body: format!("{source} audio reconnected to {device_name}."),
-            },
-            AudioDeviceEvent::SystemSuspended => TrayNotification {
-                level: NotificationLevel::Info,
-                title: "Audio Paused for Sleep".to_owned(),
-                body: "System suspended. Audio devices will reconnect automatically on wake."
-                    .to_owned(),
-            },
-            AudioDeviceEvent::SystemResumed => TrayNotification {
-                level: NotificationLevel::Info,
-                title: "Audio Resumed".to_owned(),
-                body: "System resumed from sleep. Reconnecting audio devices.".to_owned(),
-            },
+            } => TrayNotification::new(
+                NotificationLevel::Info,
+                "Audio Device Recovered",
+                format!("{source} audio reconnected to {device_name}."),
+            ),
+            AudioDeviceEvent::SystemSuspended => TrayNotification::new(
+                NotificationLevel::Info,
+                "Audio Paused for Sleep",
+                "System suspended. Audio devices will reconnect automatically on wake.",
+            ),
+            AudioDeviceEvent::SystemResumed => TrayNotification::new(
+                NotificationLevel::Info,
+                "Audio Resumed",
+                "System resumed from sleep. Reconnecting audio devices.",
+            ),
         };
 
         self.tray.notify(&notification)?;
@@ -560,11 +560,11 @@ where
         record_first_error(
             &mut first_err,
             self.tray
-                .notify(&TrayNotification {
-                    level: NotificationLevel::Error,
-                    title: title.into(),
-                    body: reason.into(),
-                })
+                .notify(&TrayNotification::new(
+                    NotificationLevel::Error,
+                    title,
+                    reason,
+                ))
                 .map_err(PipelineError::Port),
         );
 
@@ -576,13 +576,11 @@ where
 
     /// Surfaces a recoverable GPU-to-CPU execution fallback reported by the inference worker.
     pub fn report_worker_fallback(&mut self, reason: &str) -> Result<(), PipelineError> {
-        self.tray.notify(&TrayNotification {
-            level: NotificationLevel::Warning,
-            title: "Switched Inference to CPU".to_owned(),
-            body: format!(
-                "GPU execution failed ({reason}). Continuing transcription on CPU fallback."
-            ),
-        })?;
+        self.tray.notify(&TrayNotification::new(
+            NotificationLevel::Warning,
+            "Switched Inference to CPU",
+            format!("GPU execution failed ({reason}). Continuing transcription on CPU fallback."),
+        ))?;
         Ok(())
     }
 
@@ -663,13 +661,13 @@ where
         } else if allow_cpu_restart {
             let _ = self.inference.shutdown_worker();
             if self.inference.ensure_started(&self.config).is_ok() {
-                let _ = self.tray.notify(&TrayNotification {
-                    level: NotificationLevel::Warning,
-                    title: "Inference Worker Restarted".to_owned(),
-                    body: format!(
+                let _ = self.tray.notify(&TrayNotification::new(
+                    NotificationLevel::Warning,
+                    "Inference Worker Restarted",
+                    format!(
                         "Local speech recognition worker stopped unexpectedly ({reason}) and was restarted on CPU."
                     ),
-                });
+                ));
                 return Ok(());
             }
         }
@@ -692,11 +690,11 @@ where
             let _ = self.present_hidden_overlay();
         }
         let _ = self.update_tray_state();
-        let _ = self.tray.notify(&TrayNotification {
-            level: NotificationLevel::Error,
-            title: "Inference Worker Error".to_owned(),
-            body: format!("Local speech recognition failed: {reason}"),
-        });
+        let _ = self.tray.notify(&TrayNotification::new(
+            NotificationLevel::Error,
+            "Inference Worker Error",
+            format!("Local speech recognition failed: {reason}"),
+        ));
         Err(PipelineError::Port(err))
     }
 
@@ -788,23 +786,23 @@ where
             }) => {
                 if !self.fallback_notified_for_session {
                     self.fallback_notified_for_session = true;
-                    self.tray.notify(&TrayNotification {
-                        level: NotificationLevel::Warning,
-                        title: "Output Folder Unavailable".to_owned(),
-                        body: format!(
+                    self.tray.notify(&TrayNotification::new(
+                        NotificationLevel::Warning,
+                        "Output Folder Unavailable",
+                        format!(
                             "Could not write to the configured output folder ({primary_error}). Saved transcript to fallback path: {}",
                             path.display()
                         ),
-                    })?;
+                    ))?;
                 }
                 Ok(())
             }
             Err(storage_err) => {
-                let _ = self.tray.notify(&TrayNotification {
-                    level: NotificationLevel::Error,
-                    title: "Transcript Save Failed".to_owned(),
-                    body: format!("Failed to write transcript: {storage_err}"),
-                });
+                let _ = self.tray.notify(&TrayNotification::new(
+                    NotificationLevel::Error,
+                    "Transcript Save Failed",
+                    format!("Failed to write transcript: {storage_err}"),
+                ));
                 Err(PipelineError::Storage(storage_err))
             }
         }
@@ -827,6 +825,7 @@ where
                 level: NotificationLevel::Info,
                 title: "Transcript Saved".to_owned(),
                 body: format!("Saved transcript: {display_name}"),
+                action: Some(NotificationAction::RevealTranscript(path.to_path_buf())),
             })?;
         }
 
@@ -1141,12 +1140,16 @@ mod tests {
         );
         assert!(saved_text.contains("[20:31] Me: Shipping tomorrow morning.\n"));
 
-        {
-            let notes = fixture.tray_notes.lock().expect("read tray notes");
-            assert_eq!(notes.len(), 1);
-            assert_eq!(notes[0].level, NotificationLevel::Info);
-            assert!(notes[0].body.contains(file_name));
-        }
+        let notes = fixture.tray_notes.lock().expect("read tray notes");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].level, NotificationLevel::Info);
+        assert_eq!(notes[0].title, "Transcript Saved");
+        assert!(notes[0].body.contains(file_name));
+        assert_eq!(
+            notes[0].action,
+            Some(NotificationAction::RevealTranscript(transcript_path))
+        );
+        drop(notes);
 
         // 60 s idle shuts down inference worker to release VRAM.
         let idle_actions = coord.on_tick(61_400).expect("worker idle tick");
@@ -2201,5 +2204,56 @@ mod tests {
             format_tray_tooltip_downloading_vad(&config),
             "Audex — Downloading Silero VAD v6.3... (Streaming English)"
         );
+    }
+
+    #[test]
+    fn non_transcript_notifications_carry_no_click_action() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut vad = MockVoiceActivityDetector::new();
+        vad.expect_reset().times(1).return_const(());
+        let inference = MockInferenceBackend::new();
+        let mut overlay = MockOverlayPresenter::new();
+        overlay.expect_present().times(1).returning(|_| Ok(()));
+
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let notes_log = Arc::clone(&recorded);
+        let mut tray = MockTrayNotifier::new();
+        tray.expect_set_state().times(1).returning(|_, _| Ok(()));
+        tray.expect_notify().times(3).returning(move |note| {
+            notes_log.lock().expect("lock notes").push(note.clone());
+            Ok(())
+        });
+
+        let mut coord = SessionCoordinator::new(
+            AppConfig::default(),
+            test_paths(temp.path()),
+            vad,
+            inference,
+            overlay,
+            tray,
+        );
+
+        coord
+            .on_audio_device_event(AudioDeviceEvent::DeviceChanged {
+                source: AudioSource::Me,
+                device_name: "USB Mic".to_owned(),
+            })
+            .expect("device event");
+        coord
+            .report_worker_fallback("DirectML unavailable")
+            .expect("worker fallback");
+        coord
+            .report_error("Audio Error", "No capture device")
+            .expect("report error");
+
+        let notes = recorded.lock().expect("read recorded notes");
+        assert_eq!(notes.len(), 3);
+        for note in notes.iter() {
+            assert_eq!(
+                note.action, None,
+                "non-transcript notification '{}' must not carry a click action",
+                note.title
+            );
+        }
     }
 }

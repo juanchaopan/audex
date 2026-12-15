@@ -36,7 +36,7 @@ use audex_inference::{
 };
 use audex_ui::{
     AudioLevelsSnapshot, DesktopUiConfig, ModelInstallStatus, UiCommand, UiEvent, UiHandle,
-    open_folder_in_explorer, run_desktop_ui_loop,
+    open_folder_in_explorer, reveal_transcript_in_explorer_maximized, run_desktop_ui_loop,
 };
 use crossbeam_channel::{Receiver, Sender, bounded, never, select, tick};
 use directories::{BaseDirs, UserDirs};
@@ -180,6 +180,18 @@ impl ModelDownloadStarter for ThreadedModelDownloadStarter {
     }
 }
 
+trait TranscriptOpener {
+    fn reveal_transcript(&mut self, path: &Path) -> std::result::Result<(), String>;
+}
+
+struct Win32TranscriptOpener;
+
+impl TranscriptOpener for Win32TranscriptOpener {
+    fn reveal_transcript(&mut self, path: &Path) -> std::result::Result<(), String> {
+        reveal_transcript_in_explorer_maximized(path).map_err(|err| err.to_string())
+    }
+}
+
 struct RuntimeContext {
     config_path: PathBuf,
     cache_dir: PathBuf,
@@ -208,12 +220,13 @@ impl RuntimeContext {
 
 type RuntimeCoordinator<V, I> = SessionCoordinator<V, I, UiHandle, UiHandle>;
 
-struct RuntimeController<V, I, C, D = ThreadedModelDownloadStarter> {
+struct RuntimeController<V, I, C, D = ThreadedModelDownloadStarter, O = Win32TranscriptOpener> {
     ctx: RuntimeContext,
     vad_handle: V,
     coordinator: RuntimeCoordinator<V, I>,
     capture: C,
     download_starter: D,
+    transcript_opener: O,
 }
 
 /// Launches the resident Windows tray desktop application (`CliAction::Run`).
@@ -392,6 +405,7 @@ fn run_coordinator_thread(
         coordinator,
         capture: None,
         download_starter: ThreadedModelDownloadStarter,
+        transcript_opener: Win32TranscriptOpener,
     };
     let _ = controller.try_start_listening(StartTrigger::Explicit);
 
@@ -451,12 +465,13 @@ fn run_coordinator_thread(
     }
 }
 
-impl<V, I, C, D> RuntimeController<V, I, C, D>
+impl<V, I, C, D, O> RuntimeController<V, I, C, D, O>
 where
     V: VoiceActivityDetector + VadLoader,
     I: WorkerFallbackSource,
     C: CaptureController,
     D: ModelDownloadStarter,
+    O: TranscriptOpener,
 {
     fn stop_capture(&mut self) {
         self.capture.stop();
@@ -644,6 +659,21 @@ where
                         NotificationLevel::Warning,
                         "Could Not Open Folder",
                         format!("Failed to open {}: {err}", output_dir.display()),
+                    );
+                }
+            }
+            UiEvent::OpenTranscriptFile(path) => {
+                if let Err(err) = self.transcript_opener.reveal_transcript(&path) {
+                    warn!(
+                        error = %err,
+                        path = %path.display(),
+                        "failed to reveal saved transcript in Explorer"
+                    );
+                    send_notification(
+                        &self.ctx.ui_handle,
+                        NotificationLevel::Warning,
+                        "Unable to Open Transcript",
+                        format!("Failed to open {}: {err}", path.display()),
                     );
                 }
             }
@@ -1827,11 +1857,7 @@ fn send_notification(
     title: impl Into<String>,
     body: impl Into<String>,
 ) {
-    if let Err(err) = ui_handle.show_notification(TrayNotification {
-        level,
-        title: title.into(),
-        body: body.into(),
-    }) {
+    if let Err(err) = ui_handle.show_notification(TrayNotification::new(level, title, body)) {
         warn!(error = %err, "failed to send tray notification");
     }
 }
@@ -1861,9 +1887,9 @@ mod tests {
 
     use super::*;
 
-    struct TestRuntimeHarness<V, I, C, D = ThreadedModelDownloadStarter> {
+    struct TestRuntimeHarness<V, I, C, D = ThreadedModelDownloadStarter, O = Win32TranscriptOpener> {
         temp: tempfile::TempDir,
-        controller: RuntimeController<V, I, C, D>,
+        controller: RuntimeController<V, I, C, D, O>,
         loop_rx: audex_ui::UiLoopReceiver,
         _dl_rx: Receiver<DownloadFinished>,
         import_rx: Receiver<OfflineImportFinished>,
@@ -1875,12 +1901,26 @@ mod tests {
                 let vad = RuntimeVad::new(cache_dir.to_path_buf());
                 let worker_spec = WorkerLaunchSpec::current_exe(cache_dir).expect("worker spec");
                 let backend = ChildWorkerBackend::new(worker_spec);
-                (vad, backend, None, ThreadedModelDownloadStarter)
+                (
+                    vad,
+                    backend,
+                    None,
+                    ThreadedModelDownloadStarter,
+                    Win32TranscriptOpener,
+                )
             })
         }
     }
 
-    impl TestRuntimeHarness<FakeVad, FakeInferenceBackend, FakeCapture, FakeDownloadStarter> {
+    impl
+        TestRuntimeHarness<
+            FakeVad,
+            FakeInferenceBackend,
+            FakeCapture,
+            FakeDownloadStarter,
+            FakeTranscriptOpener,
+        >
+    {
         fn with_fakes(initial_config: AppConfig) -> Self {
             Self::with_adapters(initial_config, |_| {
                 (
@@ -1888,21 +1928,23 @@ mod tests {
                     FakeInferenceBackend::default(),
                     FakeCapture::default(),
                     FakeDownloadStarter::default(),
+                    FakeTranscriptOpener::default(),
                 )
             })
         }
     }
 
-    impl<V, I, C, D> TestRuntimeHarness<V, I, C, D>
+    impl<V, I, C, D, O> TestRuntimeHarness<V, I, C, D, O>
     where
         V: VoiceActivityDetector + VadLoader + Clone,
         I: WorkerFallbackSource,
         C: CaptureController,
         D: ModelDownloadStarter,
+        O: TranscriptOpener,
     {
         fn with_adapters(
             initial_config: AppConfig,
-            build_adapters: impl FnOnce(&Path) -> (V, I, C, D),
+            build_adapters: impl FnOnce(&Path) -> (V, I, C, D, O),
         ) -> Self {
             let temp = tempfile::tempdir().expect("tempdir");
             let config_dir = temp.path().join("config");
@@ -1919,7 +1961,8 @@ mod tests {
             let (ui_handle, loop_rx, _event_tx, _event_rx) = UiHandle::create_channels(64);
             let (dl_tx, dl_rx) = bounded(8);
             let (import_tx, import_rx) = bounded(8);
-            let (vad, backend, capture, download_starter) = build_adapters(&cache_dir);
+            let (vad, backend, capture, download_starter, transcript_opener) =
+                build_adapters(&cache_dir);
             let vad_handle = vad.clone();
             let session_paths =
                 SessionPaths::from_app_dirs(user_documents_dir.clone(), &config_dir);
@@ -1959,6 +2002,7 @@ mod tests {
                     coordinator,
                     capture,
                     download_starter,
+                    transcript_opener,
                 },
                 loop_rx,
                 _dl_rx: dl_rx,
@@ -2536,6 +2580,22 @@ mod tests {
                     total_bytes: Arc::new(AtomicU64::new(spec.total_size_bytes())),
                 },
             );
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct FakeTranscriptOpener {
+        opened_paths: Vec<PathBuf>,
+        open_error: Option<String>,
+    }
+
+    impl TranscriptOpener for FakeTranscriptOpener {
+        fn reveal_transcript(&mut self, path: &Path) -> std::result::Result<(), String> {
+            self.opened_paths.push(path.to_path_buf());
+            if let Some(err) = &self.open_error {
+                return Err(err.clone());
+            }
             Ok(())
         }
     }
@@ -4228,5 +4288,50 @@ mod tests {
             matches!(reacquired, SingleInstanceAcquisition::Primary(_)),
             "single-instance mutex must be released immediately after WM_CLOSE shutdown"
         );
+    }
+
+    #[test]
+    fn open_transcript_file_event_invokes_transcript_opener_with_exact_path() {
+        let mut harness = TestRuntimeHarness::with_fakes(AppConfig::default());
+        let expected_path =
+            PathBuf::from(r"C:\Users\tester\Documents\Audex Transcripts\202612151930 Sync.txt");
+
+        let commands = harness.send_event(UiEvent::OpenTranscriptFile(expected_path.clone()));
+
+        assert_eq!(
+            harness.controller.transcript_opener.opened_paths,
+            vec![expected_path]
+        );
+        assert!(
+            collect_notifications(&commands).is_empty(),
+            "successful transcript reveal must not emit warning notifications"
+        );
+    }
+
+    #[test]
+    fn open_transcript_file_failure_emits_warning_notification_with_no_action() {
+        let mut harness = TestRuntimeHarness::with_fakes(AppConfig::default());
+        harness.controller.transcript_opener.open_error =
+            Some("transcript and parent folder do not exist".to_owned());
+        let missing_path =
+            PathBuf::from(r"C:\Users\tester\Documents\Audex Transcripts\missing.txt");
+
+        let commands = harness.send_event(UiEvent::OpenTranscriptFile(missing_path.clone()));
+
+        assert_eq!(
+            harness.controller.transcript_opener.opened_paths,
+            vec![missing_path.clone()]
+        );
+        let notes = collect_notifications(&commands);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].level, NotificationLevel::Warning);
+        assert_eq!(notes[0].title, "Unable to Open Transcript");
+        assert!(notes[0].body.contains(&missing_path.display().to_string()));
+        assert!(
+            notes[0]
+                .body
+                .contains("transcript and parent folder do not exist")
+        );
+        assert_eq!(notes[0].action, None);
     }
 }

@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 
 use audex_core::config::ListeningMode;
-use audex_core::ports::{NotificationLevel, TrayNotification, TrayState};
+use audex_core::ports::{NotificationAction, NotificationLevel, TrayNotification, TrayState};
 use crossbeam_channel::Sender;
 use tracing::warn;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -23,7 +23,8 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{CreateBitmap, HBRUSH};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_INFO, NIIF_WARNING, NIM_ADD,
-    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, NOTIFYICONDATAW_0, Shell_NotifyIconW,
+    NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, NOTIFYICONDATAW_0,
+    Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CheckMenuRadioItem, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
@@ -84,7 +85,7 @@ const fn tray_state_palette(state: TrayState) -> ([u8; 3], [u8; 3]) {
         TrayState::Idle => ([0x52, 0x52, 0x5b], [0xa1, 0xa1, 0xaa]),
         TrayState::Monitoring => ([0x00, 0x67, 0xc0], [0x38, 0xbd, 0xf8]),
         TrayState::Listening => ([0x0f, 0x7b, 0x0f], [0x4a, 0xde, 0x80]),
-        TrayState::Transcribing => ([0xd9, 0x77, 0x06], [0xfd, 0xe0, 0x47]),
+        TrayState::Transcribing => ([0x08, 0x91, 0xb2], [0x22, 0xd3, 0xee]),
         TrayState::Error => ([0xc4, 0x2b, 0x1c], [0xfc, 0xa5, 0xa5]),
     }
 }
@@ -479,6 +480,7 @@ struct TrayWindowContext {
     state: TrayState,
     mode: ListeningMode,
     tooltip: String,
+    active_notification_action: Option<NotificationAction>,
     icons: [OwnedIcon; 5],
     taskbar_created_msg: u32,
     show_settings_msg: u32,
@@ -552,6 +554,7 @@ impl Win32TrayHost {
             state: initial_state,
             mode: initial_mode,
             tooltip,
+            active_notification_action: None,
             icons,
             taskbar_created_msg,
             show_settings_msg,
@@ -605,8 +608,14 @@ impl Win32TrayHost {
         Ok(())
     }
 
-    /// Fires a non-blocking Windows tray balloon/toast notification (`NIF_INFO`).
+    /// Fires a non-blocking Windows tray balloon/toast notification (`NIF_INFO`) and updates the
+    /// active notification click target (clearing any previous target when `notification.action`
+    /// is `None`).
     pub fn show_notification(&mut self, notification: &TrayNotification) -> Result<(), UiError> {
+        // Clear any earlier transcript click target before calling into the Shell so a failed
+        // notification can never leave a stale file clickable, and release the borrow before Win32.
+        self.context.borrow_mut().active_notification_action = None;
+
         let mut data = base_notify_data(self.hwnd);
         data.uFlags = NIF_INFO;
         data.dwInfoFlags = match notification.level {
@@ -617,13 +626,19 @@ impl Win32TrayHost {
         copy_wide_fixed(&mut data.szInfoTitle, &notification.title);
         copy_wide_fixed(&mut data.szInfo, &notification.body);
 
-        // SAFETY: `data` is fully initialized with null-terminated UTF-16 `szInfoTitle`/`szInfo`.
+        // SAFETY: `data` is fully initialized with null-terminated UTF-16 `szInfoTitle`/`szInfo`;
+        // no `RefCell` borrow is held across this Win32 call.
         if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const data) }.as_bool() {
             return Err(UiError::Windows {
                 context: "Shell_NotifyIconW(NIM_MODIFY/NIF_INFO)",
                 source: windows::core::Error::from_thread(),
             });
         }
+
+        self.context
+            .borrow_mut()
+            .active_notification_action
+            .clone_from(&notification.action);
         Ok(())
     }
 
@@ -868,6 +883,14 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
             } else if mouse_msg == WM_LBUTTONDBLCLK {
                 emit_non_blocking(&event_tx, UiEvent::OpenSettings);
+            } else if mouse_msg == NIN_BALLOONUSERCLICK {
+                let action = ctx_rc
+                    .try_borrow()
+                    .ok()
+                    .and_then(|ctx| ctx.active_notification_action.clone());
+                if let Some(NotificationAction::RevealTranscript(path)) = action {
+                    emit_non_blocking(&event_tx, UiEvent::OpenTranscriptFile(path));
+                }
             }
             LRESULT(0)
         }
@@ -1175,5 +1198,108 @@ mod tests {
         drop(ext_host);
         assert_eq!(ext_rx.try_recv(), Err(TryRecvError::Empty));
         assert!(!drain_wm_quit());
+    }
+
+    #[test]
+    fn transcribing_tray_icon_uses_cool_cyan_palette_and_error_remains_red() {
+        let transcribing = render_tray_icon_rgba(TrayState::Transcribing, 32);
+        let mut cyan_pixels = 0usize;
+        let mut amber_pixels = 0usize;
+        for px in transcribing.as_chunks::<4>().0 {
+            let [r, g, b, a] = *px;
+            if a == 0 {
+                continue;
+            }
+            if b > r.saturating_add(40) && g > r.saturating_add(40) {
+                cyan_pixels += 1;
+            }
+            if r > b.saturating_add(40) {
+                amber_pixels += 1;
+            }
+        }
+        assert!(
+            cyan_pixels > 100,
+            "Transcribing tray icon must render cool cyan/teal pixels, found {cyan_pixels}"
+        );
+        assert_eq!(
+            amber_pixels, 0,
+            "Transcribing tray icon must contain zero amber/orange pixels"
+        );
+
+        let error = render_tray_icon_rgba(TrayState::Error, 32);
+        let red_pixels = error
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| {
+                let [r, g, b, a] = **px;
+                a > 0 && r > g.saturating_add(80) && r > b.saturating_add(80)
+            })
+            .count();
+        assert!(
+            red_pixels > 100,
+            "Error tray icon must remain red-dominant, found {red_pixels}"
+        );
+    }
+
+    #[test]
+    fn balloon_click_emits_latest_transcript_path_and_clears_on_non_transcript_notifications() {
+        use std::path::PathBuf;
+
+        let (tx, rx) = bounded(8);
+        let mut host = Win32TrayHost::create(
+            TrayState::Monitoring,
+            ListeningMode::VoiceActivated,
+            "Audex — Clickable Notification Test",
+            tx,
+        )
+        .expect("create tray host");
+        let hwnd = host.hwnd();
+
+        let send_balloon_click = || {
+            let click_lparam = LPARAM(isize::try_from(NIN_BALLOONUSERCLICK).expect("u32 fits"));
+            // SAFETY: `hwnd` is a live `Win32TrayHost` window on the current thread.
+            unsafe { SendMessageW(hwnd, WM_AUDEX_TRAY, Some(WPARAM(0)), Some(click_lparam)) }
+        };
+
+        // Before any notification is shown, clicking emits nothing.
+        assert_eq!(send_balloon_click(), LRESULT(0));
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+
+        // 1. Transcript Saved sets the click target.
+        let path1 = PathBuf::from(r"C:\Users\tester\Documents\Audex Transcripts\first.txt");
+        host.show_notification(&TrayNotification {
+            level: NotificationLevel::Info,
+            title: "Transcript Saved".to_owned(),
+            body: "Saved transcript: first.txt".to_owned(),
+            action: Some(NotificationAction::RevealTranscript(path1.clone())),
+        })
+        .expect("show first Transcript Saved notification");
+        assert_eq!(send_balloon_click(), LRESULT(0));
+        assert_eq!(rx.try_recv(), Ok(UiEvent::OpenTranscriptFile(path1)));
+
+        // 2. A newer Transcript Saved replaces the click target.
+        let path2 = PathBuf::from(r"C:\Users\tester\Documents\Audex Transcripts\second.txt");
+        host.show_notification(&TrayNotification {
+            level: NotificationLevel::Info,
+            title: "Transcript Saved".to_owned(),
+            body: "Saved transcript: second.txt".to_owned(),
+            action: Some(NotificationAction::RevealTranscript(path2.clone())),
+        })
+        .expect("show second Transcript Saved notification");
+        assert_eq!(send_balloon_click(), LRESULT(0));
+        assert_eq!(rx.try_recv(), Ok(UiEvent::OpenTranscriptFile(path2)));
+
+        // 3. Any non-transcript notification clears the stored target so stale files never open.
+        host.show_notification(&TrayNotification::new(
+            NotificationLevel::Warning,
+            "Audio Device Disconnected",
+            "Microphone disconnected.",
+        ))
+        .expect("show non-transcript notification");
+        assert_eq!(send_balloon_click(), LRESULT(0));
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+
+        drop(host);
     }
 }

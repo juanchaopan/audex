@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::c_void;
+use std::ffi::{OsStr, c_void};
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -20,6 +20,7 @@ use audex_core::config::{
     MIN_SUBTITLE_FONT_SIZE, MIN_WORKER_IDLE_TIMEOUT_SECS,
 };
 use audex_core::ports::TrayState;
+use audex_core::storage::is_windows_reserved_name;
 use crossbeam_channel::Sender;
 use tracing::warn;
 use windows::Win32::Foundation::{
@@ -54,13 +55,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HMENU, HWND_BOTTOM, ICON_BIG, ICON_SMALL, IDC_ARROW, IDCANCEL, IsIconic, IsWindowVisible,
     LB_ADDSTRING, LB_GETCURSEL, LB_GETTOPINDEX, LB_RESETCONTENT, LB_SETCURSEL,
     LB_SETHORIZONTALEXTENT, LB_SETTOPINDEX, LBN_SELCHANGE, LBS_NOTIFY, LoadCursorW, MINMAXINFO,
-    SM_CXICON, SM_CXSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_METRICS_INDEX, SendMessageW, SetForegroundWindow,
-    SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_GETMINMAXINFO, WM_HSCROLL, WM_NCDESTROY, WM_NOTIFY,
-    WM_SETFONT, WM_SETICON, WM_SETREDRAW, WM_USER, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_GROUP, WS_HSCROLL, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    SHOW_WINDOW_CMD, SM_CXICON, SM_CXSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_METRICS_INDEX,
+    SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_GETMINMAXINFO, WM_HSCROLL,
+    WM_NCDESTROY, WM_NOTIFY, WM_SETFONT, WM_SETICON, WM_SETREDRAW, WM_USER, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_GROUP, WS_HSCROLL,
+    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -919,8 +920,16 @@ pub fn pick_folder_dialog(owner: HWND, title: &str) -> Result<Option<PathBuf>, U
     Ok(Some(PathBuf::from(path_string)))
 }
 
-fn has_embedded_nul(path: &Path) -> bool {
-    path.as_os_str().encode_wide().any(|unit| unit == 0)
+fn has_forbidden_shell_chars(path: &Path) -> bool {
+    if path
+        .as_os_str()
+        .encode_wide()
+        .any(|unit| unit == 0 || unit < 0x20 || unit == 0x7f || unit == u16::from(b'"'))
+    {
+        return true;
+    }
+    path.to_str()
+        .is_some_and(|raw| raw.chars().any(char::is_control))
 }
 
 fn has_disallowed_shell_prefix(path: &Path) -> bool {
@@ -945,32 +954,68 @@ fn has_disallowed_shell_prefix(path: &Path) -> bool {
         .is_some_and(|raw| raw.trim().is_empty() || raw.starts_with(r"\\") || raw.starts_with("//"))
 }
 
-fn validate_local_explorer_folder(path: &Path) -> Result<PathBuf, UiError> {
+fn validate_raw_local_shell_path(path: &Path, label: &str) -> Result<(), UiError> {
     if path.as_os_str().is_empty() {
-        return Err(UiError::InvalidPath("folder path is empty".to_owned()));
+        return Err(UiError::InvalidPath(format!("{label} path is empty")));
     }
-    if has_embedded_nul(path) {
-        return Err(UiError::InvalidPath(
-            "folder path cannot contain embedded NUL characters".to_owned(),
-        ));
+    if has_forbidden_shell_chars(path) {
+        return Err(UiError::InvalidPath(format!(
+            "{label} path cannot contain quotes, NUL, or control characters"
+        )));
     }
     if has_disallowed_shell_prefix(path) {
-        return Err(UiError::InvalidPath(
-            "folder path must be a local path without UNC or device prefixes".to_owned(),
-        ));
+        return Err(UiError::InvalidPath(format!(
+            "{label} path must be a local path without UNC or device prefixes"
+        )));
+    }
+    if !path.is_absolute() {
+        return Err(UiError::InvalidPath(format!(
+            "{label} path must be an absolute local path"
+        )));
     }
 
+    let mut has_disk_prefix = false;
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                return Err(UiError::InvalidPath(format!(
+                    "{label} path cannot contain parent-directory traversal ('..')"
+                )));
+            }
+            Component::Prefix(prefix) => {
+                if matches!(prefix.kind(), Prefix::Disk(_)) {
+                    has_disk_prefix = true;
+                } else {
+                    return Err(UiError::InvalidPath(format!(
+                        "{label} path must reside on a local drive without UNC or device prefixes"
+                    )));
+                }
+            }
+            Component::Normal(seg) => {
+                if seg.to_str().is_some_and(is_windows_reserved_name) {
+                    return Err(UiError::InvalidPath(format!(
+                        "{label} path contains a Windows reserved device name"
+                    )));
+                }
+            }
+            Component::RootDir | Component::CurDir => {}
+        }
+    }
+    if !has_disk_prefix {
+        return Err(UiError::InvalidPath(format!(
+            "{label} path must include a local drive letter"
+        )));
+    }
+    Ok(())
+}
+
+fn canonicalize_local_shell_path(path: &Path, label: &str) -> Result<PathBuf, UiError> {
     let canonical = fs::canonicalize(path).map_err(|err| {
         UiError::InvalidPath(format!(
-            "could not resolve folder '{}': {err}",
+            "could not resolve {label} '{}': {err}",
             path.display()
         ))
     })?;
-    if has_embedded_nul(&canonical) {
-        return Err(UiError::InvalidPath(
-            "resolved folder path contains NUL characters".to_owned(),
-        ));
-    }
 
     let mut has_local_disk = false;
     for component in canonical.components() {
@@ -981,49 +1026,60 @@ fn validate_local_explorer_folder(path: &Path) -> Result<PathBuf, UiError> {
                 | Prefix::VerbatimUNC(_, _)
                 | Prefix::DeviceNS(_)
                 | Prefix::Verbatim(_) => {
-                    return Err(UiError::InvalidPath(
-                        "resolved folder cannot target a UNC share or device path".to_owned(),
-                    ));
+                    return Err(UiError::InvalidPath(format!(
+                        "resolved {label} cannot target a UNC share or device path"
+                    )));
                 }
             }
         }
     }
     if !has_local_disk {
-        return Err(UiError::InvalidPath(
-            "resolved folder must reside on a local drive".to_owned(),
-        ));
+        return Err(UiError::InvalidPath(format!(
+            "resolved {label} must reside on a local drive"
+        )));
     }
 
-    let metadata = fs::metadata(&canonical).map_err(|err| {
+    // Strip the `\\?\` verbatim disk prefix so Windows Explorer handles the path cleanly.
+    let explorer_path = canonical
+        .to_str()
+        .and_then(|s| s.strip_prefix(r"\\?\"))
+        .map_or_else(|| canonical.clone(), PathBuf::from);
+    if has_forbidden_shell_chars(&explorer_path) || has_disallowed_shell_prefix(&explorer_path) {
+        return Err(UiError::InvalidPath(format!(
+            "resolved {label} path is not a safe local path"
+        )));
+    }
+    Ok(explorer_path)
+}
+
+fn validate_local_explorer_folder(path: &Path) -> Result<PathBuf, UiError> {
+    validate_raw_local_shell_path(path, "folder")?;
+    let explorer_path = canonicalize_local_shell_path(path, "folder")?;
+
+    let metadata = fs::metadata(&explorer_path).map_err(|err| {
         UiError::InvalidPath(format!(
             "could not inspect folder '{}': {err}",
-            canonical.display()
+            explorer_path.display()
         ))
     })?;
     if !metadata.is_dir() {
         return Err(UiError::InvalidPath(format!(
             "'{}' is not a directory",
-            canonical.display()
+            explorer_path.display()
         )));
     }
-
-    // Strip the `\\?\` verbatim disk prefix so Windows Explorer opens the folder cleanly.
-    let explorer_path = canonical
-        .to_str()
-        .and_then(|s| s.strip_prefix(r"\\?\"))
-        .map_or_else(|| canonical.clone(), PathBuf::from);
     Ok(explorer_path)
 }
 
-/// Validates and opens a local directory in Windows Explorer via `ShellExecuteW` using the
-/// explicit `"explore"` verb (rejecting NUL bytes, UNC/device paths, and non-directories).
-pub fn open_folder_in_explorer(path: &Path) -> Result<(), UiError> {
-    let safe_dir = validate_local_explorer_folder(path)?;
-    let target: Vec<u16> = safe_dir
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+fn os_str_to_wide_null(s: &OsStr) -> Vec<u16> {
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn shell_execute_explorer_folder(
+    safe_dir: &Path,
+    show_cmd: SHOW_WINDOW_CMD,
+) -> Result<(), UiError> {
+    let target = os_str_to_wide_null(safe_dir.as_os_str());
     // SAFETY: Verb `w!("explore")` and `target` are null-terminated UTF-16 strings referencing a
     // verified local directory; `ShellExecuteW` returns an `HINSTANCE` value `> 32` on success.
     let result = unsafe {
@@ -1033,7 +1089,7 @@ pub fn open_folder_in_explorer(path: &Path) -> Result<(), UiError> {
             PCWSTR(target.as_ptr()),
             PCWSTR::null(),
             PCWSTR::null(),
-            SW_SHOWNORMAL,
+            show_cmd,
         )
     };
     if (result.0 as usize) <= 32 {
@@ -1043,6 +1099,121 @@ pub fn open_folder_in_explorer(path: &Path) -> Result<(), UiError> {
         });
     }
     Ok(())
+}
+
+/// Validated local File Explorer target resolved from a saved transcript path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExplorerRevealTarget {
+    /// Select an existing local transcript file in Windows File Explorer (`/select,"<file>"`).
+    SelectFile(PathBuf),
+    /// Open the existing parent directory maximized when the transcript file was moved or deleted.
+    OpenParentFolder(PathBuf),
+}
+
+/// Validates a saved transcript path and resolves whether Windows File Explorer should select the
+/// existing file or fall back to opening its existing parent directory.
+pub fn resolve_explorer_reveal_target(path: &Path) -> Result<ExplorerRevealTarget, UiError> {
+    validate_raw_local_shell_path(path, "transcript")?;
+
+    if path.is_file() {
+        let clean_file = canonicalize_local_shell_path(path, "transcript")?;
+        let metadata = fs::metadata(&clean_file).map_err(|err| {
+            UiError::InvalidPath(format!(
+                "could not inspect transcript '{}': {err}",
+                clean_file.display()
+            ))
+        })?;
+        if metadata.is_file() {
+            return Ok(ExplorerRevealTarget::SelectFile(clean_file));
+        }
+    }
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && parent.is_dir()
+    {
+        let clean_dir = validate_local_explorer_folder(parent)?;
+        return Ok(ExplorerRevealTarget::OpenParentFolder(clean_dir));
+    }
+
+    Err(UiError::InvalidPath(format!(
+        "transcript '{}' and its parent folder do not exist",
+        path.display()
+    )))
+}
+
+/// Builds the `/select,"<file>"` argument string passed to `explorer.exe`, rejecting quotes,
+/// NUL bytes, and control characters.
+pub fn build_explorer_select_args(file: &Path) -> Result<String, UiError> {
+    if file.as_os_str().is_empty() {
+        return Err(UiError::InvalidPath("transcript path is empty".to_owned()));
+    }
+    if has_forbidden_shell_chars(file) {
+        return Err(UiError::InvalidPath(
+            "transcript path cannot contain quotes, NUL, or control characters".to_owned(),
+        ));
+    }
+    let raw = file
+        .to_str()
+        .ok_or_else(|| UiError::InvalidPath("transcript path is not valid UTF-8".to_owned()))?;
+    if raw.trim().is_empty() {
+        return Err(UiError::InvalidPath("transcript path is blank".to_owned()));
+    }
+    Ok(format!("/select,\"{raw}\""))
+}
+
+fn resolve_explorer_executable() -> PathBuf {
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        let candidate = PathBuf::from(root).join("explorer.exe");
+        if validate_raw_local_shell_path(&candidate, "explorer").is_ok() && candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from(r"C:\Windows\explorer.exe")
+}
+
+/// Validates and opens a local directory in Windows Explorer via `ShellExecuteW` using the
+/// explicit `"explore"` verb (rejecting NUL bytes, UNC/device paths, and non-directories).
+pub fn open_folder_in_explorer(path: &Path) -> Result<(), UiError> {
+    let safe_dir = validate_local_explorer_folder(path)?;
+    shell_execute_explorer_folder(&safe_dir, SW_SHOWNORMAL)
+}
+
+/// Validates `path` and launches Windows File Explorer maximized (`SW_SHOWMAXIMIZED`) selecting
+/// the saved local transcript `.txt` file, falling back to opening its parent directory maximized
+/// if the file was moved or deleted.
+pub fn reveal_transcript_in_explorer_maximized(path: &Path) -> Result<(), UiError> {
+    match resolve_explorer_reveal_target(path)? {
+        ExplorerRevealTarget::SelectFile(file) => {
+            let args = build_explorer_select_args(&file)?;
+            let explorer_exe = resolve_explorer_executable();
+            let explorer_wide = os_str_to_wide_null(explorer_exe.as_os_str());
+            let args_wide = to_wide_null(&args);
+            // SAFETY: Verb `w!("open")`, `explorer_wide`, and `args_wide` are null-terminated
+            // UTF-16 strings referencing `%SystemRoot%\explorer.exe` and a validated `/select`
+            // argument; `ShellExecuteW` returns an `HINSTANCE` value `> 32` on success.
+            let result = unsafe {
+                ShellExecuteW(
+                    None,
+                    w!("open"),
+                    PCWSTR(explorer_wide.as_ptr()),
+                    PCWSTR(args_wide.as_ptr()),
+                    PCWSTR::null(),
+                    SW_SHOWMAXIMIZED,
+                )
+            };
+            if (result.0 as usize) <= 32 {
+                return Err(UiError::Windows {
+                    context: "ShellExecuteW(explorer /select)",
+                    source: windows::core::Error::from_thread(),
+                });
+            }
+            Ok(())
+        }
+        ExplorerRevealTarget::OpenParentFolder(dir) => {
+            shell_execute_explorer_folder(&dir, SW_SHOWMAXIMIZED)
+        }
+    }
 }
 
 /// Normalizes a Win32 DPI value, falling back to `96` when `0` and clamping to `48..=480`.
@@ -3763,6 +3934,100 @@ mod tests {
         let file_res = open_folder_in_explorer(&temp_file);
         let _ = fs::remove_file(&temp_file);
         assert!(matches!(file_res, Err(UiError::InvalidPath(_))));
+    }
+
+    #[test]
+    fn resolve_explorer_reveal_target_selects_existing_file_and_builds_select_args() {
+        let base_dir =
+            std::env::temp_dir().join(format!("audex-ui-reveal-file-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base_dir);
+        fs::create_dir_all(&base_dir).expect("create temp transcript dir");
+        let transcript = base_dir.join("202612151930 Release Sync.txt");
+        fs::write(&transcript, b"[19:30] Me: Hello").expect("write transcript");
+
+        let target = resolve_explorer_reveal_target(&transcript).expect("resolve existing file");
+        let clean_expected = fs::canonicalize(&transcript)
+            .expect("canonicalize transcript")
+            .to_str()
+            .and_then(|s| s.strip_prefix(r"\\?\"))
+            .map(PathBuf::from)
+            .expect("stripped local path");
+        assert_eq!(
+            target,
+            ExplorerRevealTarget::SelectFile(clean_expected.clone())
+        );
+
+        let args = build_explorer_select_args(&clean_expected).expect("build /select args");
+        assert_eq!(args, format!("/select,\"{}\"", clean_expected.display()));
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn resolve_explorer_reveal_target_falls_back_to_parent_dir_when_file_deleted() {
+        let base_dir =
+            std::env::temp_dir().join(format!("audex-ui-reveal-parent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base_dir);
+        fs::create_dir_all(&base_dir).expect("create temp parent dir");
+        let moved_transcript = base_dir.join("202612151930 Moved.txt");
+
+        let target =
+            resolve_explorer_reveal_target(&moved_transcript).expect("fallback to parent dir");
+        let clean_parent = fs::canonicalize(&base_dir)
+            .expect("canonicalize parent")
+            .to_str()
+            .and_then(|s| s.strip_prefix(r"\\?\"))
+            .map(PathBuf::from)
+            .expect("stripped local parent");
+        assert_eq!(target, ExplorerRevealTarget::OpenParentFolder(clean_parent));
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn resolve_explorer_reveal_target_and_select_args_reject_missing_and_unsafe_paths() {
+        let missing_dir =
+            std::env::temp_dir().join(format!("audex-ui-reveal-missing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&missing_dir);
+        assert!(matches!(
+            resolve_explorer_reveal_target(&missing_dir.join("gone.txt")),
+            Err(UiError::InvalidPath(_))
+        ));
+
+        let invalid_paths = [
+            "",
+            r"\\fileserver\share\transcript.txt",
+            r"\\?\UNC\fileserver\share\transcript.txt",
+            r"\\.\PhysicalDrive0",
+            r"C:\Users\tester\..\Windows\win.ini",
+            "relative\\transcript.txt",
+            "C:\\Users\\tester\\bad\0file.txt",
+            "C:\\Users\\tester\\bad\nfile.txt",
+            r#"C:\Users\tester\quote"inject.txt"#,
+            r"C:\Users\tester\CON.txt",
+        ];
+        for raw in invalid_paths {
+            assert!(
+                matches!(
+                    resolve_explorer_reveal_target(Path::new(raw)),
+                    Err(UiError::InvalidPath(_))
+                ),
+                "expected InvalidPath for {raw:?}"
+            );
+        }
+
+        assert!(matches!(
+            build_explorer_select_args(Path::new(r#"C:\Users\tester\foo"bar.txt"#)),
+            Err(UiError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            build_explorer_select_args(Path::new("C:\\Users\\tester\\foo\0bar.txt")),
+            Err(UiError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            build_explorer_select_args(Path::new("C:\\Users\\tester\\foo\rbar.txt")),
+            Err(UiError::InvalidPath(_))
+        ));
     }
 
     #[test]
