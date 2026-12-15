@@ -1108,7 +1108,7 @@ mod tests {
             assert_eq!(snaps.len(), 3);
             let active = &snaps[2];
             assert!(active.visible);
-            assert_eq!(active.font_size_pt, 18);
+            assert_eq!(active.font_size_pt, 12);
             assert_eq!(active.lines.len(), 4);
             assert_eq!(active.lines[0].speaker, SpeakerLabel::Me);
             assert_eq!(active.lines[1].speaker, SpeakerLabel::RemoteSpeaker(1));
@@ -1340,7 +1340,7 @@ mod tests {
             coord.apply_config_update(invalid_cfg),
             Err(PipelineError::Config(_))
         ));
-        assert_eq!(coord.config().subtitle_font_size, 18);
+        assert_eq!(coord.config().subtitle_font_size, 12);
 
         // Live update of active_model_profile + font size restarts worker cleanly.
         let mut updated = config;

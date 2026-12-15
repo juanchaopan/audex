@@ -457,7 +457,7 @@ impl SettingsFormState {
 
         if !(MIN_SUBTITLE_FONT_SIZE..=MAX_SUBTITLE_FONT_SIZE).contains(&self.subtitle_font_size) {
             out.subtitle_font_size_error =
-                Some("Subtitle font size must be between 14 and 32 pt.".to_owned());
+                Some("Subtitle font size must be between 10 and 32 pt.".to_owned());
         }
 
         let silence_ok = self
@@ -2453,8 +2453,8 @@ fn build_audio_tab(f: &mut ControlFactory) -> Result<AudioTabHandles, UiError> {
     )?;
 
     let lbl_overlay = f.label(
-        "Floating Subtitle Overlay — Font Size (14-32 pt, HiDPI + CJK fallback):",
-        [36, 298, 540, 20],
+        "Floating Subtitle Overlay — Font Size (10–32 pt, default: 12 pt, HiDPI + CJK fallback):",
+        [36, 298, 668, 20],
         0,
     )?;
     let font_slider = f.child(
@@ -2467,7 +2467,7 @@ fn build_audio_tab(f: &mut ControlFactory) -> Result<AudioTabHandles, UiError> {
     )?;
     let font_range = (isize::from(MAX_SUBTITLE_FONT_SIZE.cast_signed()) << 16)
         | isize::from(MIN_SUBTITLE_FONT_SIZE.cast_signed());
-    // SAFETY: `font_slider` is a valid `TRACKBAR_CLASSW` control; range is `14..=32`.
+    // SAFETY: `font_slider` is a valid `TRACKBAR_CLASSW` control; range is `10..=32`.
     unsafe {
         SendMessageW(
             font_slider,
@@ -2476,7 +2476,7 @@ fn build_audio_tab(f: &mut ControlFactory) -> Result<AudioTabHandles, UiError> {
             Some(LPARAM(font_range)),
         );
     }
-    let font_value_label = f.label("18 pt", [612, 330, 90, 22], IDC_FONT_VALUE_LABEL)?;
+    let font_value_label = f.label("12 pt", [612, 330, 90, 22], IDC_FONT_VALUE_LABEL)?;
 
     Ok(AudioTabHandles {
         all: vec![
@@ -3609,7 +3609,7 @@ mod tests {
     #[test]
     fn out_of_range_font_timeouts_and_unknown_profile_disable_save() {
         let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
-        form.subtitle_font_size = 12;
+        form.subtitle_font_size = 9;
         form.session_silence_timeout_text = "5".to_owned();
         form.worker_idle_timeout_text = "900".to_owned();
         form.active_model_profile = "not-a-profile".to_owned();
@@ -3618,7 +3618,7 @@ mod tests {
         assert!(!v.can_save());
         assert_eq!(
             v.subtitle_font_size_error.as_deref(),
-            Some("Subtitle font size must be between 14 and 32 pt.")
+            Some("Subtitle font size must be between 10 and 32 pt.")
         );
         assert_eq!(
             v.session_silence_timeout_error.as_deref(),
@@ -3633,6 +3633,36 @@ mod tests {
             Some("Unknown model profile 'not-a-profile'.")
         );
         assert_eq!(v.all_errors().len(), 4);
+    }
+
+    #[test]
+    fn subtitle_font_size_validation_accepts_10_through_32_and_rejects_9_and_33() {
+        for valid_pt in [10_u16, 12, 18, 32] {
+            let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
+            form.subtitle_font_size = valid_pt;
+            let v = form.validate();
+            assert!(
+                v.subtitle_font_size_error.is_none(),
+                "expected {valid_pt} pt to be accepted"
+            );
+            assert!(v.can_save(), "expected Save enabled for {valid_pt} pt");
+            let saved = form
+                .to_app_config()
+                .expect("valid font size must produce AppConfig");
+            assert_eq!(saved.subtitle_font_size, valid_pt);
+        }
+
+        for invalid_pt in [9_u16, 33] {
+            let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
+            form.subtitle_font_size = invalid_pt;
+            let v = form.validate();
+            assert!(!v.can_save(), "expected Save disabled for {invalid_pt} pt");
+            assert_eq!(
+                v.subtitle_font_size_error.as_deref(),
+                Some("Subtitle font size must be between 10 and 32 pt.")
+            );
+            assert!(form.to_app_config().is_err());
+        }
     }
 
     #[test]
