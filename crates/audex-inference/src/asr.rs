@@ -220,6 +220,142 @@ fn extract_streaming_fbank_frames(
     (flat, num_frames, feat_dim)
 }
 
+const fn is_sentence_terminator(ch: char) -> bool {
+    matches!(ch, '.' | '!' | '?' | '。' | '！' | '？')
+}
+
+fn is_sentence_start_passthrough(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '"' | '\''
+                | '\u{2018}'
+                | '\u{2019}'
+                | '\u{201C}'
+                | '\u{201D}'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '《'
+                | '》'
+                | '〈'
+                | '〉'
+        )
+}
+
+const fn is_apostrophe(ch: char) -> bool {
+    matches!(ch, '\'' | '\u{2019}')
+}
+
+const fn is_word_boundary_blocker(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+fn is_pronoun_i_word(word: &str) -> bool {
+    if word.eq_ignore_ascii_case("i") {
+        return true;
+    }
+    let Some(rest) = word
+        .strip_prefix(['I', 'i'])
+        .and_then(|s| s.strip_prefix(['\'', '\u{2019}']))
+    else {
+        return false;
+    };
+    rest.eq_ignore_ascii_case("m")
+        || rest.eq_ignore_ascii_case("ll")
+        || rest.eq_ignore_ascii_case("ve")
+        || rest.eq_ignore_ascii_case("d")
+}
+
+/// Normalizes all-uppercase ASCII English tokens emitted by streaming Zipformer BPE models
+/// (`streaming-bilingual-zh-en` and `streaming-en`) into natural sentence case.
+///
+/// Capitalizes the first ASCII alphabetic letter at utterance start and after sentence-ending
+/// punctuation (`.`, `!`, `?`, `。`, `！`, `？`), capitalizes the standalone pronoun `I` and
+/// contractions (`I'm`, `I'll`, `I've`, `I'd`), and lowercases ordinary all-caps English words
+/// while preserving CJK characters, digits, spacing, and punctuation verbatim.
+pub fn normalize_zipformer_english_casing(text: &str) -> String {
+    if !text.bytes().any(|b| b.is_ascii_uppercase()) {
+        return text.to_owned();
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut at_sentence_start = true;
+    let mut prev_char: Option<char> = None;
+    let mut idx = 0_usize;
+
+    while let Some(ch) = text[idx..].chars().next() {
+        if ch.is_ascii_alphabetic() {
+            let start = idx;
+            let mut end = idx + ch.len_utf8();
+            while let Some(next) = text[end..].chars().next() {
+                if next.is_ascii_alphabetic() {
+                    end += next.len_utf8();
+                } else if is_apostrophe(next) {
+                    let after_apos = end + next.len_utf8();
+                    if text[after_apos..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic())
+                    {
+                        end = after_apos;
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+
+            let word = &text[start..end];
+            let next_char = text[end..].chars().next();
+            let standalone = !prev_char.is_some_and(is_word_boundary_blocker)
+                && !next_char.is_some_and(is_word_boundary_blocker);
+            let capitalize_first = at_sentence_start || (standalone && is_pronoun_i_word(word));
+
+            for (pos, wc) in word.chars().enumerate() {
+                if pos == 0 && capitalize_first {
+                    out.push(wc.to_ascii_uppercase());
+                } else {
+                    out.push(wc.to_ascii_lowercase());
+                }
+            }
+
+            at_sentence_start = false;
+            prev_char = word.chars().last();
+            idx = end;
+        } else {
+            out.push(ch);
+            if is_sentence_terminator(ch) {
+                at_sentence_start = true;
+            } else if !is_sentence_start_passthrough(ch) {
+                at_sentence_start = false;
+            }
+            prev_char = Some(ch);
+            idx += ch.len_utf8();
+        }
+    }
+
+    out
+}
+
+fn decode_zipformer_tokens(tokenizer: &TextTokenizer, tokens: &[i64]) -> String {
+    normalize_zipformer_english_casing(&tokenizer.decode_ids(tokens))
+}
+
 #[derive(Debug, Clone)]
 struct ZipformerStateSpec {
     input_name: String,
@@ -448,7 +584,7 @@ impl ZipformerModel {
         }
 
         self.drain_ready_windows(state)?;
-        Ok(self.tokenizer.decode_ids(&state.hyp_tokens))
+        Ok(decode_zipformer_tokens(&self.tokenizer, &state.hyp_tokens))
     }
 
     fn finalize_stream(
@@ -482,7 +618,7 @@ impl ZipformerModel {
             self.run_encoder_window(state, &window, self.chunk_t)?;
         }
 
-        Ok(self.tokenizer.decode_ids(&state.hyp_tokens))
+        Ok(decode_zipformer_tokens(&self.tokenizer, &state.hyp_tokens))
     }
 
     fn drain_ready_windows(
@@ -2161,5 +2297,141 @@ mod tests {
                 "profile {profile_id} returned unexpected error: {err}"
             );
         }
+    }
+
+    #[test]
+    fn zipformer_casing_normalizes_single_and_multi_sentence_english() {
+        assert_eq!(
+            normalize_zipformer_english_casing("HELLO WORLD THIS IS AUDEX"),
+            "Hello world this is audex"
+        );
+        assert_eq!(
+            normalize_zipformer_english_casing(
+                "HELLO WORLD. HOW ARE YOU? EVERYTHING WORKS! GREAT."
+            ),
+            "Hello world. How are you? Everything works! Great."
+        );
+        assert_eq!(
+            normalize_zipformer_english_casing("  \"HELLO WORLD!\" (NEXT SENTENCE.)"),
+            "  \"Hello world!\" (Next sentence.)"
+        );
+    }
+
+    #[test]
+    fn zipformer_casing_preserves_pronoun_i_and_contractions() {
+        assert_eq!(normalize_zipformer_english_casing("I"), "I");
+        assert_eq!(normalize_zipformer_english_casing("I."), "I.");
+        assert_eq!(normalize_zipformer_english_casing("I, I? I!"), "I, I? I!");
+        assert_eq!(
+            normalize_zipformer_english_casing(
+                "SO I WENT AND I'M SURE I'LL FINISH BECAUSE I'VE TRIED AND I'D HELP."
+            ),
+            "So I went and I'm sure I'll finish because I've tried and I'd help."
+        );
+        assert_eq!(
+            normalize_zipformer_english_casing("I’M READY, I’LL GO, I’VE SEEN IT, I’D LOVE TO."),
+            "I’m ready, I’ll go, I’ve seen it, I’d love to."
+        );
+        assert_eq!(
+            normalize_zipformer_english_casing("HE SAID 'I'M HERE' AND LEFT."),
+            "He said 'I'm here' and left."
+        );
+    }
+
+    #[test]
+    fn zipformer_casing_handles_other_contractions_and_word_internal_apostrophes() {
+        assert_eq!(
+            normalize_zipformer_english_casing("DON'T WORRY, WE'RE SURE IT'S FINE."),
+            "Don't worry, we're sure it's fine."
+        );
+        assert_eq!(
+            normalize_zipformer_english_casing("I DON'T THINK WE'RE DONE AND IT'S LATE."),
+            "I don't think we're done and it's late."
+        );
+        assert_eq!(
+            normalize_zipformer_english_casing("FOO'I BAR AND 3I OR I2C BUS"),
+            "Foo'i bar and 3i or i2c bus"
+        );
+    }
+
+    #[test]
+    fn zipformer_casing_handles_bilingual_cjk_english_and_punctuation() {
+        assert_eq!(
+            normalize_zipformer_english_casing("今天我们测试 AUDIO PIPELINE"),
+            "今天我们测试 audio pipeline"
+        );
+        assert_eq!(
+            normalize_zipformer_english_casing("AUDIO PIPELINE 今天测试"),
+            "Audio pipeline 今天测试"
+        );
+        assert_eq!(
+            normalize_zipformer_english_casing("今天测试。AUDIO IS READY"),
+            "今天测试。Audio is ready"
+        );
+        assert_eq!(
+            normalize_zipformer_english_casing("太棒了！WHAT A DEMO？YES I'M READY"),
+            "太棒了！What a demo？Yes I'm ready"
+        );
+        assert_eq!(
+            normalize_zipformer_english_casing("“今天测试。”AUDIO IS READY"),
+            "“今天测试。”Audio is ready"
+        );
+    }
+
+    #[test]
+    fn zipformer_casing_handles_empty_whitespace_cjk_digits_and_multibyte_safely() {
+        assert_eq!(normalize_zipformer_english_casing(""), "");
+        assert_eq!(normalize_zipformer_english_casing("   \t\n "), "   \t\n ");
+        assert_eq!(
+            normalize_zipformer_english_casing("今天天气不错，没有英文。"),
+            "今天天气不错，没有英文。"
+        );
+        assert_eq!(normalize_zipformer_english_casing("12345 !@#"), "12345 !@#");
+        assert_eq!(
+            normalize_zipformer_english_casing("VERSION 2.0 IS READY"),
+            "Version 2.0 is ready"
+        );
+        assert_eq!(
+            normalize_zipformer_english_casing("HELLO 😀 WORLD"),
+            "Hello 😀 world"
+        );
+    }
+
+    #[test]
+    fn zipformer_decode_boundary_normalizes_while_non_zipformer_tokenizers_stay_untouched() {
+        // Streaming Zipformer tokens.txt emits uppercase SentencePiece pieces.
+        let zipformer_tok = TextTokenizer::from_tokens_str(
+            "<blk> 0\n\u{2581}HELLO 1\n\u{2581}WORLD 2\n\u{2581}I'M 3\n\u{2581}READY 4\n",
+        )
+        .expect("parse zipformer tokens");
+        assert_eq!(
+            decode_zipformer_tokens(&zipformer_tok, &[1, 2, 3, 4]),
+            "Hello world I'm ready"
+        );
+
+        // SenseVoice / Parakeet tokens.txt naturally carry mixed case and pass through untouched.
+        let sensevoice_tok = TextTokenizer::from_tokens_str(
+            "<blk> 0\n\u{2581}Audex 1\n\u{2581}uses 2\n\u{2581}CUDA 3\n\u{2581}API 4\n",
+        )
+        .expect("parse sensevoice tokens");
+        assert_eq!(
+            sensevoice_tok.decode_ids(&[1, 2, 3, 4]),
+            "Audex uses CUDA API"
+        );
+
+        // Moonshine / Whisper tokenizer.json naturally carry mixed case and pass through untouched.
+        let hf_json = serde_json::json!({
+            "model": {
+                "vocab": {
+                    "\u{2581}Hello": 1,
+                    "\u{2581}CUDA": 2,
+                    "\u{2581}DirectML": 3
+                }
+            }
+        })
+        .to_string();
+        let seq2seq_tok =
+            TextTokenizer::from_hf_json_str(&hf_json).expect("parse hf tokenizer json");
+        assert_eq!(seq2seq_tok.decode_ids(&[1, 2, 3]), "Hello CUDA DirectML");
     }
 }
