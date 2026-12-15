@@ -67,7 +67,7 @@ use crate::win_util::{
 
 const SETTINGS_CLASS_NAME: &str = "AudexSettingsWindowClass";
 const SETTINGS_WIDTH: i32 = 760;
-const SETTINGS_HEIGHT: i32 = 660;
+const SETTINGS_HEIGHT: i32 = 760;
 const MODEL_LIST_HORIZONTAL_EXTENT_PX: usize = 1200;
 
 // Child control IDs
@@ -84,16 +84,18 @@ const IDC_WORKER_IDLE_EDIT: isize = 2009;
 
 const IDC_EP_COMBO: isize = 2101;
 const IDC_VAD_STATUS: isize = 2102;
-const IDC_MODEL_LIST: isize = 2103;
-const IDC_MODEL_SET_ACTIVE: isize = 2104;
-const IDC_MODEL_DOWNLOAD: isize = 2105;
-const IDC_MODEL_CANCEL: isize = 2106;
-const IDC_MODEL_DELETE: isize = 2107;
-const IDC_IMPORT_OFFLINE: isize = 2108;
-const IDC_REBUILD_CACHE: isize = 2109;
-const IDC_DOWNLOAD_PROGRESS: isize = 2110;
-const IDC_DOWNLOAD_STATUS: isize = 2111;
-const IDC_ATTRIBUTIONS_LABEL: isize = 2112;
+const IDC_VAD_RETRY: isize = 2103;
+const IDC_INSTALLED_MODEL_LIST: isize = 2104;
+const IDC_MODEL_SET_ACTIVE: isize = 2105;
+const IDC_MODEL_DELETE: isize = 2106;
+const IDC_IMPORT_OFFLINE: isize = 2107;
+const IDC_REBUILD_CACHE: isize = 2108;
+const IDC_AVAILABLE_MODEL_LIST: isize = 2109;
+const IDC_MODEL_DOWNLOAD: isize = 2110;
+const IDC_MODEL_CANCEL: isize = 2111;
+const IDC_DOWNLOAD_PROGRESS: isize = 2112;
+const IDC_DOWNLOAD_STATUS: isize = 2113;
+const IDC_ATTRIBUTIONS_LABEL: isize = 2114;
 
 const IDC_AUDIO_RECOVERY_STATUS: isize = 2201;
 const IDC_ME_LEVEL_LABEL: isize = 2202;
@@ -112,7 +114,11 @@ const IDC_CLOSE_BTN: isize = 2303;
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
 const TBM_GETPOS: u32 = WM_USER;
-const IDLE_DOWNLOAD_STATUS: &str = "Idle — zero automatic network calls";
+const IDLE_DOWNLOAD_STATUS: &str =
+    "Idle \u{2014} Auto-VAD for Auto-listen; ASR and add-on models are explicit download only";
+const EMPTY_INSTALLED_MODELS_PLACEHOLDER: &str = "No models installed yet \u{2014} download from Available Models Catalog below or import offline.";
+const EMPTY_AVAILABLE_MODELS_PLACEHOLDER: &str =
+    "All catalog models and optional add-on packs are installed.";
 
 /// Install and download state for one catalog model profile.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -311,13 +317,24 @@ impl DownloadButtonState {
     }
 }
 
-/// Pure-Rust view model for the `Settings -> Models` action buttons and download status area.
+/// Pure-Rust view model for the compact top `Auto-Listen VAD` status row in `Settings -> Models`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VadRowView {
+    pub status_label: String,
+    pub full_text: String,
+    pub can_retry: bool,
+    pub is_error: bool,
+}
+
+/// Pure-Rust view model for the `Settings -> Models` compact VAD row, action buttons, and download
+/// status area.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelsSelectionView {
+    pub vad_row: VadRowView,
     pub can_set_active: bool,
+    pub can_delete: bool,
     pub download_button: DownloadButtonState,
     pub can_cancel: bool,
-    pub can_delete: bool,
     pub progress_pct: u32,
     pub status_text: String,
 }
@@ -338,7 +355,8 @@ pub struct SettingsFormState {
     pub enable_overlap_separation: bool,
     pub model_statuses: HashMap<String, ModelInstallStatus>,
     pub audio_levels: AudioLevelsSnapshot,
-    pub selected_catalog_index: usize,
+    pub selected_installed_profile_id: Option<String>,
+    pub selected_available_profile_id: Option<String>,
     pub active_tab: SettingsTab,
 }
 
@@ -364,13 +382,15 @@ impl SettingsFormState {
             enable_overlap_separation: config.enable_overlap_separation,
             model_statuses: HashMap::new(),
             audio_levels: AudioLevelsSnapshot::default(),
-            selected_catalog_index: 1, // Default ASR profile row (after Silero VAD).
+            selected_installed_profile_id: None,
+            selected_available_profile_id: Some(config.active_model_profile.clone()),
             active_tab: SettingsTab::General,
         }
     }
 
     /// Applies an updated persisted [`AppConfig`] onto the draft form while preserving transient
-    /// UI state (`selected_catalog_index`, `model_statuses`, `audio_levels`, and `active_tab`).
+    /// UI state (selected installed/available model IDs, `model_statuses`, `audio_levels`, and
+    /// `active_tab`).
     pub fn apply_config(&mut self, config: &AppConfig) {
         self.output_dir_text = match &config.output_dir {
             Some(path) => path.to_string_lossy().into_owned(),
@@ -505,46 +525,145 @@ impl SettingsFormState {
             .collect()
     }
 
-    /// Returns the selected catalog profile ID if and only if it is an installed, non-active ASR
-    /// profile eligible for `Set Active`.
+    /// Builds the compact top `Auto-Listen VAD` row view for `Silero VAD v6.3`.
+    pub fn vad_row_view(&self) -> VadRowView {
+        let status = self
+            .model_statuses
+            .get(SILERO_VAD_PROFILE_ID)
+            .cloned()
+            .unwrap_or(ModelInstallStatus::NotInstalled);
+        let status_label = match &status {
+            ModelInstallStatus::Installed => "Ready".to_owned(),
+            ModelInstallStatus::Downloading {
+                bytes_downloaded,
+                total_bytes,
+            } => {
+                let pct = progress_percent(*bytes_downloaded, *total_bytes);
+                format!("Downloading ({pct}%)")
+            }
+            ModelInstallStatus::NotInstalled => "Not installed".to_owned(),
+            ModelInstallStatus::Error(reason) => format!("Error: {reason}"),
+        };
+        let can_retry = matches!(
+            status,
+            ModelInstallStatus::NotInstalled | ModelInstallStatus::Error(_)
+        );
+        let is_error = matches!(status, ModelInstallStatus::Error(_));
+        let full_text = format!(
+            "Auto-Listen VAD \u{00b7} Silero VAD v6.3 (MIT \u{00b7} 1.2 MB \u{00b7} CPU) \u{2014} {status_label}"
+        );
+        VadRowView {
+            status_label,
+            full_text,
+            can_retry,
+            is_error,
+        }
+    }
+
+    /// Returns all installed non-VAD catalog entries (ASR profiles and optional add-on packs)
+    /// for the **Installed Models** list. `Silero VAD v6.3` is strictly excluded.
+    pub fn installed_model_rows(&self) -> Vec<CatalogRowView> {
+        default_catalog()
+            .iter()
+            .filter(|spec| spec.kind != ModelKind::Vad && spec.id != SILERO_VAD_PROFILE_ID)
+            .map(|spec| self.build_catalog_row(spec))
+            .filter(|row| matches!(row.status, ModelInstallStatus::Installed))
+            .collect()
+    }
+
+    /// Returns all not-yet-installed non-VAD catalog entries (ASR profiles and optional add-on
+    /// packs in `NotInstalled`, `Downloading`, or `Error` state) for the **Available Models
+    /// Catalog** list. `Silero VAD v6.3` is strictly excluded.
+    pub fn available_model_rows(&self) -> Vec<CatalogRowView> {
+        default_catalog()
+            .iter()
+            .filter(|spec| spec.kind != ModelKind::Vad && spec.id != SILERO_VAD_PROFILE_ID)
+            .map(|spec| self.build_catalog_row(spec))
+            .filter(|row| !matches!(row.status, ModelInstallStatus::Installed))
+            .collect()
+    }
+
+    /// Resolves the currently selected row in **Installed Models** by stable profile ID, falling
+    /// back to the first installed row when non-empty.
+    pub fn selected_installed_row(&self) -> Option<CatalogRowView> {
+        let rows = self.installed_model_rows();
+        let idx = resolve_selection_index(&rows, self.selected_installed_profile_id.as_deref())?;
+        rows.into_iter().nth(idx)
+    }
+
+    /// Resolves the currently selected row in **Available Models Catalog** by stable profile ID,
+    /// falling back to the first available row when non-empty.
+    pub fn selected_available_row(&self) -> Option<CatalogRowView> {
+        let rows = self.available_model_rows();
+        let idx = resolve_selection_index(&rows, self.selected_available_profile_id.as_deref())?;
+        rows.into_iter().nth(idx)
+    }
+
+    /// Selects a row in **Installed Models** by its current list index (clearing selection if
+    /// out of bounds or empty).
+    pub fn select_installed_index(&mut self, index: usize) {
+        self.selected_installed_profile_id = self
+            .installed_model_rows()
+            .get(index)
+            .map(|row| row.id.to_owned());
+    }
+
+    /// Selects a row in **Available Models Catalog** by its current list index (clearing selection
+    /// if out of bounds or empty).
+    pub fn select_available_index(&mut self, index: usize) {
+        self.selected_available_profile_id = self
+            .available_model_rows()
+            .get(index)
+            .map(|row| row.id.to_owned());
+    }
+
+    /// Reconciles stored installed/available profile ID selections after status updates so valid
+    /// selections remain pinned by ID while moved or deleted profiles fall back cleanly.
+    pub fn reconcile_model_selections(&mut self) {
+        self.selected_installed_profile_id =
+            self.selected_installed_row().map(|row| row.id.to_owned());
+        self.selected_available_profile_id =
+            self.selected_available_row().map(|row| row.id.to_owned());
+    }
+
+    /// Returns the selected **Installed Models** profile ID if and only if it is an installed,
+    /// non-active ASR profile eligible for `Set Active`.
     pub fn selected_activatable_asr_profile(&self) -> Option<&'static str> {
-        let spec = default_catalog().get(self.selected_catalog_index)?;
-        if spec.kind == ModelKind::Asr
-            && spec.id != self.active_model_profile
-            && matches!(
-                self.model_statuses.get(spec.id),
-                Some(ModelInstallStatus::Installed)
-            )
+        let row = self.selected_installed_row()?;
+        if row.kind == ModelKind::Asr
+            && !row.is_active
+            && matches!(row.status, ModelInstallStatus::Installed)
         {
-            Some(spec.id)
+            Some(row.id)
         } else {
             None
         }
     }
 
-    /// Computes action button enablement, Download/Retry label, and progress/error status text for
-    /// the `Settings -> Models` tab.
+    /// Computes compact VAD row state, action button enablement, Download/Retry label, and
+    /// progress/error status text for the two-list `Settings -> Models` tab.
     pub fn models_selection_view(&self) -> ModelsSelectionView {
-        let rows = self.catalog_rows();
-        let selected = rows.get(self.selected_catalog_index);
-        let is_downloading =
-            selected.is_some_and(|r| matches!(r.status, ModelInstallStatus::Downloading { .. }));
-        let is_installed =
-            selected.is_some_and(|r| matches!(r.status, ModelInstallStatus::Installed));
-        let selected_error = selected.and_then(|r| match &r.status {
+        let vad_row = self.vad_row_view();
+        let selected_installed = self.selected_installed_row();
+        let selected_available = self.selected_available_row();
+
+        let is_selected_available_downloading = selected_available
+            .as_ref()
+            .is_some_and(|r| matches!(r.status, ModelInstallStatus::Downloading { .. }));
+        let selected_available_error = selected_available.as_ref().and_then(|r| match &r.status {
             ModelInstallStatus::Error(reason) => Some(reason.as_str()),
             _ => None,
         });
 
-        let download_button = if selected.is_none() || is_downloading || is_installed {
+        let download_button = if selected_available.is_none() || is_selected_available_downloading {
             DownloadButtonState::Disabled
-        } else if selected_error.is_some() {
+        } else if selected_available_error.is_some() {
             DownloadButtonState::Retry
         } else {
             DownloadButtonState::Download
         };
 
-        let active_dl = rows.iter().find_map(|r| match r.status {
+        let selected_available_dl = selected_available.as_ref().and_then(|r| match r.status {
             ModelInstallStatus::Downloading {
                 bytes_downloaded,
                 total_bytes,
@@ -555,19 +674,42 @@ impl SettingsFormState {
             _ => None,
         });
 
-        let (progress_pct, status_text) = if let Some((name, pct)) = active_dl {
+        let any_active_dl = selected_available_dl.or_else(|| {
+            self.catalog_rows()
+                .into_iter()
+                .find_map(|r| match r.status {
+                    ModelInstallStatus::Downloading {
+                        bytes_downloaded,
+                        total_bytes,
+                    } => Some((
+                        r.display_name,
+                        progress_percent(bytes_downloaded, total_bytes),
+                    )),
+                    _ => None,
+                })
+        });
+
+        let vad_error = match self.model_statuses.get(SILERO_VAD_PROFILE_ID) {
+            Some(ModelInstallStatus::Error(reason)) => Some(reason.as_str()),
+            _ => None,
+        };
+
+        let (progress_pct, status_text) = if let Some((name, pct)) = any_active_dl {
             (pct, format!("{name}: {pct}%"))
-        } else if let Some(reason) = selected_error {
+        } else if let Some(reason) = selected_available_error {
             (0, format!("Download failed: {reason}"))
+        } else if let Some(reason) = vad_error {
+            (0, format!("Auto-Listen VAD download failed: {reason}"))
         } else {
             (0, IDLE_DOWNLOAD_STATUS.to_owned())
         };
 
         ModelsSelectionView {
+            vad_row,
             can_set_active: self.selected_activatable_asr_profile().is_some(),
+            can_delete: selected_installed.is_some(),
             download_button,
-            can_cancel: is_downloading,
-            can_delete: is_installed,
+            can_cancel: is_selected_available_downloading,
             progress_pct,
             status_text,
         }
@@ -640,6 +782,15 @@ impl SettingsFormState {
             self.default_output_dir.clone()
         }
     }
+}
+
+fn resolve_selection_index(rows: &[CatalogRowView], selected_id: Option<&str>) -> Option<usize> {
+    if rows.is_empty() {
+        return None;
+    }
+    selected_id
+        .and_then(|id| rows.iter().position(|row| row.id == id))
+        .or(Some(0))
 }
 
 /// Checks whether a candidate output directory string satisfies [`AppConfig::validate`] (single
@@ -873,7 +1024,9 @@ struct SettingsControls {
     worker_idle_edit: HWND,
     ep_combo: HWND,
     vad_status: HWND,
-    model_list: HWND,
+    vad_retry_btn: HWND,
+    installed_model_list: HWND,
+    available_model_list: HWND,
     model_set_active_btn: HWND,
     model_download_btn: HWND,
     model_cancel_btn: HWND,
@@ -904,6 +1057,7 @@ struct SettingsWindowContext {
     error_bg_brush: OwnedBrush,
     suppress_change_events: bool,
     is_valid: bool,
+    vad_is_error: bool,
 }
 
 /// RAII guard that sets `suppress_change_events = true` without holding a `RefCell` borrow across
@@ -992,6 +1146,7 @@ impl Win32SettingsWindow {
 
         let state = SettingsFormState::from_config(initial_config, default_output_dir);
         let is_valid = state.can_save();
+        let vad_is_error = state.vad_row_view().is_error;
         let controls = Rc::new(build_settings_controls(hwnd, hinstance, font.0, &state)?);
 
         let context = Rc::new(RefCell::new(SettingsWindowContext {
@@ -1004,6 +1159,7 @@ impl Win32SettingsWindow {
             error_bg_brush,
             suppress_change_events: false,
             is_valid,
+            vad_is_error,
         }));
 
         let hwnd = guard.disarm();
@@ -1104,7 +1260,11 @@ impl Win32SettingsWindow {
 
     /// Updates installed/downloading/error statuses for catalog models in the `Models` tab.
     pub fn update_model_statuses(&mut self, statuses: HashMap<String, ModelInstallStatus>) {
-        self.context.borrow_mut().state.model_statuses = statuses;
+        {
+            let mut ctx = self.context.borrow_mut();
+            ctx.state.model_statuses = statuses;
+            ctx.state.reconcile_model_selections();
+        }
         refresh_models_list_and_selection(&self.context);
     }
 
@@ -1116,11 +1276,16 @@ impl Win32SettingsWindow {
         bytes_downloaded: u64,
         total_bytes: u64,
     ) {
-        let changed = self.context.borrow_mut().state.set_download_progress(
-            profile_id,
-            bytes_downloaded,
-            total_bytes,
-        );
+        let changed = {
+            let mut ctx = self.context.borrow_mut();
+            let changed =
+                ctx.state
+                    .set_download_progress(profile_id, bytes_downloaded, total_bytes);
+            if changed {
+                ctx.state.reconcile_model_selections();
+            }
+            changed
+        };
         if changed {
             refresh_models_list_and_selection(&self.context);
         }
@@ -1364,7 +1529,7 @@ fn build_settings_controls(
         "",
         WS_TABSTOP,
         WINDOW_EX_STYLE(0),
-        [16, 12, 712, 540],
+        [16, 12, 712, 628],
         IDC_TAB_CONTROL,
     )?;
     insert_tab_item(tab, 0, "General");
@@ -1375,16 +1540,16 @@ fn build_settings_controls(
     let models = build_models_tab(&f, state)?;
     let audio = build_audio_tab(&f)?;
 
-    let footer_status = f.label("Settings valid", [18, 572, 490, 24], IDC_FOOTER_STATUS)?;
+    let footer_status = f.label("Settings valid", [18, 658, 504, 24], IDC_FOOTER_STATUS)?;
     let save_btn = f.button(
         "Save",
-        [540, 568, 90, 32],
+        [540, 654, 90, 32],
         IDC_SAVE_BTN,
         u32::try_from(BS_DEFPUSHBUTTON).unwrap_or(1),
     )?;
     let _close_btn = f.button(
         "Close",
-        [638, 568, 90, 32],
+        [638, 654, 90, 32],
         IDC_CLOSE_BTN,
         u32::try_from(BS_PUSHBUTTON).unwrap_or(0),
     )?;
@@ -1404,7 +1569,9 @@ fn build_settings_controls(
         worker_idle_edit: general.worker_idle_edit,
         ep_combo: models.ep_combo,
         vad_status: models.vad_status,
-        model_list: models.model_list,
+        vad_retry_btn: models.vad_retry_btn,
+        installed_model_list: models.installed_model_list,
+        available_model_list: models.available_model_list,
         model_set_active_btn: models.set_active_btn,
         model_download_btn: models.download_btn,
         model_cancel_btn: models.cancel_btn,
@@ -1523,7 +1690,9 @@ struct ModelsTabHandles {
     all: Vec<HWND>,
     ep_combo: HWND,
     vad_status: HWND,
-    model_list: HWND,
+    vad_retry_btn: HWND,
+    installed_model_list: HWND,
+    available_model_list: HWND,
     set_active_btn: HWND,
     download_btn: HWND,
     cancel_btn: HWND,
@@ -1533,6 +1702,31 @@ struct ModelsTabHandles {
     attributions_label: HWND,
 }
 
+fn create_model_listbox(f: &ControlFactory, bounds: [i32; 4], id: isize) -> Result<HWND, UiError> {
+    let list = f.child(
+        w!("LISTBOX"),
+        "",
+        WS_TABSTOP
+            | WS_BORDER
+            | WS_VSCROLL
+            | WS_HSCROLL
+            | WINDOW_STYLE(u32::try_from(LBS_NOTIFY).unwrap_or(1)),
+        WS_EX_CLIENTEDGE,
+        bounds,
+        id,
+    )?;
+    // SAFETY: `list` is a valid `LISTBOX`; setting horizontal extent enables scrolling for long rows.
+    unsafe {
+        SendMessageW(
+            list,
+            LB_SETHORIZONTALEXTENT,
+            Some(WPARAM(MODEL_LIST_HORIZONTAL_EXTENT_PX)),
+            None,
+        );
+    }
+    Ok(list)
+}
+
 fn build_models_tab(
     f: &ControlFactory,
     state: &SettingsFormState,
@@ -1540,7 +1734,7 @@ fn build_models_tab(
     let push = u32::try_from(BS_PUSHBUTTON).unwrap_or(0);
     let lbl_ep = f.label(
         "Execution Provider (INT8 runs on CPU; DirectML/CUDA accelerate FP32/FP16):",
-        [36, 56, 460, 24],
+        [36, 52, 460, 22],
         0,
     )?;
     let ep_combo = f.child(
@@ -1548,7 +1742,7 @@ fn build_models_tab(
         "",
         WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(u32::try_from(CBS_DROPDOWNLIST).unwrap_or(3)),
         WINDOW_EX_STYLE(0),
-        [504, 52, 200, 160],
+        [504, 48, 200, 160],
         IDC_EP_COMBO,
     )?;
     for label in ["Auto (DirectML + CPU)", "DirectML", "CUDA (Opt-in)", "CPU"] {
@@ -1564,64 +1758,52 @@ fn build_models_tab(
         }
     }
 
-    let vad_status = f.label(
-        "Auto-Listen VAD: Silero VAD v6.3 (MIT · 1.2 MB · CPU)",
-        [36, 88, 668, 22],
-        IDC_VAD_STATUS,
-    )?;
-    let lbl_catalog = f.label(
-        "Pinned Model Catalog (Explicit User Download or Offline Folder Import Only):",
-        [36, 118, 668, 22],
+    let vad_row = state.vad_row_view();
+    let vad_status = f.label(&vad_row.full_text, [36, 84, 586, 22], IDC_VAD_STATUS)?;
+    let vad_retry_btn = f.button("Retry", [630, 80, 74, 26], IDC_VAD_RETRY, push)?;
+
+    let lbl_installed = f.label(
+        "Installed Models (Set Active for ASR \u{00b7} Add-ons are Auto-used):",
+        [36, 114, 668, 20],
         0,
     )?;
-    let model_list = f.child(
-        w!("LISTBOX"),
-        "",
-        WS_TABSTOP
-            | WS_BORDER
-            | WS_VSCROLL
-            | WS_HSCROLL
-            | WINDOW_STYLE(u32::try_from(LBS_NOTIFY).unwrap_or(1)),
-        WS_EX_CLIENTEDGE,
-        [36, 144, 668, 224],
-        IDC_MODEL_LIST,
-    )?;
-    // SAFETY: `model_list` is a valid `LISTBOX`; setting horizontal extent enables scrolling for long rows.
-    unsafe {
-        SendMessageW(
-            model_list,
-            LB_SETHORIZONTALEXTENT,
-            Some(WPARAM(MODEL_LIST_HORIZONTAL_EXTENT_PX)),
-            None,
-        );
-    }
+    let installed_model_list =
+        create_model_listbox(f, [36, 136, 668, 124], IDC_INSTALLED_MODEL_LIST)?;
 
-    let set_active_btn = f.button("Set Active", [36, 378, 92, 28], IDC_MODEL_SET_ACTIVE, push)?;
-    let download_btn = f.button("Download", [136, 378, 92, 28], IDC_MODEL_DOWNLOAD, push)?;
-    let cancel_btn = f.button("Cancel", [236, 378, 82, 28], IDC_MODEL_CANCEL, push)?;
-    let delete_btn = f.button("Delete", [326, 378, 82, 28], IDC_MODEL_DELETE, push)?;
+    let set_active_btn = f.button("Set Active", [36, 268, 96, 28], IDC_MODEL_SET_ACTIVE, push)?;
+    let delete_btn = f.button("Delete", [140, 268, 84, 28], IDC_MODEL_DELETE, push)?;
     let import_btn = f.button(
         "Import Offline Folder...",
-        [424, 378, 166, 28],
+        [416, 268, 174, 28],
         IDC_IMPORT_OFFLINE,
         push,
     )?;
     let rebuild_btn = f.button(
         "Rebuild Cache",
-        [598, 378, 106, 28],
+        [598, 268, 106, 28],
         IDC_REBUILD_CACHE,
         push,
     )?;
 
-    let download_progress = f.progress([36, 418, 300, 20], IDC_DOWNLOAD_PROGRESS)?;
+    let lbl_available = f.label(
+        "Available Models Catalog (Explicit User Download Only):",
+        [36, 308, 668, 20],
+        0,
+    )?;
+    let available_model_list =
+        create_model_listbox(f, [36, 330, 668, 144], IDC_AVAILABLE_MODEL_LIST)?;
+
+    let download_btn = f.button("Download", [36, 482, 96, 28], IDC_MODEL_DOWNLOAD, push)?;
+    let cancel_btn = f.button("Cancel", [140, 482, 84, 28], IDC_MODEL_CANCEL, push)?;
+    let download_progress = f.progress([236, 486, 468, 20], IDC_DOWNLOAD_PROGRESS)?;
     let download_status = f.label(
         IDLE_DOWNLOAD_STATUS,
-        [346, 414, 358, 34],
+        [36, 516, 668, 34],
         IDC_DOWNLOAD_STATUS,
     )?;
     let attributions_label = f.label(
         &format!("License Attributions: {}", state.attributions_summary()),
-        [36, 454, 668, 84],
+        [36, 554, 668, 76],
         IDC_ATTRIBUTIONS_LABEL,
     )?;
 
@@ -1630,21 +1812,26 @@ fn build_models_tab(
             lbl_ep,
             ep_combo,
             vad_status,
-            lbl_catalog,
-            model_list,
+            vad_retry_btn,
+            lbl_installed,
+            installed_model_list,
             set_active_btn,
-            download_btn,
-            cancel_btn,
             delete_btn,
             import_btn,
             rebuild_btn,
+            lbl_available,
+            available_model_list,
+            download_btn,
+            cancel_btn,
             download_progress,
             download_status,
             attributions_label,
         ],
         ep_combo,
         vad_status,
-        model_list,
+        vad_retry_btn,
+        installed_model_list,
+        available_model_list,
         set_active_btn,
         download_btn,
         cancel_btn,
@@ -1975,44 +2162,87 @@ fn show_general_dialog_error(ctx_rc: &Rc<RefCell<SettingsWindowContext>>, messag
     }
 }
 
+fn populate_model_listbox(
+    list: HWND,
+    lines: &[String],
+    selected_index: Option<usize>,
+    empty_placeholder: &str,
+) {
+    // SAFETY: `list` is a valid Win32 `LISTBOX` child control; no `RefCell` borrow is held.
+    unsafe {
+        SendMessageW(list, LB_RESETCONTENT, None, None);
+        if lines.is_empty() {
+            let wide = to_wide_null(empty_placeholder);
+            SendMessageW(
+                list,
+                LB_ADDSTRING,
+                None,
+                Some(LPARAM(wide.as_ptr() as isize)),
+            );
+            SendMessageW(list, LB_SETCURSEL, Some(WPARAM(usize::MAX)), None);
+        } else {
+            for line in lines {
+                let wide = to_wide_null(line);
+                SendMessageW(
+                    list,
+                    LB_ADDSTRING,
+                    None,
+                    Some(LPARAM(wide.as_ptr() as isize)),
+                );
+            }
+            let sel = selected_index.unwrap_or(usize::MAX);
+            SendMessageW(list, LB_SETCURSEL, Some(WPARAM(sel)), None);
+        }
+    }
+}
+
 fn refresh_models_list_and_selection(ctx_rc: &Rc<RefCell<SettingsWindowContext>>) {
     let snapshot = {
         let Ok(ctx) = ctx_rc.try_borrow() else {
             return;
         };
-        let rows = ctx.state.catalog_rows();
-        let vad_state = rows
+        let installed_rows = ctx.state.installed_model_rows();
+        let installed_lines: Vec<String> = installed_rows
             .iter()
-            .find(|row| row.id == SILERO_VAD_PROFILE_ID)
-            .map_or_else(|| "Not installed".to_owned(), CatalogRowView::status_tag);
-        let list_lines: Vec<String> = rows.iter().map(CatalogRowView::format_list_line).collect();
-        let sel = ctx
-            .state
-            .selected_catalog_index
-            .min(list_lines.len().saturating_sub(1));
-        (Rc::clone(&ctx.controls), vad_state, list_lines, sel)
+            .map(CatalogRowView::format_list_line)
+            .collect();
+        let installed_sel = resolve_selection_index(
+            &installed_rows,
+            ctx.state.selected_installed_profile_id.as_deref(),
+        );
+
+        let available_rows = ctx.state.available_model_rows();
+        let available_lines: Vec<String> = available_rows
+            .iter()
+            .map(CatalogRowView::format_list_line)
+            .collect();
+        let available_sel = resolve_selection_index(
+            &available_rows,
+            ctx.state.selected_available_profile_id.as_deref(),
+        );
+
+        (
+            Rc::clone(&ctx.controls),
+            installed_lines,
+            installed_sel,
+            available_lines,
+            available_sel,
+        )
     };
 
-    let (controls, vad_state, list_lines, sel) = snapshot;
-    set_window_text(
-        controls.vad_status,
-        &format!("Auto-Listen VAD · Silero VAD v6.3 (MIT · 1.2 MB · CPU) — {vad_state}"),
+    let (controls, installed_lines, installed_sel, available_lines, available_sel) = snapshot;
+    populate_model_listbox(
+        controls.installed_model_list,
+        &installed_lines,
+        installed_sel,
+        EMPTY_INSTALLED_MODELS_PLACEHOLDER,
     );
-
-    // SAFETY: `model_list` is a valid `LISTBOX` control; no `RefCell` borrow is held.
-    unsafe {
-        SendMessageW(controls.model_list, LB_RESETCONTENT, None, None);
-        for line in &list_lines {
-            let wide = to_wide_null(line);
-            SendMessageW(
-                controls.model_list,
-                LB_ADDSTRING,
-                None,
-                Some(LPARAM(wide.as_ptr() as isize)),
-            );
-        }
-        SendMessageW(controls.model_list, LB_SETCURSEL, Some(WPARAM(sel)), None);
-    }
+    populate_model_listbox(
+        controls.available_model_list,
+        &available_lines,
+        available_sel,
+        EMPTY_AVAILABLE_MODELS_PLACEHOLDER,
+    );
 
     refresh_models_selection_ui(ctx_rc);
 }
@@ -2031,35 +2261,45 @@ fn set_button_enabled_preserving_focus(ctrl: HWND, enabled: bool, fallback: HWND
 
 fn refresh_models_selection_ui(ctx_rc: &Rc<RefCell<SettingsWindowContext>>) {
     let snapshot = {
-        let Ok(ctx) = ctx_rc.try_borrow() else {
+        let Ok(mut ctx) = ctx_rc.try_borrow_mut() else {
             return;
         };
-        (Rc::clone(&ctx.controls), ctx.state.models_selection_view())
+        let view = ctx.state.models_selection_view();
+        ctx.vad_is_error = view.vad_row.is_error;
+        (Rc::clone(&ctx.controls), view)
     };
 
     let (controls, view) = snapshot;
+    set_window_text(controls.vad_status, &view.vad_row.full_text);
+    // SAFETY: Invalidate `vad_status` so `WM_CTLCOLORSTATIC` repaints crimson/normal text cleanly.
+    let _ = unsafe { InvalidateRect(Some(controls.vad_status), None, true) };
     set_window_text(controls.model_download_btn, view.download_button.label());
     set_window_text(controls.download_status, &view.status_text);
 
     set_button_enabled_preserving_focus(
+        controls.vad_retry_btn,
+        view.vad_row.can_retry,
+        controls.tab,
+    );
+    set_button_enabled_preserving_focus(
         controls.model_set_active_btn,
         view.can_set_active,
-        controls.model_list,
-    );
-    set_button_enabled_preserving_focus(
-        controls.model_download_btn,
-        view.download_button.is_enabled(),
-        controls.model_list,
-    );
-    set_button_enabled_preserving_focus(
-        controls.model_cancel_btn,
-        view.can_cancel,
-        controls.model_list,
+        controls.installed_model_list,
     );
     set_button_enabled_preserving_focus(
         controls.model_delete_btn,
         view.can_delete,
-        controls.model_list,
+        controls.installed_model_list,
+    );
+    set_button_enabled_preserving_focus(
+        controls.model_download_btn,
+        view.download_button.is_enabled(),
+        controls.available_model_list,
+    );
+    set_button_enabled_preserving_focus(
+        controls.model_cancel_btn,
+        view.can_cancel,
+        controls.available_model_list,
     );
 
     // SAFETY: `download_progress` is a valid `PROGRESS_CLASSW` child control; no `RefCell` borrow held.
@@ -2123,12 +2363,6 @@ fn emit_settings_event(tx: &Sender<UiEvent>, event: UiEvent) {
     if let Err(err) = tx.try_send(event) {
         warn!(error = %err, "dropping Settings UI event because event channel is full or closed");
     }
-}
-
-fn selected_profile_id(state: &SettingsFormState) -> Option<&'static str> {
-    default_catalog()
-        .get(state.selected_catalog_index)
-        .map(|spec| spec.id)
 }
 
 fn read_checkbox_checked(ctrl: HWND) -> bool {
@@ -2235,6 +2469,41 @@ fn handle_general_or_audio_command(
     true
 }
 
+fn handle_model_list_selchange(
+    list: HWND,
+    is_installed_list: bool,
+    ctx_rc: &Rc<RefCell<SettingsWindowContext>>,
+) {
+    // SAFETY: `list` is a valid `LISTBOX`; no `RefCell` borrow held.
+    let idx = unsafe { SendMessageW(list, LB_GETCURSEL, None, None) }.0;
+    let is_empty = ctx_rc.try_borrow_mut().is_ok_and(|mut ctx| {
+        if is_installed_list {
+            let empty = ctx.state.installed_model_rows().is_empty();
+            if empty {
+                ctx.state.selected_installed_profile_id = None;
+            } else if let Ok(u) = usize::try_from(idx) {
+                ctx.state.select_installed_index(u);
+            }
+            empty
+        } else {
+            let empty = ctx.state.available_model_rows().is_empty();
+            if empty {
+                ctx.state.selected_available_profile_id = None;
+            } else if let Ok(u) = usize::try_from(idx) {
+                ctx.state.select_available_index(u);
+            }
+            empty
+        }
+    });
+    if is_empty {
+        // SAFETY: Clear visual selection highlight on the empty-state placeholder row.
+        unsafe {
+            SendMessageW(list, LB_SETCURSEL, Some(WPARAM(usize::MAX)), None);
+        }
+    }
+    refresh_models_selection_ui(ctx_rc);
+}
+
 fn handle_models_command(
     hwnd: HWND,
     cmd_id: isize,
@@ -2256,16 +2525,22 @@ fn handle_models_command(
                 };
             }
         }
-        (IDC_MODEL_LIST, code) if code == LBN_SELCHANGE => {
-            // SAFETY: `model_list` is a valid `LISTBOX`; no `RefCell` borrow held.
-            let idx = unsafe { SendMessageW(controls.model_list, LB_GETCURSEL, None, None) }.0;
-            if let Ok(u) = usize::try_from(idx) {
-                if let Ok(mut ctx) = ctx_rc.try_borrow_mut() {
-                    ctx.state.selected_catalog_index = u;
-                }
-                // Only update buttons and status — never rebuild the listbox on selection change.
-                refresh_models_selection_ui(ctx_rc);
+        (IDC_VAD_RETRY, code) if code == BN_CLICKED => {
+            let can_retry = ctx_rc
+                .try_borrow()
+                .is_ok_and(|ctx| ctx.state.vad_row_view().can_retry);
+            if can_retry {
+                emit_settings_event(
+                    event_tx,
+                    UiEvent::DownloadModel(SILERO_VAD_PROFILE_ID.to_owned()),
+                );
             }
+        }
+        (IDC_INSTALLED_MODEL_LIST, code) if code == LBN_SELCHANGE => {
+            handle_model_list_selchange(controls.installed_model_list, true, ctx_rc);
+        }
+        (IDC_AVAILABLE_MODEL_LIST, code) if code == LBN_SELCHANGE => {
+            handle_model_list_selchange(controls.available_model_list, false, ctx_rc);
         }
         (IDC_MODEL_SET_ACTIVE, code) if code == BN_CLICKED => {
             let selected = ctx_rc
@@ -2277,19 +2552,22 @@ fn handle_models_command(
             }
         }
         (IDC_MODEL_DOWNLOAD, code) if code == BN_CLICKED => {
-            let selected = ctx_rc
-                .try_borrow()
-                .ok()
-                .and_then(|ctx| selected_profile_id(&ctx.state));
+            let selected = ctx_rc.try_borrow().ok().and_then(|ctx| {
+                ctx.state.selected_available_row().and_then(|row| {
+                    (!matches!(row.status, ModelInstallStatus::Downloading { .. }))
+                        .then_some(row.id)
+                })
+            });
             if let Some(id) = selected {
                 emit_settings_event(event_tx, UiEvent::DownloadModel(id.to_owned()));
             }
         }
         (IDC_MODEL_CANCEL, code) if code == BN_CLICKED => {
-            let selected = ctx_rc
-                .try_borrow()
-                .ok()
-                .and_then(|ctx| selected_profile_id(&ctx.state));
+            let selected = ctx_rc.try_borrow().ok().and_then(|ctx| {
+                ctx.state.selected_available_row().and_then(|row| {
+                    matches!(row.status, ModelInstallStatus::Downloading { .. }).then_some(row.id)
+                })
+            });
             if let Some(id) = selected {
                 emit_settings_event(event_tx, UiEvent::CancelDownload(id.to_owned()));
             }
@@ -2298,7 +2576,7 @@ fn handle_models_command(
             let selected = ctx_rc
                 .try_borrow()
                 .ok()
-                .and_then(|ctx| selected_profile_id(&ctx.state));
+                .and_then(|ctx| ctx.state.selected_installed_row().map(|row| row.id));
             if let Some(id) = selected {
                 emit_settings_event(event_tx, UiEvent::DeleteModel(id.to_owned()));
             }
@@ -2473,11 +2751,21 @@ unsafe extern "system" fn settings_wnd_proc(
                 (
                     ctx.controls.error_banner,
                     ctx.controls.footer_status,
+                    ctx.controls.vad_status,
                     ctx.is_valid,
+                    ctx.vad_is_error,
                     ctx.error_bg_brush.0,
                 )
             });
-            if let Some((error_banner, footer_status, is_valid, error_bg_brush)) = style_info {
+            if let Some((
+                error_banner,
+                footer_status,
+                vad_status,
+                is_valid,
+                vad_is_error,
+                error_bg_brush,
+            )) = style_info
+            {
                 if ctrl == error_banner {
                     // SAFETY: `hdc` is provided by Windows for `WM_CTLCOLORSTATIC`; crimson text
                     // `#b91c1c` (`0x001C1CB9`) on soft red `#fee2e2` (`0x00E2E2FE`).
@@ -2488,7 +2776,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                     return LRESULT(error_bg_brush.0 as isize);
                 }
-                if ctrl == footer_status && !is_valid {
+                if (ctrl == footer_status && !is_valid) || (ctrl == vad_status && vad_is_error) {
                     // SAFETY: `hdc` is provided by Windows for `WM_CTLCOLORSTATIC`; returning
                     // `GetSysColorBrush(COLOR_BTNFACE)` directly preserves the crimson text color
                     // instead of letting `DefWindowProcW` reset it to black.
@@ -2624,16 +2912,17 @@ mod tests {
     #[test]
     fn apply_config_preserves_selection_statuses_and_retry_state() {
         let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
-        form.selected_catalog_index = 3;
+        let failed_id = "sense-voice-cjk-en";
+        let installed_id = "streaming-bilingual-zh-en";
+        form.selected_available_profile_id = Some(failed_id.to_owned());
+        form.selected_installed_profile_id = Some(installed_id.to_owned());
         form.active_tab = SettingsTab::Models;
         form.model_statuses.insert(
-            default_catalog()[3].id.to_owned(),
+            failed_id.to_owned(),
             ModelInstallStatus::Error("SHA-256 digest mismatch".to_owned()),
         );
-        form.model_statuses.insert(
-            default_catalog()[1].id.to_owned(),
-            ModelInstallStatus::Installed,
-        );
+        form.model_statuses
+            .insert(installed_id.to_owned(), ModelInstallStatus::Installed);
         form.audio_levels.me_dbfs = -18.0;
 
         let updated = AppConfig {
@@ -2643,34 +2932,31 @@ mod tests {
         };
         form.apply_config(&updated);
 
-        assert_eq!(form.selected_catalog_index, 3);
+        assert_eq!(
+            form.selected_available_profile_id.as_deref(),
+            Some(failed_id)
+        );
+        assert_eq!(
+            form.selected_installed_profile_id.as_deref(),
+            Some(installed_id)
+        );
         assert_eq!(form.active_tab, SettingsTab::Models);
         assert_eq!(form.listening_mode, ListeningMode::AlwaysOn);
         assert_eq!(form.subtitle_font_size, 22);
         assert!((form.audio_levels.me_dbfs - (-18.0)).abs() < f32::EPSILON);
 
-        let failed_view = form.models_selection_view();
-        assert_eq!(failed_view.download_button, DownloadButtonState::Retry);
-        assert_eq!(failed_view.download_button.label(), "Retry");
-        assert!(failed_view.download_button.is_enabled());
-        assert!(!failed_view.can_cancel);
-        assert!(!failed_view.can_delete);
+        let view = form.models_selection_view();
+        assert_eq!(view.download_button, DownloadButtonState::Retry);
+        assert_eq!(view.download_button.label(), "Retry");
+        assert!(view.download_button.is_enabled());
+        assert!(!view.can_cancel);
+        assert!(view.can_delete);
+        assert!(!view.can_set_active);
         assert!(
-            failed_view.status_text.contains("SHA-256 digest mismatch"),
+            view.status_text.contains("SHA-256 digest mismatch"),
             "status text should surface failure reason: {}",
-            failed_view.status_text
+            view.status_text
         );
-
-        // Installed profile disables Download and enables Delete.
-        form.selected_catalog_index = 1;
-        let installed_view = form.models_selection_view();
-        assert_eq!(
-            installed_view.download_button,
-            DownloadButtonState::Disabled
-        );
-        assert_eq!(installed_view.download_button.label(), "Download");
-        assert!(!installed_view.download_button.is_enabled());
-        assert!(installed_view.can_delete);
     }
 
     #[test]
@@ -2723,17 +3009,146 @@ mod tests {
         assert_eq!(dbfs_to_meter_percent(f32::NAN), 0);
     }
 
-    fn catalog_index(profile_id: &str) -> usize {
-        default_catalog()
-            .iter()
-            .position(|spec| spec.id == profile_id)
-            .expect("profile exists in default catalog")
+    #[test]
+    fn silero_vad_never_appears_in_installed_or_available_lists_across_all_statuses() {
+        let statuses = [
+            ModelInstallStatus::NotInstalled,
+            ModelInstallStatus::Downloading {
+                bytes_downloaded: 600,
+                total_bytes: 1200,
+            },
+            ModelInstallStatus::Installed,
+            ModelInstallStatus::Error("offline".to_owned()),
+        ];
+
+        for status in statuses {
+            let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
+            form.model_statuses
+                .insert(SILERO_VAD_PROFILE_ID.to_owned(), status.clone());
+
+            let installed = form.installed_model_rows();
+            let available = form.available_model_rows();
+            assert!(
+                installed
+                    .iter()
+                    .all(|r| r.id != SILERO_VAD_PROFILE_ID && r.kind != ModelKind::Vad),
+                "Silero VAD must never appear in installed_model_rows for status {status:?}"
+            );
+            assert!(
+                available
+                    .iter()
+                    .all(|r| r.id != SILERO_VAD_PROFILE_ID && r.kind != ModelKind::Vad),
+                "Silero VAD must never appear in available_model_rows for status {status:?}"
+            );
+            assert_eq!(
+                installed.len() + available.len(),
+                default_catalog().len() - 1,
+                "both lists together must partition all 9 non-VAD catalog entries"
+            );
+        }
     }
 
     #[test]
-    fn active_asr_row_always_shows_active_and_real_install_status() {
-        let cases = [
-            (ModelInstallStatus::Installed, "[Active \u{00b7} Installed]"),
+    fn vad_row_view_reports_exact_labels_retry_and_error_flags() {
+        let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
+
+        // Not installed
+        let not_installed = form.vad_row_view();
+        assert_eq!(not_installed.status_label, "Not installed");
+        assert!(not_installed.full_text.ends_with("\u{2014} Not installed"));
+        assert!(not_installed.can_retry);
+        assert!(!not_installed.is_error);
+
+        // Downloading
+        form.model_statuses.insert(
+            SILERO_VAD_PROFILE_ID.to_owned(),
+            ModelInstallStatus::Downloading {
+                bytes_downloaded: 60,
+                total_bytes: 100,
+            },
+        );
+        let downloading = form.vad_row_view();
+        assert_eq!(downloading.status_label, "Downloading (60%)");
+        assert!(
+            downloading
+                .full_text
+                .ends_with("\u{2014} Downloading (60%)")
+        );
+        assert!(!downloading.can_retry);
+        assert!(!downloading.is_error);
+
+        // Installed
+        form.model_statuses.insert(
+            SILERO_VAD_PROFILE_ID.to_owned(),
+            ModelInstallStatus::Installed,
+        );
+        let ready = form.vad_row_view();
+        assert_eq!(ready.status_label, "Ready");
+        assert!(ready.full_text.ends_with("\u{2014} Ready"));
+        assert!(!ready.can_retry);
+        assert!(!ready.is_error);
+
+        // Error
+        form.model_statuses.insert(
+            SILERO_VAD_PROFILE_ID.to_owned(),
+            ModelInstallStatus::Error("TLS handshake failed".to_owned()),
+        );
+        let errored = form.vad_row_view();
+        assert_eq!(errored.status_label, "Error: TLS handshake failed");
+        assert!(
+            errored
+                .full_text
+                .ends_with("\u{2014} Error: TLS handshake failed")
+        );
+        assert!(errored.can_retry);
+        assert!(errored.is_error);
+    }
+
+    #[test]
+    fn two_list_partitioning_preserves_active_asr_and_addon_badges() {
+        let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
+        let active_asr_id = form.active_model_profile.clone();
+
+        // Install a non-active ASR and both optional add-ons, leaving the active ASR uninstalled.
+        form.model_statuses.insert(
+            "parakeet-tdt-0.6b-v3-int8".to_owned(),
+            ModelInstallStatus::Installed,
+        );
+        form.model_statuses.insert(
+            "remote-diarization-pack".to_owned(),
+            ModelInstallStatus::Installed,
+        );
+        form.model_statuses.insert(
+            "overlap-convtasnet".to_owned(),
+            ModelInstallStatus::Installed,
+        );
+        form.model_statuses.insert(
+            SILERO_VAD_PROFILE_ID.to_owned(),
+            ModelInstallStatus::Installed,
+        );
+
+        let installed = form.installed_model_rows();
+        assert_eq!(installed.len(), 3);
+        let parakeet = installed
+            .iter()
+            .find(|r| r.id == "parakeet-tdt-0.6b-v3-int8")
+            .expect("parakeet in installed list");
+        assert!(parakeet.format_list_line().ends_with("[Installed]"));
+        for addon_id in ["remote-diarization-pack", "overlap-convtasnet"] {
+            let addon = installed
+                .iter()
+                .find(|r| r.id == addon_id)
+                .expect("installed add-on in installed list");
+            assert!(
+                addon
+                    .format_list_line()
+                    .ends_with("[Installed \u{00b7} Auto-used]"),
+                "expected installed add-on '{addon_id}' to show Installed · Auto-used"
+            );
+        }
+
+        // Uninstalled active ASR appears in Available Models Catalog with Active status badges.
+        let active_cases = [
             (
                 ModelInstallStatus::NotInstalled,
                 "[Active \u{00b7} Not installed]",
@@ -2750,140 +3165,184 @@ mod tests {
                 "[Active \u{00b7} Error: TLS handshake failed]",
             ),
         ];
-
-        for (status, expected_tag) in cases {
-            let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
-            form.model_statuses
-                .insert(form.active_model_profile.clone(), status);
-            let rows = form.catalog_rows();
-            let active_row = rows
+        for (status, expected_tag) in active_cases {
+            form.model_statuses.insert(active_asr_id.clone(), status);
+            let available = form.available_model_rows();
+            assert_eq!(available.len(), 6);
+            let active_row = available
                 .iter()
-                .find(|row| row.is_active)
-                .expect("default catalog includes active ASR profile");
-            let line = active_row.format_list_line();
+                .find(|r| r.id == active_asr_id)
+                .expect("uninstalled active ASR appears in Available Models Catalog");
             assert!(
-                line.ends_with(expected_tag),
-                "expected active row line to end with '{expected_tag}', got '{line}'"
+                active_row.format_list_line().ends_with(expected_tag),
+                "expected active available row to end with '{expected_tag}', got '{}'",
+                active_row.format_list_line()
             );
         }
+
+        // Installing the active ASR moves it into Installed Models with [Active · Installed].
+        form.model_statuses
+            .insert(active_asr_id.clone(), ModelInstallStatus::Installed);
+        let installed = form.installed_model_rows();
+        let active_row = installed
+            .iter()
+            .find(|r| r.id == active_asr_id)
+            .expect("installed active ASR appears in Installed Models");
+        assert!(
+            active_row
+                .format_list_line()
+                .ends_with("[Active \u{00b7} Installed]")
+        );
+        assert!(
+            form.available_model_rows()
+                .iter()
+                .all(|r| r.id != active_asr_id)
+        );
     }
 
     #[test]
-    fn installed_non_asr_rows_display_auto_used_badge() {
+    fn selection_stays_pinned_by_profile_id_across_progress_and_list_moves() {
         let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
-        let non_asr_ids = [
-            "silero-vad-v6.3",
-            "remote-diarization-pack",
-            "overlap-convtasnet",
-        ];
-        for id in non_asr_ids {
-            form.model_statuses
-                .insert(id.to_owned(), ModelInstallStatus::Installed);
-        }
+        // Select the 3rd available model (`sense-voice-cjk-en`).
+        form.select_available_index(2);
+        assert_eq!(
+            form.selected_available_row().map(|r| r.id),
+            Some("sense-voice-cjk-en")
+        );
 
-        let rows = form.catalog_rows();
-        for id in non_asr_ids {
-            let row = rows
-                .iter()
-                .find(|r| r.id == id)
-                .expect("non-ASR entry exists in catalog");
-            assert_ne!(row.kind, ModelKind::Asr);
-            let line = row.format_list_line();
-            assert!(
-                line.ends_with("[Installed \u{00b7} Auto-used]"),
-                "expected installed non-ASR row '{id}' to end with '[Installed · Auto-used]', got '{line}'"
-            );
-        }
+        // Background download progress on an earlier model (`streaming-en`) and Silero VAD
+        // must not change the selected profile.
+        assert!(form.set_download_progress("streaming-en", 30, 100));
+        assert!(form.set_download_progress(SILERO_VAD_PROFILE_ID, 50, 100));
+        form.reconcile_model_selections();
+        assert_eq!(
+            form.selected_available_row().map(|r| r.id),
+            Some("sense-voice-cjk-en")
+        );
 
-        // Non-installed states on non-ASR entries must keep their regular status label.
+        // When `streaming-en` finishes installing and shifts out of Available, selection
+        // stays pinned to `sense-voice-cjk-en` even though its index decreased.
+        form.model_statuses
+            .insert("streaming-en".to_owned(), ModelInstallStatus::Installed);
+        form.reconcile_model_selections();
+        assert_eq!(
+            form.selected_available_row().map(|r| r.id),
+            Some("sense-voice-cjk-en")
+        );
+        assert_eq!(
+            form.selected_installed_row().map(|r| r.id),
+            Some("streaming-en")
+        );
+    }
+
+    #[test]
+    fn models_selection_view_button_matrix_and_status_priority() {
+        let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
+        let active_asr_id = form.active_model_profile.clone();
+
+        // Initially: Installed is empty, Available has all 9 non-VAD models, VAD is NotInstalled.
+        let initial = form.models_selection_view();
+        assert!(initial.vad_row.can_retry);
+        assert!(!initial.can_set_active);
+        assert!(!initial.can_delete);
+        assert_eq!(initial.download_button, DownloadButtonState::Download);
+        assert!(!initial.can_cancel);
+        assert_eq!(initial.progress_pct, 0);
+        assert_eq!(initial.status_text, IDLE_DOWNLOAD_STATUS);
+
+        // VAD error surfaces in status_text when no download or selected available error exists.
         form.model_statuses.insert(
-            "silero-vad-v6.3".to_owned(),
-            ModelInstallStatus::NotInstalled,
+            SILERO_VAD_PROFILE_ID.to_owned(),
+            ModelInstallStatus::Error("proxy refused".to_owned()),
+        );
+        let vad_err = form.models_selection_view();
+        assert!(vad_err.vad_row.can_retry);
+        assert!(vad_err.vad_row.is_error);
+        assert!(vad_err.status_text.contains("proxy refused"));
+
+        // Selected available error takes precedence over VAD error.
+        form.model_statuses.insert(
+            active_asr_id.clone(),
+            ModelInstallStatus::Error("HTTP 503".to_owned()),
+        );
+        let avail_err = form.models_selection_view();
+        assert_eq!(avail_err.download_button, DownloadButtonState::Retry);
+        assert!(avail_err.status_text.contains("HTTP 503"));
+
+        // Active download on VAD takes precedence over selected available error.
+        form.model_statuses.insert(
+            SILERO_VAD_PROFILE_ID.to_owned(),
+            ModelInstallStatus::Downloading {
+                bytes_downloaded: 70,
+                total_bytes: 100,
+            },
+        );
+        let vad_dl = form.models_selection_view();
+        assert!(!vad_dl.vad_row.can_retry);
+        assert_eq!(vad_dl.progress_pct, 70);
+        assert!(vad_dl.status_text.contains("Silero VAD v6.3"));
+        assert!(vad_dl.status_text.contains("70%"));
+
+        // Selected available downloading takes precedence over other active downloads and enables Cancel.
+        form.model_statuses.insert(
+            active_asr_id.clone(),
+            ModelInstallStatus::Downloading {
+                bytes_downloaded: 25,
+                total_bytes: 100,
+            },
+        );
+        let sel_dl = form.models_selection_view();
+        assert_eq!(sel_dl.download_button, DownloadButtonState::Disabled);
+        assert!(sel_dl.can_cancel);
+        assert_eq!(sel_dl.progress_pct, 25);
+        assert!(sel_dl.status_text.contains("25%"));
+
+        // Installed list button matrix: active ASR, add-on, non-active ASR.
+        form.model_statuses.insert(
+            SILERO_VAD_PROFILE_ID.to_owned(),
+            ModelInstallStatus::Installed,
+        );
+        form.model_statuses
+            .insert(active_asr_id.clone(), ModelInstallStatus::Installed);
+        form.model_statuses.insert(
+            "parakeet-tdt-0.6b-v3-int8".to_owned(),
+            ModelInstallStatus::Installed,
         );
         form.model_statuses.insert(
             "remote-diarization-pack".to_owned(),
-            ModelInstallStatus::Downloading {
-                bytes_downloaded: 30,
-                total_bytes: 100,
-            },
+            ModelInstallStatus::Installed,
         );
-        form.model_statuses.insert(
-            "overlap-convtasnet".to_owned(),
-            ModelInstallStatus::Error("network reset".to_owned()),
-        );
-        let rows = form.catalog_rows();
-        assert!(
-            rows[catalog_index("silero-vad-v6.3")]
-                .format_list_line()
-                .ends_with("[Not installed]")
-        );
-        assert!(
-            rows[catalog_index("remote-diarization-pack")]
-                .format_list_line()
-                .ends_with("[Downloading (30%)]")
-        );
-        assert!(
-            rows[catalog_index("overlap-convtasnet")]
-                .format_list_line()
-                .ends_with("[Error: network reset]")
-        );
-    }
 
-    #[test]
-    fn set_active_enabled_only_for_installed_non_active_asr_profile() {
-        let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
-        let active_asr_id = form.active_model_profile.clone();
-        let other_asr_id = "parakeet-tdt-0.6b-v3-int8";
-        let active_idx = catalog_index(&active_asr_id);
-        let other_idx = catalog_index(other_asr_id);
+        // Selected active ASR -> Delete enabled, Set Active disabled.
+        form.selected_installed_profile_id = Some(active_asr_id);
+        let active_inst = form.models_selection_view();
+        assert!(!active_inst.can_set_active);
+        assert!(active_inst.can_delete);
+        assert!(!active_inst.vad_row.can_retry);
 
-        // Uninstalled non-active ASR -> disabled.
-        form.selected_catalog_index = other_idx;
-        assert!(!form.models_selection_view().can_set_active);
+        // Selected installed add-on -> Delete enabled, Set Active disabled.
+        form.selected_installed_profile_id = Some("remote-diarization-pack".to_owned());
+        let addon_inst = form.models_selection_view();
+        assert!(!addon_inst.can_set_active);
+        assert!(addon_inst.can_delete);
 
-        // Downloading non-active ASR -> disabled.
-        form.model_statuses.insert(
-            other_asr_id.to_owned(),
-            ModelInstallStatus::Downloading {
-                bytes_downloaded: 50,
-                total_bytes: 100,
-            },
-        );
-        assert!(!form.models_selection_view().can_set_active);
+        // Selected installed non-active ASR -> Set Active AND Delete enabled.
+        form.selected_installed_profile_id = Some("parakeet-tdt-0.6b-v3-int8".to_owned());
+        let non_active_inst = form.models_selection_view();
+        assert!(non_active_inst.can_set_active);
+        assert!(non_active_inst.can_delete);
 
-        // Errored non-active ASR -> disabled.
-        form.model_statuses.insert(
-            other_asr_id.to_owned(),
-            ModelInstallStatus::Error("download failed".to_owned()),
-        );
-        assert!(!form.models_selection_view().can_set_active);
-
-        // Already-active installed ASR -> disabled.
-        form.model_statuses
-            .insert(active_asr_id, ModelInstallStatus::Installed);
-        form.selected_catalog_index = active_idx;
-        assert!(!form.models_selection_view().can_set_active);
-
-        // Installed non-ASR entries -> disabled.
-        for non_asr_id in [
-            "silero-vad-v6.3",
-            "remote-diarization-pack",
-            "overlap-convtasnet",
-        ] {
+        // When every non-VAD catalog model is installed, Available is empty and Download/Cancel are disabled.
+        for spec in default_catalog() {
             form.model_statuses
-                .insert(non_asr_id.to_owned(), ModelInstallStatus::Installed);
-            form.selected_catalog_index = catalog_index(non_asr_id);
-            assert!(
-                !form.models_selection_view().can_set_active,
-                "Set Active must be disabled for non-ASR entry '{non_asr_id}'"
-            );
+                .insert(spec.id.to_owned(), ModelInstallStatus::Installed);
         }
-
-        // Installed non-active ASR -> enabled.
-        form.model_statuses
-            .insert(other_asr_id.to_owned(), ModelInstallStatus::Installed);
-        form.selected_catalog_index = other_idx;
-        assert!(form.models_selection_view().can_set_active);
+        form.reconcile_model_selections();
+        assert_eq!(form.available_model_rows().len(), 0);
+        let all_installed = form.models_selection_view();
+        assert_eq!(all_installed.download_button, DownloadButtonState::Disabled);
+        assert!(!all_installed.can_cancel);
+        assert!(all_installed.can_delete);
     }
 
     #[test]
@@ -2913,68 +3372,199 @@ mod tests {
         assert!(!form.can_save());
     }
 
+    fn send_button_click(hwnd: HWND, cmd_id: isize) {
+        let wparam = WPARAM((usize::try_from(cmd_id).unwrap_or(0)) | ((BN_CLICKED as usize) << 16));
+        // SAFETY: `hwnd` is a valid hidden `Win32SettingsWindow` on the current thread;
+        // sending `WM_COMMAND` simulates a button click on `cmd_id`.
+        unsafe {
+            SendMessageW(hwnd, WM_COMMAND, Some(wparam), None);
+        }
+    }
+
+    fn listbox_items(list: HWND) -> Vec<String> {
+        use windows::Win32::UI::WindowsAndMessaging::{LB_GETCOUNT, LB_GETTEXT, LB_GETTEXTLEN};
+
+        // SAFETY: `list` is a valid Win32 `LISTBOX` child handle on this UI thread.
+        let count = unsafe { SendMessageW(list, LB_GETCOUNT, None, None) }.0;
+        let Ok(count) = usize::try_from(count) else {
+            return Vec::new();
+        };
+        let mut items = Vec::with_capacity(count);
+        for i in 0..count {
+            // SAFETY: `i < count` is a valid listbox index.
+            let len = unsafe { SendMessageW(list, LB_GETTEXTLEN, Some(WPARAM(i)), None) }.0;
+            let Ok(len) = usize::try_from(len) else {
+                continue;
+            };
+            let mut buf = vec![0_u16; len + 1];
+            // SAFETY: `buf` is allocated with `len + 1` UTF-16 code units for `LB_GETTEXT`.
+            let written = unsafe {
+                SendMessageW(
+                    list,
+                    LB_GETTEXT,
+                    Some(WPARAM(i)),
+                    Some(LPARAM(buf.as_mut_ptr() as isize)),
+                )
+            }
+            .0;
+            if let Ok(n) = usize::try_from(written) {
+                items.push(String::from_utf16_lossy(&buf[..n]));
+            }
+        }
+        items
+    }
+
     #[test]
-    fn set_active_button_click_emits_event_only_for_installed_non_active_asr() {
-        let (event_tx, event_rx) = crossbeam_channel::bounded::<UiEvent>(8);
+    fn win32_vad_retry_and_available_download_cancel_emit_exact_events() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+
+        let (event_tx, event_rx) = crossbeam_channel::bounded::<UiEvent>(16);
+        let mut window =
+            Win32SettingsWindow::create(&AppConfig::default(), default_docs(), event_tx)
+                .expect("create hidden Win32SettingsWindow");
+
+        let active_asr_id = AppConfig::default().active_model_profile;
+        let controls = Rc::clone(&window.context.borrow().controls);
+
+        // Empty Installed Models shows placeholder, disables Set Active & Delete, emits nothing.
+        assert_eq!(
+            listbox_items(controls.installed_model_list),
+            vec![EMPTY_INSTALLED_MODELS_PLACEHOLDER]
+        );
+        // SAFETY: Valid Win32 button handles owned by `window`.
+        unsafe {
+            assert!(!IsWindowEnabled(controls.model_set_active_btn).as_bool());
+            assert!(!IsWindowEnabled(controls.model_delete_btn).as_bool());
+            assert!(IsWindowEnabled(controls.vad_retry_btn).as_bool());
+            assert!(IsWindowEnabled(controls.model_download_btn).as_bool());
+            assert!(!IsWindowEnabled(controls.model_cancel_btn).as_bool());
+        }
+        send_button_click(window.hwnd(), IDC_MODEL_SET_ACTIVE);
+        send_button_click(window.hwnd(), IDC_MODEL_DELETE);
+        send_button_click(window.hwnd(), IDC_MODEL_CANCEL);
+        assert!(event_rx.try_recv().is_err());
+
+        // Silero VAD never appears in Available Models Catalog.
+        let available_lines = listbox_items(controls.available_model_list);
+        assert_eq!(available_lines.len(), default_catalog().len() - 1);
+        assert!(
+            available_lines
+                .iter()
+                .all(|line| !line.contains("Silero VAD"))
+        );
+
+        // Clicking Retry on compact Auto-Listen VAD row emits DownloadModel("silero-vad-v6.3").
+        send_button_click(window.hwnd(), IDC_VAD_RETRY);
+        assert_eq!(
+            event_rx.try_recv().ok(),
+            Some(UiEvent::DownloadModel(SILERO_VAD_PROFILE_ID.to_owned()))
+        );
+
+        // Clicking Download on selected Available model emits DownloadModel(active_asr_id).
+        send_button_click(window.hwnd(), IDC_MODEL_DOWNLOAD);
+        assert_eq!(
+            event_rx.try_recv().ok(),
+            Some(UiEvent::DownloadModel(active_asr_id.clone()))
+        );
+
+        // While Downloading, Download is disabled and Cancel emits CancelDownload.
+        window.update_download_progress(&active_asr_id, 40, 100);
+        // SAFETY: Valid Win32 button handles owned by `window`.
+        unsafe {
+            assert!(!IsWindowEnabled(controls.model_download_btn).as_bool());
+            assert!(IsWindowEnabled(controls.model_cancel_btn).as_bool());
+        }
+        send_button_click(window.hwnd(), IDC_MODEL_DOWNLOAD);
+        assert!(event_rx.try_recv().is_err());
+        send_button_click(window.hwnd(), IDC_MODEL_CANCEL);
+        assert_eq!(
+            event_rx.try_recv().ok(),
+            Some(UiEvent::CancelDownload(active_asr_id))
+        );
+    }
+
+    #[test]
+    fn win32_installed_set_active_delete_and_all_installed_placeholder_behave_correctly() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+
+        let (event_tx, event_rx) = crossbeam_channel::bounded::<UiEvent>(16);
         let mut window =
             Win32SettingsWindow::create(&AppConfig::default(), default_docs(), event_tx)
                 .expect("create hidden Win32SettingsWindow");
 
         let active_asr_id = AppConfig::default().active_model_profile;
         let other_asr_id = "parakeet-tdt-0.6b-v3-int8";
-        let active_idx = catalog_index(&active_asr_id);
-        let other_idx = catalog_index(other_asr_id);
-        let vad_idx = catalog_index(SILERO_VAD_PROFILE_ID);
+        let addon_id = "remote-diarization-pack";
+        let controls = Rc::clone(&window.context.borrow().controls);
 
-        let click_set_active = |hwnd: HWND| {
-            let wparam = WPARAM(
-                (usize::try_from(IDC_MODEL_SET_ACTIVE).unwrap_or(0))
-                    | ((BN_CLICKED as usize) << 16),
-            );
-            // SAFETY: `hwnd` is a valid hidden `Win32SettingsWindow` on the current thread;
-            // sending `WM_COMMAND` simulates a button click on `IDC_MODEL_SET_ACTIVE`.
-            unsafe {
-                SendMessageW(hwnd, WM_COMMAND, Some(wparam), None);
-            }
-        };
-
-        // 1. Uninstalled non-active ASR -> emits nothing.
-        window.context.borrow_mut().state.selected_catalog_index = other_idx;
-        click_set_active(window.hwnd());
-        assert!(event_rx.try_recv().is_err());
-
-        // Install active ASR and Silero VAD, leaving `other_asr_id` uninstalled.
+        // Install VAD, active ASR, non-active ASR, and add-on; verify VAD Ready & Retry disabled.
         let mut statuses = HashMap::new();
-        statuses.insert(active_asr_id.clone(), ModelInstallStatus::Installed);
         statuses.insert(
             SILERO_VAD_PROFILE_ID.to_owned(),
             ModelInstallStatus::Installed,
         );
+        statuses.insert(active_asr_id.clone(), ModelInstallStatus::Installed);
+        statuses.insert(other_asr_id.to_owned(), ModelInstallStatus::Installed);
+        statuses.insert(addon_id.to_owned(), ModelInstallStatus::Installed);
         window.update_model_statuses(statuses.clone());
 
-        // Verify Auto-Listen VAD header displays `Installed · Auto-used`.
-        let vad_header = get_window_text(window.context.borrow().controls.vad_status);
+        let vad_header = get_window_text(controls.vad_status);
         assert!(
-            vad_header.contains("Installed \u{00b7} Auto-used"),
-            "expected VAD header to contain 'Installed · Auto-used', got '{vad_header}'"
+            vad_header.ends_with("\u{2014} Ready"),
+            "expected VAD header to end with '— Ready', got '{vad_header}'"
+        );
+        // SAFETY: Valid Win32 button handle owned by `window`.
+        assert!(!unsafe { IsWindowEnabled(controls.vad_retry_btn).as_bool() });
+        send_button_click(window.hwnd(), IDC_VAD_RETRY);
+        assert!(event_rx.try_recv().is_err());
+
+        let installed_lines = listbox_items(controls.installed_model_list);
+        assert_eq!(installed_lines.len(), 3);
+        assert!(
+            installed_lines
+                .iter()
+                .all(|line| !line.contains("Silero VAD"))
         );
 
-        // 2. Already-active installed ASR -> emits nothing.
-        window.context.borrow_mut().state.selected_catalog_index = active_idx;
-        click_set_active(window.hwnd());
+        // Active ASR selected in Installed -> Set Active emits nothing, Delete emits DeleteModel.
+        window
+            .context
+            .borrow_mut()
+            .state
+            .selected_installed_profile_id = Some(active_asr_id.clone());
+        refresh_models_selection_ui(&window.context);
+        send_button_click(window.hwnd(), IDC_MODEL_SET_ACTIVE);
         assert!(event_rx.try_recv().is_err());
+        send_button_click(window.hwnd(), IDC_MODEL_DELETE);
+        assert_eq!(
+            event_rx.try_recv().ok(),
+            Some(UiEvent::DeleteModel(active_asr_id.clone()))
+        );
 
-        // 3. Installed non-ASR entry (`silero-vad-v6.3`) -> emits nothing.
-        window.context.borrow_mut().state.selected_catalog_index = vad_idx;
-        click_set_active(window.hwnd());
+        // Installed add-on selected -> Set Active emits nothing, Delete emits DeleteModel(addon_id).
+        window
+            .context
+            .borrow_mut()
+            .state
+            .selected_installed_profile_id = Some(addon_id.to_owned());
+        refresh_models_selection_ui(&window.context);
+        send_button_click(window.hwnd(), IDC_MODEL_SET_ACTIVE);
         assert!(event_rx.try_recv().is_err());
+        send_button_click(window.hwnd(), IDC_MODEL_DELETE);
+        assert_eq!(
+            event_rx.try_recv().ok(),
+            Some(UiEvent::DeleteModel(addon_id.to_owned()))
+        );
 
-        // 4. Installed non-active ASR -> emits `UiEvent::SetActiveModel` immediately without
-        //    mutating local `active_model_profile` before backend confirmation.
-        statuses.insert(other_asr_id.to_owned(), ModelInstallStatus::Installed);
-        window.update_model_statuses(statuses);
-        window.context.borrow_mut().state.selected_catalog_index = other_idx;
-        click_set_active(window.hwnd());
+        // Installed non-active ASR selected -> Set Active emits SetActiveModel immediately without
+        // overwriting unsaved General edits on update_active_model_profile.
+        window
+            .context
+            .borrow_mut()
+            .state
+            .selected_installed_profile_id = Some(other_asr_id.to_owned());
+        refresh_models_selection_ui(&window.context);
+        send_button_click(window.hwnd(), IDC_MODEL_SET_ACTIVE);
         assert_eq!(
             event_rx.try_recv().ok(),
             Some(UiEvent::SetActiveModel(other_asr_id.to_owned()))
@@ -2984,24 +3574,35 @@ mod tests {
             active_asr_id
         );
 
-        // Unsaved draft edit in General output_dir edit control must survive `update_active_model_profile`.
-        let edit_hwnd = window.context.borrow().controls.output_dir_edit;
+        let edit_hwnd = controls.output_dir_edit;
         set_window_text(edit_hwnd, r"\\unsaved\invalid-draft");
         window.context.borrow_mut().state.output_dir_text = r"\\unsaved\invalid-draft".to_owned();
-
         window.update_active_model_profile(other_asr_id);
         assert_eq!(
             window.context.borrow().state.active_model_profile,
             other_asr_id
         );
         assert_eq!(get_window_text(edit_hwnd), r"\\unsaved\invalid-draft");
-        assert_eq!(
-            window.context.borrow().state.output_dir_text,
-            r"\\unsaved\invalid-draft"
-        );
+        send_button_click(window.hwnd(), IDC_MODEL_SET_ACTIVE);
+        assert!(event_rx.try_recv().is_err());
 
-        // Clicking Set Active again on the now-active profile must emit nothing.
-        click_set_active(window.hwnd());
+        // All catalog entries installed -> Available Models Catalog shows empty placeholder and
+        // clicking Download or Cancel emits nothing.
+        for spec in default_catalog() {
+            statuses.insert(spec.id.to_owned(), ModelInstallStatus::Installed);
+        }
+        window.update_model_statuses(statuses);
+        assert_eq!(
+            listbox_items(controls.available_model_list),
+            vec![EMPTY_AVAILABLE_MODELS_PLACEHOLDER]
+        );
+        // SAFETY: Valid Win32 button handles owned by `window`.
+        unsafe {
+            assert!(!IsWindowEnabled(controls.model_download_btn).as_bool());
+            assert!(!IsWindowEnabled(controls.model_cancel_btn).as_bool());
+        }
+        send_button_click(window.hwnd(), IDC_MODEL_DOWNLOAD);
+        send_button_click(window.hwnd(), IDC_MODEL_CANCEL);
         assert!(event_rx.try_recv().is_err());
     }
 }

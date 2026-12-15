@@ -43,8 +43,9 @@ pub use overlay::{
 };
 pub use settings::{
     AudioLevelsSnapshot, CatalogRowView, DownloadButtonState, ModelInstallStatus,
-    ModelsSelectionView, SettingsFormState, SettingsTab, SettingsValidation, Win32SettingsWindow,
-    dbfs_to_meter_percent, open_folder_in_explorer, pick_folder_dialog, progress_percent,
+    ModelsSelectionView, SettingsFormState, SettingsTab, SettingsValidation, VadRowView,
+    Win32SettingsWindow, dbfs_to_meter_percent, open_folder_in_explorer, pick_folder_dialog,
+    progress_percent,
 };
 pub use tray::{
     ALL_TRAY_STATES, Win32TrayHost, create_tray_hicon, create_tray_hicon_sized,
