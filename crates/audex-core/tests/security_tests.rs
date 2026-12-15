@@ -5,6 +5,11 @@
 use std::fs;
 use std::path::Path;
 
+use audex_core::catalog::{
+    ModelKind, OVERLAP_SEPARATION_PROFILE_ID, REMOTE_DIARIZATION_PROFILE_ID, SILERO_VAD_PROFILE_ID,
+    asr_profiles, default_catalog, find_profile, is_auto_download_allowed, is_valid_commit_sha,
+    is_valid_sha256_hex,
+};
 use audex_core::config::{AppConfig, ConfigError};
 use audex_core::migrations::MigrationRunner;
 use audex_core::storage::{
@@ -219,6 +224,79 @@ fn storage_fallback_stays_contained_and_never_persists_raw_audio_files() {
     assert_no_audio_or_temp_files(&config_dir);
     assert_no_audio_or_temp_files(&output_dir);
     assert_no_audio_or_temp_files(&fallback_dir);
+}
+
+#[test]
+fn scoped_auto_download_permits_only_pinned_verified_silero_vad() {
+    assert!(is_auto_download_allowed(SILERO_VAD_PROFILE_ID));
+
+    let vad = find_profile(SILERO_VAD_PROFILE_ID).expect("pinned Silero VAD profile must exist");
+    assert_eq!(vad.kind, ModelKind::Vad);
+    assert!(
+        is_valid_commit_sha(vad.hf_revision),
+        "Silero VAD revision must be an immutable 40-char commit SHA"
+    );
+    assert!(
+        !vad.files.is_empty(),
+        "Silero VAD profile must list at least one pinned artifact"
+    );
+    for file in vad.files {
+        let url = file.download_url(vad);
+        assert!(
+            url.starts_with("https://"),
+            "Silero VAD artifact URL must use HTTPS: {url}"
+        );
+        assert!(
+            !url.contains("/resolve/main/"),
+            "Silero VAD artifact URL must not reference mutable 'main': {url}"
+        );
+        assert!(
+            is_valid_sha256_hex(file.sha256),
+            "Silero VAD artifact '{}' must have a pinned 64-char lowercase hex SHA-256 digest",
+            file.relative_path
+        );
+        assert!(file.size_bytes > 0);
+    }
+
+    // Across the entire catalog, only Silero VAD v6.3 may auto-download.
+    let allowed: Vec<&str> = default_catalog()
+        .iter()
+        .filter(|profile| is_auto_download_allowed(profile.id))
+        .map(|profile| profile.id)
+        .collect();
+    assert_eq!(allowed, vec![SILERO_VAD_PROFILE_ID]);
+
+    for asr in asr_profiles() {
+        assert!(
+            !is_auto_download_allowed(asr.id),
+            "ASR profile '{}' must never auto-download",
+            asr.id
+        );
+    }
+    assert!(!is_auto_download_allowed(REMOTE_DIARIZATION_PROFILE_ID));
+    assert!(!is_auto_download_allowed(OVERLAP_SEPARATION_PROFILE_ID));
+}
+
+#[rstest]
+#[case("")]
+#[case(" ")]
+#[case("silero-vad-v6.3 ")]
+#[case(" silero-vad-v6.3")]
+#[case("SILERO-VAD-V6.3")]
+#[case("../silero-vad-v6.3")]
+#[case("..\\silero-vad-v6.3")]
+#[case("silero-vad-v6.3\0")]
+#[case("streaming-bilingual-zh-en")]
+#[case("remote-diarization-pack")]
+#[case("overlap-convtasnet")]
+#[case("all")]
+#[case("*")]
+#[case("https://example.com/evil.onnx")]
+fn scoped_auto_download_denies_non_vad_and_malicious_profile_ids(#[case] profile_id: &str) {
+    assert!(
+        !is_auto_download_allowed(profile_id),
+        "profile_id '{profile_id}' must be denied by scoped auto-download policy"
+    );
 }
 
 fn assert_no_audio_or_temp_files(dir: &Path) {

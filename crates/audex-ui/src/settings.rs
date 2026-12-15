@@ -23,12 +23,14 @@ use audex_core::ports::TrayState;
 use crossbeam_channel::Sender;
 use tracing::warn;
 use windows::Win32::Foundation::{
-    COLORREF, ERROR_CANCELLED, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
+    COLORREF, ERROR_CANCELLED, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, CreateFontW, CreateSolidBrush, FONT_CHARSET, FONT_CLIP_PRECISION,
-    FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_NORMAL, GetSysColorBrush, HBRUSH, HDC, InvalidateRect,
-    OPAQUE, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
+    FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_NORMAL, GetMonitorInfoW, GetSysColorBrush, HBRUSH, HDC,
+    InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow,
+    OPAQUE, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
+    SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::UI::Controls::{
@@ -36,6 +38,9 @@ use windows::Win32::UI::Controls::{
     INITCOMMONCONTROLSEX, InitCommonControlsEx, NMHDR, PBM_SETPOS, PBM_SETRANGE, PROGRESS_CLASSW,
     TBM_SETPOS, TBM_SETRANGE, TCIF_TEXT, TCITEMW, TCM_GETCURSEL, TCM_INSERTITEMW, TCN_SELCHANGE,
     TRACKBAR_CLASSW, WC_TABCONTROLW,
+};
+use windows::Win32::UI::HiDpi::{
+    AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
 use windows::Win32::UI::Shell::{
@@ -45,14 +50,17 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON,
     BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST,
-    CreateWindowExW, DefWindowProcW, EN_CHANGE, ES_AUTOHSCROLL, GetSystemMetrics, HMENU, ICON_BIG,
-    ICON_SMALL, IDC_ARROW, IDCANCEL, IsIconic, IsWindowVisible, LB_ADDSTRING, LB_GETCURSEL,
-    LB_RESETCONTENT, LB_SETCURSEL, LB_SETHORIZONTALEXTENT, LBN_SELCHANGE, LBS_NOTIFY, LoadCursorW,
-    SM_CXICON, SM_CXSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SYSTEM_METRICS_INDEX,
-    SendMessageW, SetForegroundWindow, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
-    WM_COMMAND, WM_CTLCOLORSTATIC, WM_HSCROLL, WM_NCDESTROY, WM_NOTIFY, WM_SETFONT, WM_SETICON,
-    WM_USER, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_GROUP, WS_HSCROLL,
-    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    CreateWindowExW, DefWindowProcW, EN_CHANGE, ES_AUTOHSCROLL, GetClientRect, GetWindowRect,
+    HMENU, HWND_BOTTOM, ICON_BIG, ICON_SMALL, IDC_ARROW, IDCANCEL, IsIconic, IsWindowVisible,
+    LB_ADDSTRING, LB_GETCURSEL, LB_GETTOPINDEX, LB_RESETCONTENT, LB_SETCURSEL,
+    LB_SETHORIZONTALEXTENT, LB_SETTOPINDEX, LBN_SELCHANGE, LBS_NOTIFY, LoadCursorW, MINMAXINFO,
+    SM_CXICON, SM_CXSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_METRICS_INDEX, SendMessageW, SetForegroundWindow,
+    SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_GETMINMAXINFO, WM_HSCROLL, WM_NCDESTROY, WM_NOTIFY,
+    WM_SETFONT, WM_SETICON, WM_SETREDRAW, WM_USER, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_GROUP, WS_HSCROLL, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -66,9 +74,25 @@ use crate::win_util::{
 };
 
 const SETTINGS_CLASS_NAME: &str = "AudexSettingsWindowClass";
-const SETTINGS_WIDTH: i32 = 760;
-const SETTINGS_HEIGHT: i32 = 660;
-const MODEL_LIST_HORIZONTAL_EXTENT_PX: usize = 1200;
+/// Logical (96-DPI) client-area width of the Audex Settings window in pixels.
+pub const SETTINGS_LOGICAL_CLIENT_WIDTH: i32 = 744;
+/// Logical (96-DPI) client-area height of the Audex Settings window in pixels, fitting cleanly
+/// inside `1920x1080 @ 150%` (`144 DPI`) and `2560x1440 @ 200%` (`192 DPI`) Windows taskbar
+/// work areas while preserving an `18` logical px bottom margin below `Save` and `Close`.
+pub const SETTINGS_LOGICAL_CLIENT_HEIGHT: i32 = 600;
+const INSTALLED_LIST_LOGICAL_HEIGHT: i32 = 96;
+const AVAILABLE_LIST_LOGICAL_HEIGHT: i32 = 118;
+const MIN_MODEL_LIST_LOGICAL_HEIGHT: i32 = 32;
+const ATTRIBUTIONS_LOGICAL_HEIGHT: i32 = 62;
+const MIN_ATTRIBUTIONS_LOGICAL_HEIGHT: i32 = 20;
+const DEFAULT_DPI: u32 = 96;
+const MIN_SETTINGS_DPI: u32 = 48;
+const MAX_SETTINGS_DPI: u32 = 480;
+const SETTINGS_UI_FONT_LOGICAL_PX: i32 = 15;
+const MODEL_LIST_HORIZONTAL_EXTENT_LOGICAL_PX: i32 = 1200;
+const SETTINGS_WINDOW_STYLE: WINDOW_STYLE = WINDOW_STYLE(
+    WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_CLIPCHILDREN.0,
+);
 
 // Child control IDs
 const IDC_TAB_CONTROL: isize = 2000;
@@ -84,16 +108,18 @@ const IDC_WORKER_IDLE_EDIT: isize = 2009;
 
 const IDC_EP_COMBO: isize = 2101;
 const IDC_VAD_STATUS: isize = 2102;
-const IDC_MODEL_LIST: isize = 2103;
-const IDC_MODEL_SET_ACTIVE: isize = 2104;
-const IDC_MODEL_DOWNLOAD: isize = 2105;
-const IDC_MODEL_CANCEL: isize = 2106;
-const IDC_MODEL_DELETE: isize = 2107;
-const IDC_IMPORT_OFFLINE: isize = 2108;
-const IDC_REBUILD_CACHE: isize = 2109;
-const IDC_DOWNLOAD_PROGRESS: isize = 2110;
-const IDC_DOWNLOAD_STATUS: isize = 2111;
-const IDC_ATTRIBUTIONS_LABEL: isize = 2112;
+const IDC_VAD_RETRY: isize = 2103;
+const IDC_INSTALLED_MODEL_LIST: isize = 2104;
+const IDC_MODEL_SET_ACTIVE: isize = 2105;
+const IDC_MODEL_DELETE: isize = 2106;
+const IDC_IMPORT_OFFLINE: isize = 2107;
+const IDC_REBUILD_CACHE: isize = 2108;
+const IDC_AVAILABLE_MODEL_LIST: isize = 2109;
+const IDC_MODEL_DOWNLOAD: isize = 2110;
+const IDC_MODEL_CANCEL: isize = 2111;
+const IDC_DOWNLOAD_PROGRESS: isize = 2112;
+const IDC_DOWNLOAD_STATUS: isize = 2113;
+const IDC_ATTRIBUTIONS_LABEL: isize = 2114;
 
 const IDC_AUDIO_RECOVERY_STATUS: isize = 2201;
 const IDC_ME_LEVEL_LABEL: isize = 2202;
@@ -112,7 +138,11 @@ const IDC_CLOSE_BTN: isize = 2303;
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
 const TBM_GETPOS: u32 = WM_USER;
-const IDLE_DOWNLOAD_STATUS: &str = "Idle — zero automatic network calls";
+const IDLE_DOWNLOAD_STATUS: &str =
+    "Idle \u{2014} Auto-VAD for Auto-listen; ASR and add-on models are explicit download only";
+const EMPTY_INSTALLED_MODELS_PLACEHOLDER: &str = "No models installed yet \u{2014} download from Available Models Catalog below or import offline.";
+const EMPTY_AVAILABLE_MODELS_PLACEHOLDER: &str =
+    "All catalog models and optional add-on packs are installed.";
 
 /// Install and download state for one catalog model profile.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -311,13 +341,24 @@ impl DownloadButtonState {
     }
 }
 
-/// Pure-Rust view model for the `Settings -> Models` action buttons and download status area.
+/// Pure-Rust view model for the compact top `Auto-Listen VAD` status row in `Settings -> Models`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VadRowView {
+    pub status_label: String,
+    pub full_text: String,
+    pub can_retry: bool,
+    pub is_error: bool,
+}
+
+/// Pure-Rust view model for the `Settings -> Models` compact VAD row, action buttons, and download
+/// status area.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelsSelectionView {
+    pub vad_row: VadRowView,
     pub can_set_active: bool,
+    pub can_delete: bool,
     pub download_button: DownloadButtonState,
     pub can_cancel: bool,
-    pub can_delete: bool,
     pub progress_pct: u32,
     pub status_text: String,
 }
@@ -338,7 +379,8 @@ pub struct SettingsFormState {
     pub enable_overlap_separation: bool,
     pub model_statuses: HashMap<String, ModelInstallStatus>,
     pub audio_levels: AudioLevelsSnapshot,
-    pub selected_catalog_index: usize,
+    pub selected_installed_profile_id: Option<String>,
+    pub selected_available_profile_id: Option<String>,
     pub active_tab: SettingsTab,
 }
 
@@ -364,13 +406,15 @@ impl SettingsFormState {
             enable_overlap_separation: config.enable_overlap_separation,
             model_statuses: HashMap::new(),
             audio_levels: AudioLevelsSnapshot::default(),
-            selected_catalog_index: 1, // Default ASR profile row (after Silero VAD).
+            selected_installed_profile_id: None,
+            selected_available_profile_id: Some(config.active_model_profile.clone()),
             active_tab: SettingsTab::General,
         }
     }
 
     /// Applies an updated persisted [`AppConfig`] onto the draft form while preserving transient
-    /// UI state (`selected_catalog_index`, `model_statuses`, `audio_levels`, and `active_tab`).
+    /// UI state (selected installed/available model IDs, `model_statuses`, `audio_levels`, and
+    /// `active_tab`).
     pub fn apply_config(&mut self, config: &AppConfig) {
         self.output_dir_text = match &config.output_dir {
             Some(path) => path.to_string_lossy().into_owned(),
@@ -505,46 +549,151 @@ impl SettingsFormState {
             .collect()
     }
 
-    /// Returns the selected catalog profile ID if and only if it is an installed, non-active ASR
-    /// profile eligible for `Set Active`.
-    pub fn selected_activatable_asr_profile(&self) -> Option<&'static str> {
-        let spec = default_catalog().get(self.selected_catalog_index)?;
-        if spec.kind == ModelKind::Asr
-            && spec.id != self.active_model_profile
-            && matches!(
-                self.model_statuses.get(spec.id),
-                Some(ModelInstallStatus::Installed)
-            )
-        {
-            Some(spec.id)
-        } else {
-            None
+    /// Returns `true` when `Silero VAD v6.3` is currently in an error state.
+    pub fn is_vad_error(&self) -> bool {
+        matches!(
+            self.model_statuses.get(SILERO_VAD_PROFILE_ID),
+            Some(ModelInstallStatus::Error(_))
+        )
+    }
+
+    /// Builds the compact top `Auto-Listen VAD` row view for `Silero VAD v6.3`.
+    pub fn vad_row_view(&self) -> VadRowView {
+        let status = self
+            .model_statuses
+            .get(SILERO_VAD_PROFILE_ID)
+            .cloned()
+            .unwrap_or(ModelInstallStatus::NotInstalled);
+        let status_label = match &status {
+            ModelInstallStatus::Installed => "Ready".to_owned(),
+            ModelInstallStatus::Downloading {
+                bytes_downloaded,
+                total_bytes,
+            } => {
+                let pct = progress_percent(*bytes_downloaded, *total_bytes);
+                format!("Downloading ({pct}%)")
+            }
+            ModelInstallStatus::NotInstalled => "Not installed".to_owned(),
+            ModelInstallStatus::Error(reason) => format!("Error: {reason}"),
+        };
+        let can_retry = matches!(
+            status,
+            ModelInstallStatus::NotInstalled | ModelInstallStatus::Error(_)
+        );
+        let is_error = self.is_vad_error();
+        let full_text = format!(
+            "Auto-Listen VAD \u{00b7} Silero VAD v6.3 (MIT \u{00b7} 1.2 MB \u{00b7} CPU) \u{2014} {status_label}"
+        );
+        VadRowView {
+            status_label,
+            full_text,
+            can_retry,
+            is_error,
         }
     }
 
-    /// Computes action button enablement, Download/Retry label, and progress/error status text for
-    /// the `Settings -> Models` tab.
+    fn non_vad_model_rows(&self, installed: bool) -> Vec<CatalogRowView> {
+        default_catalog()
+            .iter()
+            .filter(|spec| {
+                spec.kind != ModelKind::Vad
+                    && spec.id != SILERO_VAD_PROFILE_ID
+                    && matches!(
+                        self.model_statuses.get(spec.id),
+                        Some(ModelInstallStatus::Installed)
+                    ) == installed
+            })
+            .map(|spec| self.build_catalog_row(spec))
+            .collect()
+    }
+
+    /// Returns all installed non-VAD catalog entries (ASR profiles and optional add-on packs)
+    /// for the **Installed Models** list. `Silero VAD v6.3` is strictly excluded.
+    pub fn installed_model_rows(&self) -> Vec<CatalogRowView> {
+        self.non_vad_model_rows(true)
+    }
+
+    /// Returns all not-yet-installed non-VAD catalog entries (ASR profiles and optional add-on
+    /// packs in `NotInstalled`, `Downloading`, or `Error` state) for the **Available Models
+    /// Catalog** list. `Silero VAD v6.3` is strictly excluded.
+    pub fn available_model_rows(&self) -> Vec<CatalogRowView> {
+        self.non_vad_model_rows(false)
+    }
+
+    /// Resolves the currently selected row in **Installed Models** by stable profile ID, falling
+    /// back to the first installed row when non-empty.
+    pub fn selected_installed_row(&self) -> Option<CatalogRowView> {
+        let rows = self.installed_model_rows();
+        let idx = resolve_selection_index(&rows, self.selected_installed_profile_id.as_deref())?;
+        rows.into_iter().nth(idx)
+    }
+
+    /// Resolves the currently selected row in **Available Models Catalog** by stable profile ID,
+    /// falling back to the first available row when non-empty.
+    pub fn selected_available_row(&self) -> Option<CatalogRowView> {
+        let rows = self.available_model_rows();
+        let idx = resolve_selection_index(&rows, self.selected_available_profile_id.as_deref())?;
+        rows.into_iter().nth(idx)
+    }
+
+    /// Selects a row in **Installed Models** by its current list index (clearing selection if
+    /// out of bounds or empty).
+    pub fn select_installed_index(&mut self, index: usize) {
+        self.selected_installed_profile_id = self
+            .installed_model_rows()
+            .get(index)
+            .map(|row| row.id.to_owned());
+    }
+
+    /// Selects a row in **Available Models Catalog** by its current list index (clearing selection
+    /// if out of bounds or empty).
+    pub fn select_available_index(&mut self, index: usize) {
+        self.selected_available_profile_id = self
+            .available_model_rows()
+            .get(index)
+            .map(|row| row.id.to_owned());
+    }
+
+    /// Reconciles stored installed/available profile ID selections after status updates so valid
+    /// selections remain pinned by ID while moved or deleted profiles fall back cleanly.
+    pub fn reconcile_model_selections(&mut self) {
+        self.selected_installed_profile_id =
+            self.selected_installed_row().map(|row| row.id.to_owned());
+        self.selected_available_profile_id =
+            self.selected_available_row().map(|row| row.id.to_owned());
+    }
+
+    /// Returns the selected **Installed Models** profile ID if and only if it is an installed,
+    /// non-active ASR profile eligible for `Set Active`.
+    pub fn selected_activatable_asr_profile(&self) -> Option<&'static str> {
+        let row = self.selected_installed_row()?;
+        is_activatable_asr(&row).then_some(row.id)
+    }
+
+    /// Computes compact VAD row state, action button enablement, Download/Retry label, and
+    /// progress/error status text for the two-list `Settings -> Models` tab.
     pub fn models_selection_view(&self) -> ModelsSelectionView {
-        let rows = self.catalog_rows();
-        let selected = rows.get(self.selected_catalog_index);
-        let is_downloading =
-            selected.is_some_and(|r| matches!(r.status, ModelInstallStatus::Downloading { .. }));
-        let is_installed =
-            selected.is_some_and(|r| matches!(r.status, ModelInstallStatus::Installed));
-        let selected_error = selected.and_then(|r| match &r.status {
+        let vad_row = self.vad_row_view();
+        let selected_installed = self.selected_installed_row();
+        let selected_available = self.selected_available_row();
+
+        let is_selected_available_downloading = selected_available
+            .as_ref()
+            .is_some_and(|r| matches!(r.status, ModelInstallStatus::Downloading { .. }));
+        let selected_available_error = selected_available.as_ref().and_then(|r| match &r.status {
             ModelInstallStatus::Error(reason) => Some(reason.as_str()),
             _ => None,
         });
 
-        let download_button = if selected.is_none() || is_downloading || is_installed {
+        let download_button = if selected_available.is_none() || is_selected_available_downloading {
             DownloadButtonState::Disabled
-        } else if selected_error.is_some() {
+        } else if selected_available_error.is_some() {
             DownloadButtonState::Retry
         } else {
             DownloadButtonState::Download
         };
 
-        let active_dl = rows.iter().find_map(|r| match r.status {
+        let selected_available_dl = selected_available.as_ref().and_then(|r| match r.status {
             ModelInstallStatus::Downloading {
                 bytes_downloaded,
                 total_bytes,
@@ -555,19 +704,42 @@ impl SettingsFormState {
             _ => None,
         });
 
-        let (progress_pct, status_text) = if let Some((name, pct)) = active_dl {
+        let any_active_dl = selected_available_dl.or_else(|| {
+            default_catalog()
+                .iter()
+                .find_map(|spec| match self.model_statuses.get(spec.id) {
+                    Some(ModelInstallStatus::Downloading {
+                        bytes_downloaded,
+                        total_bytes,
+                    }) => Some((
+                        spec.display_name,
+                        progress_percent(*bytes_downloaded, *total_bytes),
+                    )),
+                    _ => None,
+                })
+        });
+
+        let vad_error = match self.model_statuses.get(SILERO_VAD_PROFILE_ID) {
+            Some(ModelInstallStatus::Error(reason)) => Some(reason.as_str()),
+            _ => None,
+        };
+
+        let (progress_pct, status_text) = if let Some((name, pct)) = any_active_dl {
             (pct, format!("{name}: {pct}%"))
-        } else if let Some(reason) = selected_error {
+        } else if let Some(reason) = selected_available_error {
             (0, format!("Download failed: {reason}"))
+        } else if let Some(reason) = vad_error {
+            (0, format!("Auto-Listen VAD download failed: {reason}"))
         } else {
             (0, IDLE_DOWNLOAD_STATUS.to_owned())
         };
 
         ModelsSelectionView {
-            can_set_active: self.selected_activatable_asr_profile().is_some(),
+            vad_row,
+            can_set_active: selected_installed.as_ref().is_some_and(is_activatable_asr),
+            can_delete: selected_installed.is_some(),
             download_button,
-            can_cancel: is_downloading,
-            can_delete: is_installed,
+            can_cancel: is_selected_available_downloading,
             progress_pct,
             status_text,
         }
@@ -640,6 +812,21 @@ impl SettingsFormState {
             self.default_output_dir.clone()
         }
     }
+}
+
+const fn is_activatable_asr(row: &CatalogRowView) -> bool {
+    matches!(row.kind, ModelKind::Asr)
+        && !row.is_active
+        && matches!(row.status, ModelInstallStatus::Installed)
+}
+
+fn resolve_selection_index(rows: &[CatalogRowView], selected_id: Option<&str>) -> Option<usize> {
+    if rows.is_empty() {
+        return None;
+    }
+    selected_id
+        .and_then(|id| rows.iter().position(|row| row.id == id))
+        .or(Some(0))
 }
 
 /// Checks whether a candidate output directory string satisfies [`AppConfig::validate`] (single
@@ -858,8 +1045,362 @@ pub fn open_folder_in_explorer(path: &Path) -> Result<(), UiError> {
     Ok(())
 }
 
+/// Normalizes a Win32 DPI value, falling back to `96` when `0` and clamping to `48..=480`.
+const fn effective_dpi(dpi: u32) -> u32 {
+    if dpi == 0 {
+        DEFAULT_DPI
+    } else if dpi < MIN_SETTINGS_DPI {
+        MIN_SETTINGS_DPI
+    } else if dpi > MAX_SETTINGS_DPI {
+        MAX_SETTINGS_DPI
+    } else {
+        dpi
+    }
+}
+
+/// Scales a 96-DPI logical pixel coordinate or dimension to physical pixels for `dpi`,
+/// rounding to the nearest integer (`(logical_px * clamped_dpi + 48) / 96` for non-negative
+/// values) and treating `0` as `96` DPI.
+pub fn scale_logical_px(logical_px: i32, dpi: u32) -> i32 {
+    let clamped_dpi = i64::from(effective_dpi(dpi));
+    let numerator = i64::from(logical_px) * clamped_dpi;
+    let rounded = if numerator >= 0 {
+        (numerator + 48) / 96
+    } else {
+        (numerator - 48) / 96
+    };
+    i32::try_from(rounded).unwrap_or(if rounded >= 0 { i32::MAX } else { i32::MIN })
+}
+
+fn compute_outer_size_for_client_and_nc_dpi(
+    content_dpi: u32,
+    nc_dpi: u32,
+) -> Result<(i32, i32), UiError> {
+    let eff_content_dpi = effective_dpi(content_dpi);
+    let eff_nc_dpi = effective_dpi(nc_dpi);
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: scale_logical_px(SETTINGS_LOGICAL_CLIENT_WIDTH, eff_content_dpi),
+        bottom: scale_logical_px(SETTINGS_LOGICAL_CLIENT_HEIGHT, eff_content_dpi),
+    };
+    // SAFETY: `rect` is a valid writable `RECT`, `SETTINGS_WINDOW_STYLE` has no menu, and
+    // `eff_nc_dpi` is clamped to `48..=480`.
+    unsafe {
+        AdjustWindowRectExForDpi(
+            &raw mut rect,
+            SETTINGS_WINDOW_STYLE,
+            false,
+            WINDOW_EX_STYLE(0),
+            eff_nc_dpi,
+        )
+    }
+    .map_err(win_err("AdjustWindowRectExForDpi"))?;
+    Ok((rect.right - rect.left, rect.bottom - rect.top))
+}
+
+/// Computes the exact outer Win32 window `(width, height)` for the Audex Settings window at `dpi`
+/// by scaling the 96-DPI logical client area and adding DPI-accurate non-client borders and title
+/// bar via `AdjustWindowRectExForDpi`.
+pub fn compute_settings_outer_size(dpi: u32) -> Result<(i32, i32), UiError> {
+    compute_outer_size_for_client_and_nc_dpi(dpi, dpi)
+}
+
+fn compute_outer_size_for_client_and_nc_dpi_in_work_area(
+    content_dpi: u32,
+    nc_dpi: u32,
+    work_area: Option<RECT>,
+) -> Result<(i32, i32), UiError> {
+    let (mut outer_w, mut outer_h) = compute_outer_size_for_client_and_nc_dpi(content_dpi, nc_dpi)?;
+    if let Some(wa) = work_area {
+        let avail_w = wa.right - wa.left;
+        let avail_h = wa.bottom - wa.top;
+        if avail_w > 0 {
+            outer_w = outer_w.min(avail_w);
+        }
+        if avail_h > 0 {
+            outer_h = outer_h.min(avail_h);
+        }
+    }
+    Ok((outer_w, outer_h))
+}
+
+/// Computes the outer Win32 window `(width, height)` for the Audex Settings window at `dpi`,
+/// clamping to `work_area` when provided so the window never overflows a monitor's taskbar work
+/// area (for example, `1920x1080` at `175%` or `200%` scaling).
+pub fn compute_settings_outer_size_for_work_area(
+    dpi: u32,
+    work_area: Option<RECT>,
+) -> Result<(i32, i32), UiError> {
+    compute_outer_size_for_client_and_nc_dpi_in_work_area(dpi, dpi, work_area)
+}
+
+fn clamp_origin_to_work_area(
+    x: i32,
+    y: i32,
+    outer_w: i32,
+    outer_h: i32,
+    work_area: RECT,
+) -> (i32, i32) {
+    let max_x = (work_area.right - outer_w).max(work_area.left);
+    let max_y = (work_area.bottom - outer_h).max(work_area.top);
+    (
+        x.clamp(work_area.left, max_x),
+        y.clamp(work_area.top, max_y),
+    )
+}
+
+fn monitor_work_area_from_handle(
+    hmonitor: windows::Win32::Graphics::Gdi::HMONITOR,
+) -> Option<RECT> {
+    if hmonitor.is_invalid() {
+        return None;
+    }
+    let mut info = MONITORINFO {
+        cbSize: u32::try_from(size_of::<MONITORINFO>()).unwrap_or(40),
+        ..MONITORINFO::default()
+    };
+    // SAFETY: `hmonitor` is a valid monitor handle and `info.cbSize` is initialized.
+    if unsafe { GetMonitorInfoW(hmonitor, &raw mut info) }.as_bool() {
+        Some(info.rcWork)
+    } else {
+        None
+    }
+}
+
+fn monitor_work_area_for_window(hwnd: HWND) -> Option<RECT> {
+    // SAFETY: `hwnd` is a valid top-level Win32 window handle on this UI thread.
+    let hmonitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    monitor_work_area_from_handle(hmonitor).or_else(|| primary_work_area().ok())
+}
+
+fn monitor_work_area_for_rect(rect: &RECT) -> Option<RECT> {
+    // SAFETY: `rect` is a valid `RECT` in virtual screen coordinates.
+    let hmonitor = unsafe { MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST) };
+    monitor_work_area_from_handle(hmonitor).or_else(|| primary_work_area().ok())
+}
+
+fn actual_client_size(hwnd: HWND, fallback_dpi: u32) -> (i32, i32) {
+    let mut client = RECT::default();
+    // SAFETY: `hwnd` is a valid top-level Win32 window handle and `client` is writable.
+    if unsafe { GetClientRect(hwnd, &raw mut client) }.is_ok() {
+        let w = client.right - client.left;
+        let h = client.bottom - client.top;
+        if w > 0 && h > 0 {
+            return (w, h);
+        }
+    }
+    (
+        scale_logical_px(SETTINGS_LOGICAL_CLIENT_WIDTH, fallback_dpi),
+        scale_logical_px(SETTINGS_LOGICAL_CLIENT_HEIGHT, fallback_dpi),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlLayoutRole {
+    /// Fixed logical bounds (General tab, Audio tab, and header rows of Models tab).
+    Static,
+    /// Outer tab control frame whose size tracks the actual client area above the footer.
+    TabFrame,
+    /// First adaptive Models listbox (`installed_model_list`).
+    InstalledList,
+    /// Controls positioned between `installed_model_list` and `available_model_list`.
+    BetweenLists,
+    /// Second adaptive Models listbox (`available_model_list`).
+    AvailableList,
+    /// Controls positioned below `available_model_list` inside the Models tab.
+    BelowAvailableList,
+    /// License attributions static text at the bottom of the Models tab.
+    ModelsAttributions,
+    /// Footer status label pinned to the bottom-left of the actual client area.
+    FooterStatus,
+    /// Footer action button (`Save` / `Close`) pinned to the bottom-right of the actual client area.
+    FooterButton,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ControlPlacement {
+    hwnd: HWND,
+    logical_bounds: [i32; 4],
+    role: ControlLayoutRole,
+}
+
+fn layout_control_rect(
+    logical_bounds: [i32; 4],
+    role: ControlLayoutRole,
+    actual_client_w: i32,
+    actual_client_h: i32,
+    dpi: u32,
+) -> [i32; 4] {
+    let sx = scale_logical_px(logical_bounds[0], dpi);
+    let sy = scale_logical_px(logical_bounds[1], dpi);
+    let sw = scale_logical_px(logical_bounds[2], dpi);
+    let sh = scale_logical_px(logical_bounds[3], dpi);
+
+    let ideal_w = scale_logical_px(SETTINGS_LOGICAL_CLIENT_WIDTH, dpi);
+    let ideal_h = scale_logical_px(SETTINGS_LOGICAL_CLIENT_HEIGHT, dpi);
+    let delta_w = (ideal_w - actual_client_w).max(0);
+    let delta_h = (ideal_h - actual_client_h).max(0);
+
+    if delta_w == 0 && delta_h == 0 {
+        return [sx, sy, sw, sh];
+    }
+
+    let inst_ideal_h = scale_logical_px(INSTALLED_LIST_LOGICAL_HEIGHT, dpi);
+    let avail_ideal_h = scale_logical_px(AVAILABLE_LIST_LOGICAL_HEIGHT, dpi);
+    let min_list_h = scale_logical_px(MIN_MODEL_LIST_LOGICAL_HEIGHT, dpi);
+    let inst_max_shrink = (inst_ideal_h - min_list_h).max(0);
+    let avail_max_shrink = (avail_ideal_h - min_list_h).max(0);
+    let total_list_slack = inst_max_shrink + avail_max_shrink;
+    let list_shrink = delta_h.min(total_list_slack);
+    let inst_shrink = if total_list_slack > 0 {
+        let weighted = (i64::from(list_shrink) * i64::from(inst_max_shrink)
+            + i64::from(total_list_slack) / 2)
+            / i64::from(total_list_slack);
+        i32::try_from(weighted).unwrap_or(0).min(inst_max_shrink)
+    } else {
+        0
+    };
+    let avail_shrink = (list_shrink - inst_shrink).min(avail_max_shrink);
+    let inst_shrink = (list_shrink - avail_shrink).min(inst_max_shrink);
+    let remaining_h = (delta_h - inst_shrink - avail_shrink).max(0);
+    let attr_ideal_h = scale_logical_px(ATTRIBUTIONS_LOGICAL_HEIGHT, dpi);
+    let min_attr_h = scale_logical_px(MIN_ATTRIBUTIONS_LOGICAL_HEIGHT, dpi);
+    let attr_shrink = remaining_h.min((attr_ideal_h - min_attr_h).max(0));
+
+    match role {
+        ControlLayoutRole::Static => [sx, sy, sw, sh],
+        ControlLayoutRole::TabFrame => [sx, sy, (sw - delta_w).max(1), (sh - delta_h).max(1)],
+        ControlLayoutRole::InstalledList => {
+            [sx, sy, (sw - delta_w).max(1), (sh - inst_shrink).max(1)]
+        }
+        ControlLayoutRole::BetweenLists => [sx, sy - inst_shrink, sw, sh],
+        ControlLayoutRole::AvailableList => [
+            sx,
+            sy - inst_shrink,
+            (sw - delta_w).max(1),
+            (sh - avail_shrink).max(1),
+        ],
+        ControlLayoutRole::BelowAvailableList => [sx, sy - inst_shrink - avail_shrink, sw, sh],
+        ControlLayoutRole::ModelsAttributions => [
+            sx,
+            sy - inst_shrink - avail_shrink,
+            (sw - delta_w).max(1),
+            (sh - attr_shrink).max(1),
+        ],
+        ControlLayoutRole::FooterStatus => [sx, sy - delta_h, (sw - delta_w).max(1), sh],
+        ControlLayoutRole::FooterButton => [(sx - delta_w).max(0), sy - delta_h, sw, sh],
+    }
+}
+
+fn relayout_controls(
+    controls: &SettingsControls,
+    actual_client_w: i32,
+    actual_client_h: i32,
+    dpi: u32,
+) {
+    for placement in &controls.placements {
+        let [x, y, w, h] = layout_control_rect(
+            placement.logical_bounds,
+            placement.role,
+            actual_client_w,
+            actual_client_h,
+            dpi,
+        );
+        // SAFETY: `placement.hwnd` is a valid child HWND owned by `Win32SettingsWindow`;
+        // no `RefCell` borrow is held.
+        let _ = unsafe {
+            SetWindowPos(
+                placement.hwnd,
+                None,
+                x,
+                y,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+    }
+}
+
+fn create_settings_icons_for_dpi(dpi: u32) -> Result<(OwnedIcon, OwnedIcon), UiError> {
+    let big = OwnedIcon::from_raw(create_tray_hicon_sized(
+        TrayState::Monitoring,
+        system_icon_size_for_dpi(SM_CXICON, dpi, 32),
+    )?);
+    let small = OwnedIcon::from_raw(create_tray_hicon_sized(
+        TrayState::Monitoring,
+        system_icon_size_for_dpi(SM_CXSMICON, dpi, 16),
+    )?);
+    Ok((big, small))
+}
+
+fn apply_window_icons(hwnd: HWND, big: &OwnedIcon, small: &OwnedIcon) {
+    // SAFETY: `hwnd` is a valid top-level Settings window on this UI thread, and callers retain
+    // ownership of `big` and `small` in `SettingsWindowContext` for the lifetime of `hwnd`.
+    unsafe {
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_BIG as usize)),
+            Some(LPARAM(big.handle().0 as isize)),
+        );
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_SMALL as usize)),
+            Some(LPARAM(small.handle().0 as isize)),
+        );
+    }
+}
+
+fn scaled_model_list_horizontal_extent(dpi: u32) -> usize {
+    usize::try_from(scale_logical_px(
+        MODEL_LIST_HORIZONTAL_EXTENT_LOGICAL_PX,
+        dpi,
+    ))
+    .unwrap_or(1200)
+}
+
+fn window_dpi(hwnd: HWND) -> u32 {
+    // SAFETY: `hwnd` is a valid top-level Win32 window handle on this UI thread.
+    let raw = unsafe { GetDpiForWindow(hwnd) };
+    effective_dpi(raw)
+}
+
+fn enforce_tab_z_order(tab: HWND) {
+    // SAFETY: `tab` is a valid `WC_TABCONTROLW` child control; moving it to `HWND_BOTTOM` keeps
+    // every tab-page sibling control above the tab frame so `WC_TABCONTROLW` never overpaints them.
+    let _ = unsafe {
+        SetWindowPos(
+            tab,
+            Some(HWND_BOTTOM),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    };
+}
+
+fn force_repaint_settings(hwnd: HWND) {
+    // SAFETY: `hwnd` is a valid top-level Settings window on the UI thread; invalidating and
+    // immediately painting the window and all visible child controls prevents blank regions after
+    // tab switches, reopen from tray, or DPI relayout.
+    let _ = unsafe {
+        RedrawWindow(
+            Some(hwnd),
+            None,
+            None,
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        )
+    };
+}
+
 struct SettingsControls {
     tab: HWND,
+    placements: Vec<ControlPlacement>,
     general_controls: Vec<HWND>,
     models_controls: Vec<HWND>,
     audio_controls: Vec<HWND>,
@@ -873,7 +1414,9 @@ struct SettingsControls {
     worker_idle_edit: HWND,
     ep_combo: HWND,
     vad_status: HWND,
-    model_list: HWND,
+    vad_retry_btn: HWND,
+    installed_model_list: HWND,
+    available_model_list: HWND,
     model_set_active_btn: HWND,
     model_download_btn: HWND,
     model_cancel_btn: HWND,
@@ -892,16 +1435,19 @@ struct SettingsControls {
     font_value_label: HWND,
     footer_status: HWND,
     save_btn: HWND,
+    #[cfg_attr(not(test), allow(dead_code))]
+    close_btn: HWND,
 }
 
 struct SettingsWindowContext {
     state: SettingsFormState,
     controls: Rc<SettingsControls>,
     event_tx: Sender<UiEvent>,
-    _font: OwnedFont,
-    _icon_big: OwnedIcon,
-    _icon_small: OwnedIcon,
+    font: OwnedFont,
+    icon_big: OwnedIcon,
+    icon_small: OwnedIcon,
     error_bg_brush: OwnedBrush,
+    outer_size: (i32, i32),
     suppress_change_events: bool,
     is_valid: bool,
 }
@@ -949,10 +1495,12 @@ impl Win32SettingsWindow {
         let hinstance = current_hinstance()?;
         register_settings_class(hinstance)?;
 
-        let (x, y) = centered_window_origin(SETTINGS_WIDTH, SETTINGS_HEIGHT);
+        let init_work_area = primary_work_area().ok();
+        let (init_w, init_h) =
+            compute_settings_outer_size_for_work_area(DEFAULT_DPI, init_work_area)?;
+        let (init_x, init_y) = centered_window_origin_in_work_area(init_w, init_h, init_work_area);
         let class_wide = to_wide_null(SETTINGS_CLASS_NAME);
         let title_wide = to_wide_null("Audex Settings");
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 
         // SAFETY: Class is registered above and UTF-16 strings are null-terminated.
         let hwnd = unsafe {
@@ -960,11 +1508,11 @@ impl Win32SettingsWindow {
                 WINDOW_EX_STYLE(0),
                 PCWSTR(class_wide.as_ptr()),
                 PCWSTR(title_wide.as_ptr()),
-                style,
-                x,
-                y,
-                SETTINGS_WIDTH,
-                SETTINGS_HEIGHT,
+                SETTINGS_WINDOW_STYLE,
+                init_x,
+                init_y,
+                init_w,
+                init_h,
                 None,
                 None,
                 Some(hinstance),
@@ -975,33 +1523,34 @@ impl Win32SettingsWindow {
 
         let mut guard = PendingWindowGuard::new(hwnd);
 
-        let font = create_ui_font();
-        let icon_big = OwnedIcon::from_raw(create_tray_hicon_sized(
-            TrayState::Monitoring,
-            system_icon_size(SM_CXICON, 32),
-        )?);
-        let icon_small = OwnedIcon::from_raw(create_tray_hicon_sized(
-            TrayState::Monitoring,
-            system_icon_size(SM_CXSMICON, 16),
-        )?);
-        let icon_big_handle = icon_big.handle();
-        let icon_small_handle = icon_small.handle();
+        let dpi = window_dpi(hwnd);
+        let work_area = monitor_work_area_for_window(hwnd);
+        let (outer_w, outer_h) = compute_settings_outer_size_for_work_area(dpi, work_area)?;
+        let (x, y) = centered_window_origin_in_work_area(outer_w, outer_h, work_area);
+
+        let font = create_ui_font_for_dpi(dpi);
+        let (icon_big, icon_small) = create_settings_icons_for_dpi(dpi)?;
         // Soft red background `#fee2e2` (`COLORREF` is `0x00BBGGRR`).
         // SAFETY: `CreateSolidBrush` creates a GDI brush owned by `OwnedBrush`.
         let error_bg_brush = OwnedBrush(unsafe { CreateSolidBrush(COLORREF(0x00E2_E2FE)) });
 
         let state = SettingsFormState::from_config(initial_config, default_output_dir);
         let is_valid = state.can_save();
-        let controls = Rc::new(build_settings_controls(hwnd, hinstance, font.0, &state)?);
+        let controls = Rc::new(build_settings_controls(
+            hwnd, hinstance, font.0, dpi, &state,
+        )?);
+        apply_window_icons(hwnd, &icon_big, &icon_small);
+        enforce_tab_z_order(controls.tab);
 
         let context = Rc::new(RefCell::new(SettingsWindowContext {
             state,
             controls: Rc::clone(&controls),
             event_tx,
-            _font: font,
-            _icon_big: icon_big,
-            _icon_small: icon_small,
+            font,
+            icon_big,
+            icon_small,
             error_bg_brush,
+            outer_size: (outer_w, outer_h),
             suppress_change_events: false,
             is_valid,
         }));
@@ -1009,23 +1558,22 @@ impl Win32SettingsWindow {
         let hwnd = guard.disarm();
         attach_window_context(hwnd, &context);
 
-        // SAFETY: `hwnd` is a valid top-level window on the UI thread, and both `HICON` handles
-        // are owned by `SettingsWindowContext` for the entire lifetime of `hwnd` (destroyed only
-        // after `DestroyWindow` completes in `Drop`).
-        unsafe {
-            SendMessageW(
+        // SAFETY: `hwnd` is a valid top-level window on the UI thread with `SettingsWindowContext`
+        // attached (so `WM_GETMINMAXINFO` allows the computed target dimensions).
+        let _ = unsafe {
+            SetWindowPos(
                 hwnd,
-                WM_SETICON,
-                Some(WPARAM(ICON_BIG as usize)),
-                Some(LPARAM(icon_big_handle.0 as isize)),
-            );
-            SendMessageW(
-                hwnd,
-                WM_SETICON,
-                Some(WPARAM(ICON_SMALL as usize)),
-                Some(LPARAM(icon_small_handle.0 as isize)),
-            );
-        }
+                None,
+                x,
+                y,
+                outer_w,
+                outer_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+        let (actual_client_w, actual_client_h) = actual_client_size(hwnd, dpi);
+        relayout_controls(&controls, actual_client_w, actual_client_h, dpi);
+        enforce_tab_z_order(controls.tab);
 
         sync_controls_from_state(&context);
         let active_tab = context.borrow().state.active_tab;
@@ -1048,8 +1596,7 @@ impl Win32SettingsWindow {
 
     /// Shows the Settings window, restoring it if minimized, and brings it to the foreground.
     pub fn show_and_focus(&self) {
-        let should_refresh_audio =
-            self.context.borrow().state.active_tab == SettingsTab::AudioSubtitles;
+        let active_tab = self.context.borrow().state.active_tab;
         // SAFETY: `self.hwnd` is a valid top-level window on the UI thread; no `RefCell` borrow is held.
         unsafe {
             let show_cmd = if IsIconic(self.hwnd).as_bool() {
@@ -1060,9 +1607,12 @@ impl Win32SettingsWindow {
             let _ = ShowWindow(self.hwnd, show_cmd);
             let _ = SetForegroundWindow(self.hwnd);
         }
-        if should_refresh_audio {
-            refresh_audio_meters_from_ctx(&self.context);
+        match active_tab {
+            SettingsTab::Models => refresh_models_list_and_selection(&self.context),
+            SettingsTab::AudioSubtitles => refresh_audio_meters_from_ctx(&self.context),
+            SettingsTab::General => {}
         }
+        force_repaint_settings(self.hwnd);
     }
 
     /// Hides the Settings window without exiting the tray application.
@@ -1104,25 +1654,46 @@ impl Win32SettingsWindow {
 
     /// Updates installed/downloading/error statuses for catalog models in the `Models` tab.
     pub fn update_model_statuses(&mut self, statuses: HashMap<String, ModelInstallStatus>) {
-        self.context.borrow_mut().state.model_statuses = statuses;
+        {
+            let mut ctx = self.context.borrow_mut();
+            ctx.state.model_statuses = statuses;
+            ctx.state.reconcile_model_selections();
+        }
         refresh_models_list_and_selection(&self.context);
     }
 
     /// Updates streaming download progress for one profile in the `Models` tab, avoiding redundant
-    /// list-box rebuilds when the displayed integer percentage has not changed.
+    /// list-box rebuilds when the displayed integer percentage has not changed or when updating
+    /// `Silero VAD v6.3` (which renders outside both model lists).
     pub fn update_download_progress(
         &mut self,
         profile_id: &str,
         bytes_downloaded: u64,
         total_bytes: u64,
     ) {
-        let changed = self.context.borrow_mut().state.set_download_progress(
-            profile_id,
-            bytes_downloaded,
-            total_bytes,
-        );
-        if changed {
+        let (changed, was_installed) = {
+            let mut ctx = self.context.borrow_mut();
+            let was_installed = matches!(
+                ctx.state.model_statuses.get(profile_id),
+                Some(ModelInstallStatus::Installed)
+            );
+            let changed =
+                ctx.state
+                    .set_download_progress(profile_id, bytes_downloaded, total_bytes);
+            if changed && profile_id != SILERO_VAD_PROFILE_ID && was_installed {
+                ctx.state.reconcile_model_selections();
+            }
+            (changed, was_installed)
+        };
+        if !changed {
+            return;
+        }
+        if profile_id == SILERO_VAD_PROFILE_ID {
+            refresh_models_selection_ui(&self.context);
+        } else if was_installed {
             refresh_models_list_and_selection(&self.context);
+        } else {
+            refresh_model_lists(&self.context, false, true);
         }
     }
 }
@@ -1145,9 +1716,10 @@ fn init_common_controls() {
     });
 }
 
-fn system_icon_size(metric: SYSTEM_METRICS_INDEX, fallback: u32) -> u32 {
-    // SAFETY: `GetSystemMetrics` is a pure read-only Win32 query for system icon dimensions.
-    let raw = unsafe { GetSystemMetrics(metric) };
+fn system_icon_size_for_dpi(metric: SYSTEM_METRICS_INDEX, dpi: u32, fallback: u32) -> u32 {
+    let eff_dpi = effective_dpi(dpi);
+    // SAFETY: `GetSystemMetricsForDpi` is a pure read-only Win32 query for DPI-scaled icon sizes.
+    let raw = unsafe { GetSystemMetricsForDpi(metric, eff_dpi) };
     u32::try_from(raw)
         .ok()
         .filter(|&px| px > 0)
@@ -1155,12 +1727,13 @@ fn system_icon_size(metric: SYSTEM_METRICS_INDEX, fallback: u32) -> u32 {
         .clamp(16, 256)
 }
 
-fn create_ui_font() -> OwnedFont {
+fn create_ui_font_for_dpi(dpi: u32) -> OwnedFont {
     let face = to_wide_null("Segoe UI");
+    let font_height = -scale_logical_px(SETTINGS_UI_FONT_LOGICAL_PX, dpi);
     // SAFETY: `CreateFontW` creates a standard logical font; `OwnedFont` calls `DeleteObject` on drop.
     let font = unsafe {
         CreateFontW(
-            -15,
+            font_height,
             0,
             0,
             0,
@@ -1179,13 +1752,19 @@ fn create_ui_font() -> OwnedFont {
     OwnedFont(font)
 }
 
-fn centered_window_origin(width: i32, height: i32) -> (i32, i32) {
-    let Ok(rect) = primary_work_area() else {
+fn centered_window_origin_in_work_area(
+    width: i32,
+    height: i32,
+    work_area: Option<RECT>,
+) -> (i32, i32) {
+    let Some(rect) = work_area.or_else(|| primary_work_area().ok()) else {
         return (120, 80);
     };
-    let x = rect.left + ((rect.right - rect.left - width) / 2).max(20);
-    let y = rect.top + ((rect.bottom - rect.top - height) / 2).max(20);
-    (x, y)
+    let avail_w = rect.right - rect.left;
+    let avail_h = rect.bottom - rect.top;
+    let centered_x = rect.left + (avail_w - width) / 2;
+    let centered_y = rect.top + (avail_h - height) / 2;
+    clamp_origin_to_work_area(centered_x, centered_y, width, height, rect)
 }
 
 struct ChildSpec<'a> {
@@ -1213,7 +1792,7 @@ fn create_child(
             spec.ex_style,
             spec.class,
             PCWSTR(text_wide.as_ptr()),
-            WS_CHILD | WS_VISIBLE | spec.style,
+            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | spec.style,
             spec.x,
             spec.y,
             spec.w,
@@ -1244,19 +1823,23 @@ struct ControlFactory {
     parent: HWND,
     hinstance: HINSTANCE,
     font: windows::Win32::Graphics::Gdi::HFONT,
+    dpi: u32,
+    placements: Vec<ControlPlacement>,
 }
 
 impl ControlFactory {
-    fn child(
-        &self,
+    #[allow(clippy::too_many_arguments)]
+    fn child_with_role(
+        &mut self,
         class: PCWSTR,
         text: &str,
         style: WINDOW_STYLE,
         ex_style: WINDOW_EX_STYLE,
-        bounds: [i32; 4],
+        logical_bounds: [i32; 4],
         id: isize,
+        role: ControlLayoutRole,
     ) -> Result<HWND, UiError> {
-        create_child(
+        let child = create_child(
             self.parent,
             self.hinstance,
             self.font,
@@ -1265,39 +1848,110 @@ impl ControlFactory {
                 text,
                 style,
                 ex_style,
-                x: bounds[0],
-                y: bounds[1],
-                w: bounds[2],
-                h: bounds[3],
+                x: scale_logical_px(logical_bounds[0], self.dpi),
+                y: scale_logical_px(logical_bounds[1], self.dpi),
+                w: scale_logical_px(logical_bounds[2], self.dpi),
+                h: scale_logical_px(logical_bounds[3], self.dpi),
                 id,
             },
+        )?;
+        self.placements.push(ControlPlacement {
+            hwnd: child,
+            logical_bounds,
+            role,
+        });
+        Ok(child)
+    }
+
+    fn child(
+        &mut self,
+        class: PCWSTR,
+        text: &str,
+        style: WINDOW_STYLE,
+        ex_style: WINDOW_EX_STYLE,
+        logical_bounds: [i32; 4],
+        id: isize,
+    ) -> Result<HWND, UiError> {
+        self.child_with_role(
+            class,
+            text,
+            style,
+            ex_style,
+            logical_bounds,
+            id,
+            ControlLayoutRole::Static,
         )
     }
 
-    fn label(&self, text: &str, bounds: [i32; 4], id: isize) -> Result<HWND, UiError> {
-        self.child(
+    fn label(&mut self, text: &str, bounds: [i32; 4], id: isize) -> Result<HWND, UiError> {
+        self.label_with_role(text, bounds, id, ControlLayoutRole::Static)
+    }
+
+    fn label_with_role(
+        &mut self,
+        text: &str,
+        bounds: [i32; 4],
+        id: isize,
+        role: ControlLayoutRole,
+    ) -> Result<HWND, UiError> {
+        self.child_with_role(
             w!("STATIC"),
             text,
             WINDOW_STYLE(0),
             WINDOW_EX_STYLE(0),
             bounds,
             id,
+            role,
         )
     }
 
-    fn button(&self, text: &str, bounds: [i32; 4], id: isize, style: u32) -> Result<HWND, UiError> {
-        self.child(
+    fn button(
+        &mut self,
+        text: &str,
+        bounds: [i32; 4],
+        id: isize,
+        style: u32,
+    ) -> Result<HWND, UiError> {
+        self.button_with_role(text, bounds, id, style, ControlLayoutRole::Static)
+    }
+
+    fn button_with_role(
+        &mut self,
+        text: &str,
+        bounds: [i32; 4],
+        id: isize,
+        style: u32,
+        role: ControlLayoutRole,
+    ) -> Result<HWND, UiError> {
+        self.child_with_role(
             w!("BUTTON"),
             text,
             WS_TABSTOP | WINDOW_STYLE(style),
             WINDOW_EX_STYLE(0),
             bounds,
             id,
+            role,
+        )
+    }
+
+    fn push_button(
+        &mut self,
+        text: &str,
+        bounds: [i32; 4],
+        id: isize,
+        role: ControlLayoutRole,
+    ) -> Result<HWND, UiError> {
+        self.button_with_role(
+            text,
+            bounds,
+            id,
+            u32::try_from(BS_PUSHBUTTON).unwrap_or(0),
+            role,
         )
     }
 
     fn edit(
-        &self,
+        &mut self,
         text: &str,
         extra_style: u32,
         bounds: [i32; 4],
@@ -1313,14 +1967,24 @@ impl ControlFactory {
         )
     }
 
-    fn progress(&self, bounds: [i32; 4], id: isize) -> Result<HWND, UiError> {
-        let bar = self.child(
+    fn progress(&mut self, bounds: [i32; 4], id: isize) -> Result<HWND, UiError> {
+        self.progress_with_role(bounds, id, ControlLayoutRole::Static)
+    }
+
+    fn progress_with_role(
+        &mut self,
+        bounds: [i32; 4],
+        id: isize,
+        role: ControlLayoutRole,
+    ) -> Result<HWND, UiError> {
+        let bar = self.child_with_role(
             PROGRESS_CLASSW,
             "",
             WINDOW_STYLE(0),
             WINDOW_EX_STYLE(0),
             bounds,
             id,
+            role,
         )?;
         // SAFETY: `bar` is a valid `PROGRESS_CLASSW` control configured for `0..=100`.
         unsafe {
@@ -1352,45 +2016,57 @@ fn build_settings_controls(
     parent: HWND,
     hinstance: HINSTANCE,
     font: windows::Win32::Graphics::Gdi::HFONT,
+    dpi: u32,
     state: &SettingsFormState,
 ) -> Result<SettingsControls, UiError> {
-    let f = ControlFactory {
+    let mut f = ControlFactory {
         parent,
         hinstance,
         font,
+        dpi,
+        placements: Vec::new(),
     };
-    let tab = f.child(
+    let tab = f.child_with_role(
         WC_TABCONTROLW,
         "",
         WS_TABSTOP,
         WINDOW_EX_STYLE(0),
-        [16, 12, 712, 540],
+        [16, 12, 712, 528],
         IDC_TAB_CONTROL,
+        ControlLayoutRole::TabFrame,
     )?;
     insert_tab_item(tab, 0, "General");
     insert_tab_item(tab, 1, "Models");
     insert_tab_item(tab, 2, "Audio & Subtitles");
 
-    let general = build_general_tab(&f)?;
-    let models = build_models_tab(&f, state)?;
-    let audio = build_audio_tab(&f)?;
+    let general = build_general_tab(&mut f)?;
+    let models = build_models_tab(&mut f, state)?;
+    let audio = build_audio_tab(&mut f)?;
 
-    let footer_status = f.label("Settings valid", [18, 572, 490, 24], IDC_FOOTER_STATUS)?;
-    let save_btn = f.button(
+    let footer_status = f.label_with_role(
+        "Settings valid",
+        [18, 556, 512, 22],
+        IDC_FOOTER_STATUS,
+        ControlLayoutRole::FooterStatus,
+    )?;
+    let save_btn = f.button_with_role(
         "Save",
-        [540, 568, 90, 32],
+        [540, 552, 90, 30],
         IDC_SAVE_BTN,
         u32::try_from(BS_DEFPUSHBUTTON).unwrap_or(1),
+        ControlLayoutRole::FooterButton,
     )?;
-    let _close_btn = f.button(
+    let close_btn = f.button_with_role(
         "Close",
-        [638, 568, 90, 32],
+        [638, 552, 90, 30],
         IDC_CLOSE_BTN,
         u32::try_from(BS_PUSHBUTTON).unwrap_or(0),
+        ControlLayoutRole::FooterButton,
     )?;
 
     Ok(SettingsControls {
         tab,
+        placements: f.placements,
         general_controls: general.all,
         models_controls: models.all,
         audio_controls: audio.all,
@@ -1404,7 +2080,9 @@ fn build_settings_controls(
         worker_idle_edit: general.worker_idle_edit,
         ep_combo: models.ep_combo,
         vad_status: models.vad_status,
-        model_list: models.model_list,
+        vad_retry_btn: models.vad_retry_btn,
+        installed_model_list: models.installed_model_list,
+        available_model_list: models.available_model_list,
         model_set_active_btn: models.set_active_btn,
         model_download_btn: models.download_btn,
         model_cancel_btn: models.cancel_btn,
@@ -1423,6 +2101,7 @@ fn build_settings_controls(
         font_value_label: audio.font_value_label,
         footer_status,
         save_btn,
+        close_btn,
     })
 }
 
@@ -1438,7 +2117,7 @@ struct GeneralTabHandles {
     worker_idle_edit: HWND,
 }
 
-fn build_general_tab(f: &ControlFactory) -> Result<GeneralTabHandles, UiError> {
+fn build_general_tab(f: &mut ControlFactory) -> Result<GeneralTabHandles, UiError> {
     let push = u32::try_from(BS_PUSHBUTTON).unwrap_or(0);
     let radio = u32::try_from(BS_AUTORADIOBUTTON).unwrap_or(9);
     let check = u32::try_from(BS_AUTOCHECKBOX).unwrap_or(3);
@@ -1446,51 +2125,51 @@ fn build_general_tab(f: &ControlFactory) -> Result<GeneralTabHandles, UiError> {
 
     let lbl_out = f.label(
         "Transcript Output Folder (plain-text YYYYMMDDHHMM <summary>.txt; zero raw audio saved):",
-        [36, 56, 668, 22],
+        [36, 48, 668, 20],
         0,
     )?;
-    let output_dir_edit = f.edit("", auto_hscroll, [36, 82, 468, 28], IDC_OUTPUT_DIR_EDIT)?;
-    let browse_btn = f.button("Browse...", [514, 82, 86, 28], IDC_BROWSE_BTN, push)?;
-    let open_folder_btn = f.button("Open Folder", [608, 82, 96, 28], IDC_OPEN_FOLDER_BTN, push)?;
+    let output_dir_edit = f.edit("", auto_hscroll, [36, 72, 468, 26], IDC_OUTPUT_DIR_EDIT)?;
+    let browse_btn = f.button("Browse...", [514, 72, 86, 26], IDC_BROWSE_BTN, push)?;
+    let open_folder_btn = f.button("Open Folder", [608, 72, 96, 26], IDC_OPEN_FOLDER_BTN, push)?;
     // Intentionally excluded from `GeneralTabHandles::all` so `switch_visible_tab` never shows an
     // empty pink banner; visibility is controlled exclusively by `refresh_validation_ui`.
-    let error_banner = f.label("", [36, 118, 668, 36], IDC_ERROR_BANNER)?;
+    let error_banner = f.label("", [36, 104, 668, 34], IDC_ERROR_BANNER)?;
     // SAFETY: Start hidden until an actual validation or folder-picker error is present.
     let _ = unsafe { ShowWindow(error_banner, SW_HIDE) };
 
-    let lbl_mode = f.label("Listening Mode", [36, 168, 300, 22], 0)?;
+    let lbl_mode = f.label("Listening Mode", [36, 148, 300, 20], 0)?;
     let mode_auto = f.button(
         "Auto-listen (Voice-activated — CPU Silero VAD, 0 MB idle VRAM)",
-        [36, 196, 640, 24],
+        [36, 172, 640, 22],
         IDC_MODE_AUTO,
         radio | WS_GROUP.0,
     )?;
     let mode_always_on = f.button(
         "Always-on (Keep transcription worker active while listening is enabled)",
-        [36, 226, 640, 24],
+        [36, 198, 640, 22],
         IDC_MODE_ALWAYS_ON,
         radio,
     )?;
 
-    let lbl_startup = f.label("Startup & Resource Management", [36, 274, 400, 22], 0)?;
+    let lbl_startup = f.label("Startup & Resource Management", [36, 238, 400, 20], 0)?;
     let launch_at_signin = f.button(
         "Launch Audex at Windows sign-in (HKCU Run, current user only)",
-        [36, 304, 640, 24],
+        [36, 264, 640, 22],
         IDC_LAUNCH_AT_SIGNIN,
         check,
     )?;
     let lbl_silence = f.label(
         "End session after continuous silence (seconds, 10-300):",
-        [36, 348, 460, 24],
+        [36, 304, 460, 22],
         0,
     )?;
-    let silence_timeout_edit = f.edit("30", 0, [560, 344, 100, 26], IDC_SILENCE_TIMEOUT_EDIT)?;
+    let silence_timeout_edit = f.edit("30", 0, [560, 300, 100, 26], IDC_SILENCE_TIMEOUT_EDIT)?;
     let lbl_idle = f.label(
         "Release worker & VRAM after idle timeout (seconds, 15-600):",
-        [36, 390, 460, 24],
+        [36, 342, 460, 22],
         0,
     )?;
-    let worker_idle_edit = f.edit("60", 0, [560, 386, 100, 26], IDC_WORKER_IDLE_EDIT)?;
+    let worker_idle_edit = f.edit("60", 0, [560, 338, 100, 26], IDC_WORKER_IDLE_EDIT)?;
 
     Ok(GeneralTabHandles {
         all: vec![
@@ -1523,7 +2202,9 @@ struct ModelsTabHandles {
     all: Vec<HWND>,
     ep_combo: HWND,
     vad_status: HWND,
-    model_list: HWND,
+    vad_retry_btn: HWND,
+    installed_model_list: HWND,
+    available_model_list: HWND,
     set_active_btn: HWND,
     download_btn: HWND,
     cancel_btn: HWND,
@@ -1533,14 +2214,42 @@ struct ModelsTabHandles {
     attributions_label: HWND,
 }
 
-fn build_models_tab(
-    f: &ControlFactory,
-    state: &SettingsFormState,
-) -> Result<ModelsTabHandles, UiError> {
-    let push = u32::try_from(BS_PUSHBUTTON).unwrap_or(0);
+fn create_model_listbox(
+    f: &mut ControlFactory,
+    bounds: [i32; 4],
+    id: isize,
+    role: ControlLayoutRole,
+) -> Result<HWND, UiError> {
+    let list = f.child_with_role(
+        w!("LISTBOX"),
+        "",
+        WS_TABSTOP
+            | WS_BORDER
+            | WS_VSCROLL
+            | WS_HSCROLL
+            | WINDOW_STYLE(u32::try_from(LBS_NOTIFY).unwrap_or(1)),
+        WS_EX_CLIENTEDGE,
+        bounds,
+        id,
+        role,
+    )?;
+    let horizontal_extent = scaled_model_list_horizontal_extent(f.dpi);
+    // SAFETY: `list` is a valid `LISTBOX`; setting horizontal extent enables scrolling for long rows.
+    unsafe {
+        SendMessageW(
+            list,
+            LB_SETHORIZONTALEXTENT,
+            Some(WPARAM(horizontal_extent)),
+            None,
+        );
+    }
+    Ok(list)
+}
+
+fn build_ep_row(f: &mut ControlFactory) -> Result<(HWND, HWND), UiError> {
     let lbl_ep = f.label(
         "Execution Provider (INT8 runs on CPU; DirectML/CUDA accelerate FP32/FP16):",
-        [36, 56, 460, 24],
+        [36, 48, 460, 20],
         0,
     )?;
     let ep_combo = f.child(
@@ -1548,7 +2257,7 @@ fn build_models_tab(
         "",
         WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(u32::try_from(CBS_DROPDOWNLIST).unwrap_or(3)),
         WINDOW_EX_STYLE(0),
-        [504, 52, 200, 160],
+        [504, 44, 200, 160],
         IDC_EP_COMBO,
     )?;
     for label in ["Auto (DirectML + CPU)", "DirectML", "CUDA (Opt-in)", "CPU"] {
@@ -1563,66 +2272,101 @@ fn build_models_tab(
             );
         }
     }
+    Ok((lbl_ep, ep_combo))
+}
 
-    let vad_status = f.label(
-        "Auto-Listen VAD: Silero VAD v6.3 (MIT · 1.2 MB · CPU)",
-        [36, 88, 668, 22],
-        IDC_VAD_STATUS,
+fn build_models_tab(
+    f: &mut ControlFactory,
+    state: &SettingsFormState,
+) -> Result<ModelsTabHandles, UiError> {
+    use ControlLayoutRole::{
+        AvailableList, BelowAvailableList, BetweenLists, InstalledList, ModelsAttributions,
+    };
+
+    let (lbl_ep, ep_combo) = build_ep_row(f)?;
+
+    let vad_row = state.vad_row_view();
+    let vad_status = f.label(&vad_row.full_text, [36, 76, 586, 20], IDC_VAD_STATUS)?;
+    let vad_retry_btn = f.push_button(
+        "Retry",
+        [630, 73, 74, 24],
+        IDC_VAD_RETRY,
+        ControlLayoutRole::Static,
     )?;
-    let lbl_catalog = f.label(
-        "Pinned Model Catalog (Explicit User Download or Offline Folder Import Only):",
-        [36, 118, 668, 22],
+
+    let lbl_installed = f.label(
+        "Installed Models (Set Active for ASR \u{00b7} Add-ons are Auto-used):",
+        [36, 103, 668, 18],
         0,
     )?;
-    let model_list = f.child(
-        w!("LISTBOX"),
-        "",
-        WS_TABSTOP
-            | WS_BORDER
-            | WS_VSCROLL
-            | WS_HSCROLL
-            | WINDOW_STYLE(u32::try_from(LBS_NOTIFY).unwrap_or(1)),
-        WS_EX_CLIENTEDGE,
-        [36, 144, 668, 224],
-        IDC_MODEL_LIST,
+    let installed_model_list = create_model_listbox(
+        f,
+        [36, 123, 668, INSTALLED_LIST_LOGICAL_HEIGHT],
+        IDC_INSTALLED_MODEL_LIST,
+        InstalledList,
     )?;
-    // SAFETY: `model_list` is a valid `LISTBOX`; setting horizontal extent enables scrolling for long rows.
-    unsafe {
-        SendMessageW(
-            model_list,
-            LB_SETHORIZONTALEXTENT,
-            Some(WPARAM(MODEL_LIST_HORIZONTAL_EXTENT_PX)),
-            None,
-        );
-    }
 
-    let set_active_btn = f.button("Set Active", [36, 378, 92, 28], IDC_MODEL_SET_ACTIVE, push)?;
-    let download_btn = f.button("Download", [136, 378, 92, 28], IDC_MODEL_DOWNLOAD, push)?;
-    let cancel_btn = f.button("Cancel", [236, 378, 82, 28], IDC_MODEL_CANCEL, push)?;
-    let delete_btn = f.button("Delete", [326, 378, 82, 28], IDC_MODEL_DELETE, push)?;
-    let import_btn = f.button(
+    let set_active_btn = f.push_button(
+        "Set Active",
+        [36, 225, 96, 26],
+        IDC_MODEL_SET_ACTIVE,
+        BetweenLists,
+    )?;
+    let delete_btn = f.push_button("Delete", [140, 225, 84, 26], IDC_MODEL_DELETE, BetweenLists)?;
+    let import_btn = f.push_button(
         "Import Offline Folder...",
-        [424, 378, 166, 28],
+        [416, 225, 174, 26],
         IDC_IMPORT_OFFLINE,
-        push,
+        BetweenLists,
     )?;
-    let rebuild_btn = f.button(
+    let rebuild_btn = f.push_button(
         "Rebuild Cache",
-        [598, 378, 106, 28],
+        [598, 225, 106, 26],
         IDC_REBUILD_CACHE,
-        push,
+        BetweenLists,
     )?;
 
-    let download_progress = f.progress([36, 418, 300, 20], IDC_DOWNLOAD_PROGRESS)?;
-    let download_status = f.label(
-        IDLE_DOWNLOAD_STATUS,
-        [346, 414, 358, 34],
-        IDC_DOWNLOAD_STATUS,
+    let lbl_available = f.label_with_role(
+        "Available Models Catalog (Explicit User Download Only):",
+        [36, 259, 668, 18],
+        0,
+        BetweenLists,
     )?;
-    let attributions_label = f.label(
+    let available_model_list = create_model_listbox(
+        f,
+        [36, 279, 668, AVAILABLE_LIST_LOGICAL_HEIGHT],
+        IDC_AVAILABLE_MODEL_LIST,
+        AvailableList,
+    )?;
+
+    let download_btn = f.push_button(
+        "Download",
+        [36, 403, 96, 26],
+        IDC_MODEL_DOWNLOAD,
+        BelowAvailableList,
+    )?;
+    let cancel_btn = f.push_button(
+        "Cancel",
+        [140, 403, 84, 26],
+        IDC_MODEL_CANCEL,
+        BelowAvailableList,
+    )?;
+    let download_progress = f.progress_with_role(
+        [236, 407, 468, 18],
+        IDC_DOWNLOAD_PROGRESS,
+        BelowAvailableList,
+    )?;
+    let download_status = f.label_with_role(
+        IDLE_DOWNLOAD_STATUS,
+        [36, 435, 668, 30],
+        IDC_DOWNLOAD_STATUS,
+        BelowAvailableList,
+    )?;
+    let attributions_label = f.label_with_role(
         &format!("License Attributions: {}", state.attributions_summary()),
-        [36, 454, 668, 84],
+        [36, 469, 668, ATTRIBUTIONS_LOGICAL_HEIGHT],
         IDC_ATTRIBUTIONS_LABEL,
+        ModelsAttributions,
     )?;
 
     Ok(ModelsTabHandles {
@@ -1630,21 +2374,26 @@ fn build_models_tab(
             lbl_ep,
             ep_combo,
             vad_status,
-            lbl_catalog,
-            model_list,
+            vad_retry_btn,
+            lbl_installed,
+            installed_model_list,
             set_active_btn,
-            download_btn,
-            cancel_btn,
             delete_btn,
             import_btn,
             rebuild_btn,
+            lbl_available,
+            available_model_list,
+            download_btn,
+            cancel_btn,
             download_progress,
             download_status,
             attributions_label,
         ],
         ep_combo,
         vad_status,
-        model_list,
+        vad_retry_btn,
+        installed_model_list,
+        available_model_list,
         set_active_btn,
         download_btn,
         cancel_btn,
@@ -1668,44 +2417,44 @@ struct AudioTabHandles {
     font_value_label: HWND,
 }
 
-fn build_audio_tab(f: &ControlFactory) -> Result<AudioTabHandles, UiError> {
+fn build_audio_tab(f: &mut ControlFactory) -> Result<AudioTabHandles, UiError> {
     let check = u32::try_from(BS_AUTOCHECKBOX).unwrap_or(3);
-    let lbl_capture = f.label("Live Dual-Source WASAPI Capture", [36, 56, 320, 22], 0)?;
+    let lbl_capture = f.label("Live Dual-Source WASAPI Capture", [36, 48, 320, 20], 0)?;
     let recovery_status = f.label(
         "Hot-plug & Sleep/Wake Recovery Active",
-        [380, 56, 324, 22],
+        [380, 48, 324, 20],
         IDC_AUDIO_RECOVERY_STATUS,
     )?;
     let me_label = f.label(
         "Microphone (Me) — -60 dBFS",
-        [36, 90, 668, 22],
+        [36, 78, 668, 20],
         IDC_ME_LEVEL_LABEL,
     )?;
-    let me_bar = f.progress([36, 116, 668, 20], IDC_ME_LEVEL_BAR)?;
+    let me_bar = f.progress([36, 102, 668, 18], IDC_ME_LEVEL_BAR)?;
     let remote_label = f.label(
         "System Playback (Remote) [Loopback] — -60 dBFS",
-        [36, 150, 668, 22],
+        [36, 132, 668, 20],
         IDC_REMOTE_LEVEL_LABEL,
     )?;
-    let remote_bar = f.progress([36, 176, 668, 20], IDC_REMOTE_LEVEL_BAR)?;
+    let remote_bar = f.progress([36, 156, 668, 18], IDC_REMOTE_LEVEL_BAR)?;
 
-    let lbl_remote = f.label("Remote Multi-Speaker Handling", [36, 224, 400, 22], 0)?;
+    let lbl_remote = f.label("Remote Multi-Speaker Handling", [36, 196, 400, 20], 0)?;
     let enable_diarization = f.button(
         "Enable remote speaker diarization (Remote 1 / Remote 2, CPU 0 MB VRAM)",
-        [36, 254, 668, 24],
+        [36, 222, 668, 22],
         IDC_ENABLE_DIARIZATION,
         check,
     )?;
     let enable_overlap = f.button(
         "Enable on-demand 2-speaker overlap separation (Conv-TasNet; degrades to [Overlap])",
-        [36, 286, 668, 24],
+        [36, 250, 668, 22],
         IDC_ENABLE_OVERLAP,
         check,
     )?;
 
     let lbl_overlay = f.label(
         "Floating Subtitle Overlay — Font Size (14-32 pt, HiDPI + CJK fallback):",
-        [36, 344, 540, 22],
+        [36, 298, 540, 20],
         0,
     )?;
     let font_slider = f.child(
@@ -1713,7 +2462,7 @@ fn build_audio_tab(f: &ControlFactory) -> Result<AudioTabHandles, UiError> {
         "",
         WS_TABSTOP,
         WINDOW_EX_STYLE(0),
-        [36, 374, 560, 34],
+        [36, 324, 560, 34],
         IDC_FONT_SLIDER,
     )?;
     let font_range = (isize::from(MAX_SUBTITLE_FONT_SIZE.cast_signed()) << 16)
@@ -1727,7 +2476,7 @@ fn build_audio_tab(f: &ControlFactory) -> Result<AudioTabHandles, UiError> {
             Some(LPARAM(font_range)),
         );
     }
-    let font_value_label = f.label("18 pt", [612, 380, 90, 24], IDC_FONT_VALUE_LABEL)?;
+    let font_value_label = f.label("18 pt", [612, 330, 90, 22], IDC_FONT_VALUE_LABEL)?;
 
     Ok(AudioTabHandles {
         all: vec![
@@ -1767,6 +2516,7 @@ fn switch_visible_tab(controls: &SettingsControls, tab: SettingsTab) {
     show_tab(&controls.general_controls, tab == SettingsTab::General);
     show_tab(&controls.models_controls, tab == SettingsTab::Models);
     show_tab(&controls.audio_controls, tab == SettingsTab::AudioSubtitles);
+    enforce_tab_z_order(controls.tab);
 }
 
 fn sync_controls_from_state(ctx_rc: &Rc<RefCell<SettingsWindowContext>>) {
@@ -1975,46 +2725,107 @@ fn show_general_dialog_error(ctx_rc: &Rc<RefCell<SettingsWindowContext>>, messag
     }
 }
 
-fn refresh_models_list_and_selection(ctx_rc: &Rc<RefCell<SettingsWindowContext>>) {
-    let snapshot = {
-        let Ok(ctx) = ctx_rc.try_borrow() else {
-            return;
-        };
-        let rows = ctx.state.catalog_rows();
-        let vad_state = rows
-            .iter()
-            .find(|row| row.id == SILERO_VAD_PROFILE_ID)
-            .map_or_else(|| "Not installed".to_owned(), CatalogRowView::status_tag);
-        let list_lines: Vec<String> = rows.iter().map(CatalogRowView::format_list_line).collect();
-        let sel = ctx
-            .state
-            .selected_catalog_index
-            .min(list_lines.len().saturating_sub(1));
-        (Rc::clone(&ctx.controls), vad_state, list_lines, sel)
-    };
-
-    let (controls, vad_state, list_lines, sel) = snapshot;
-    set_window_text(
-        controls.vad_status,
-        &format!("Auto-Listen VAD · Silero VAD v6.3 (MIT · 1.2 MB · CPU) — {vad_state}"),
-    );
-
-    // SAFETY: `model_list` is a valid `LISTBOX` control; no `RefCell` borrow is held.
+fn populate_model_listbox(
+    list: HWND,
+    lines: &[String],
+    selected_index: Option<usize>,
+    empty_placeholder: &str,
+) {
+    // SAFETY: `list` is a valid Win32 `LISTBOX` child control; no `RefCell` borrow is held.
+    // Wrapping bulk updates in `WM_SETREDRAW(0..1)` followed by `RedrawWindow` prevents flicker,
+    // preserves the user's vertical scroll offset (`LB_GETTOPINDEX`/`LB_SETTOPINDEX`), and
+    // guarantees immediate painting with zero blank regions.
     unsafe {
-        SendMessageW(controls.model_list, LB_RESETCONTENT, None, None);
-        for line in &list_lines {
-            let wide = to_wide_null(line);
+        let prev_top_index = SendMessageW(list, LB_GETTOPINDEX, None, None).0;
+        SendMessageW(list, WM_SETREDRAW, Some(WPARAM(0)), None);
+        SendMessageW(list, LB_RESETCONTENT, None, None);
+        if lines.is_empty() {
+            let wide = to_wide_null(empty_placeholder);
             SendMessageW(
-                controls.model_list,
+                list,
                 LB_ADDSTRING,
                 None,
                 Some(LPARAM(wide.as_ptr() as isize)),
             );
+            SendMessageW(list, LB_SETCURSEL, Some(WPARAM(usize::MAX)), None);
+        } else {
+            for line in lines {
+                let wide = to_wide_null(line);
+                SendMessageW(
+                    list,
+                    LB_ADDSTRING,
+                    None,
+                    Some(LPARAM(wide.as_ptr() as isize)),
+                );
+            }
+            let sel = selected_index.unwrap_or(usize::MAX);
+            SendMessageW(list, LB_SETCURSEL, Some(WPARAM(sel)), None);
+            if let Ok(top) = usize::try_from(prev_top_index)
+                && top > 0
+            {
+                let clamped_top = top.min(lines.len().saturating_sub(1));
+                SendMessageW(list, LB_SETTOPINDEX, Some(WPARAM(clamped_top)), None);
+            }
         }
-        SendMessageW(controls.model_list, LB_SETCURSEL, Some(WPARAM(sel)), None);
+        SendMessageW(list, WM_SETREDRAW, Some(WPARAM(1)), None);
+        let _ = RedrawWindow(
+            Some(list),
+            None,
+            None,
+            RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_UPDATENOW,
+        );
+    }
+}
+
+fn refresh_model_lists(
+    ctx_rc: &Rc<RefCell<SettingsWindowContext>>,
+    refresh_installed: bool,
+    refresh_available: bool,
+) {
+    let snapshot = {
+        let Ok(ctx) = ctx_rc.try_borrow() else {
+            return;
+        };
+        let installed = refresh_installed.then(|| {
+            let rows = ctx.state.installed_model_rows();
+            let lines: Vec<String> = rows.iter().map(CatalogRowView::format_list_line).collect();
+            let sel =
+                resolve_selection_index(&rows, ctx.state.selected_installed_profile_id.as_deref());
+            (lines, sel)
+        });
+        let available = refresh_available.then(|| {
+            let rows = ctx.state.available_model_rows();
+            let lines: Vec<String> = rows.iter().map(CatalogRowView::format_list_line).collect();
+            let sel =
+                resolve_selection_index(&rows, ctx.state.selected_available_profile_id.as_deref());
+            (lines, sel)
+        });
+        (Rc::clone(&ctx.controls), installed, available)
+    };
+
+    let (controls, installed, available) = snapshot;
+    if let Some((lines, sel)) = installed {
+        populate_model_listbox(
+            controls.installed_model_list,
+            &lines,
+            sel,
+            EMPTY_INSTALLED_MODELS_PLACEHOLDER,
+        );
+    }
+    if let Some((lines, sel)) = available {
+        populate_model_listbox(
+            controls.available_model_list,
+            &lines,
+            sel,
+            EMPTY_AVAILABLE_MODELS_PLACEHOLDER,
+        );
     }
 
     refresh_models_selection_ui(ctx_rc);
+}
+
+fn refresh_models_list_and_selection(ctx_rc: &Rc<RefCell<SettingsWindowContext>>) {
+    refresh_model_lists(ctx_rc, true, true);
 }
 
 fn set_button_enabled_preserving_focus(ctrl: HWND, enabled: bool, fallback: HWND) {
@@ -2038,28 +2849,36 @@ fn refresh_models_selection_ui(ctx_rc: &Rc<RefCell<SettingsWindowContext>>) {
     };
 
     let (controls, view) = snapshot;
+    set_window_text(controls.vad_status, &view.vad_row.full_text);
+    // SAFETY: Invalidate `vad_status` so `WM_CTLCOLORSTATIC` repaints crimson/normal text cleanly.
+    let _ = unsafe { InvalidateRect(Some(controls.vad_status), None, true) };
     set_window_text(controls.model_download_btn, view.download_button.label());
     set_window_text(controls.download_status, &view.status_text);
 
     set_button_enabled_preserving_focus(
+        controls.vad_retry_btn,
+        view.vad_row.can_retry,
+        controls.tab,
+    );
+    set_button_enabled_preserving_focus(
         controls.model_set_active_btn,
         view.can_set_active,
-        controls.model_list,
-    );
-    set_button_enabled_preserving_focus(
-        controls.model_download_btn,
-        view.download_button.is_enabled(),
-        controls.model_list,
-    );
-    set_button_enabled_preserving_focus(
-        controls.model_cancel_btn,
-        view.can_cancel,
-        controls.model_list,
+        controls.installed_model_list,
     );
     set_button_enabled_preserving_focus(
         controls.model_delete_btn,
         view.can_delete,
-        controls.model_list,
+        controls.installed_model_list,
+    );
+    set_button_enabled_preserving_focus(
+        controls.model_download_btn,
+        view.download_button.is_enabled(),
+        controls.available_model_list,
+    );
+    set_button_enabled_preserving_focus(
+        controls.model_cancel_btn,
+        view.can_cancel,
+        controls.available_model_list,
     );
 
     // SAFETY: `download_progress` is a valid `PROGRESS_CLASSW` child control; no `RefCell` borrow held.
@@ -2123,12 +2942,6 @@ fn emit_settings_event(tx: &Sender<UiEvent>, event: UiEvent) {
     if let Err(err) = tx.try_send(event) {
         warn!(error = %err, "dropping Settings UI event because event channel is full or closed");
     }
-}
-
-fn selected_profile_id(state: &SettingsFormState) -> Option<&'static str> {
-    default_catalog()
-        .get(state.selected_catalog_index)
-        .map(|spec| spec.id)
 }
 
 fn read_checkbox_checked(ctrl: HWND) -> bool {
@@ -2235,6 +3048,39 @@ fn handle_general_or_audio_command(
     true
 }
 
+fn handle_model_list_selchange(
+    list: HWND,
+    is_installed_list: bool,
+    ctx_rc: &Rc<RefCell<SettingsWindowContext>>,
+) {
+    // SAFETY: `list` is a valid `LISTBOX`; no `RefCell` borrow held.
+    let idx = unsafe { SendMessageW(list, LB_GETCURSEL, None, None) }.0;
+    let is_empty = ctx_rc.try_borrow_mut().is_ok_and(|mut ctx| {
+        let rows = ctx.state.non_vad_model_rows(is_installed_list);
+        let selected_slot = if is_installed_list {
+            &mut ctx.state.selected_installed_profile_id
+        } else {
+            &mut ctx.state.selected_available_profile_id
+        };
+        if rows.is_empty() {
+            *selected_slot = None;
+            true
+        } else {
+            if let Ok(u) = usize::try_from(idx) {
+                *selected_slot = rows.get(u).map(|row| row.id.to_owned());
+            }
+            false
+        }
+    });
+    if is_empty {
+        // SAFETY: Clear visual selection highlight on the empty-state placeholder row.
+        unsafe {
+            SendMessageW(list, LB_SETCURSEL, Some(WPARAM(usize::MAX)), None);
+        }
+    }
+    refresh_models_selection_ui(ctx_rc);
+}
+
 fn handle_models_command(
     hwnd: HWND,
     cmd_id: isize,
@@ -2256,16 +3102,22 @@ fn handle_models_command(
                 };
             }
         }
-        (IDC_MODEL_LIST, code) if code == LBN_SELCHANGE => {
-            // SAFETY: `model_list` is a valid `LISTBOX`; no `RefCell` borrow held.
-            let idx = unsafe { SendMessageW(controls.model_list, LB_GETCURSEL, None, None) }.0;
-            if let Ok(u) = usize::try_from(idx) {
-                if let Ok(mut ctx) = ctx_rc.try_borrow_mut() {
-                    ctx.state.selected_catalog_index = u;
-                }
-                // Only update buttons and status — never rebuild the listbox on selection change.
-                refresh_models_selection_ui(ctx_rc);
+        (IDC_VAD_RETRY, code) if code == BN_CLICKED => {
+            let can_retry = ctx_rc
+                .try_borrow()
+                .is_ok_and(|ctx| ctx.state.vad_row_view().can_retry);
+            if can_retry {
+                emit_settings_event(
+                    event_tx,
+                    UiEvent::DownloadModel(SILERO_VAD_PROFILE_ID.to_owned()),
+                );
             }
+        }
+        (IDC_INSTALLED_MODEL_LIST, code) if code == LBN_SELCHANGE => {
+            handle_model_list_selchange(controls.installed_model_list, true, ctx_rc);
+        }
+        (IDC_AVAILABLE_MODEL_LIST, code) if code == LBN_SELCHANGE => {
+            handle_model_list_selchange(controls.available_model_list, false, ctx_rc);
         }
         (IDC_MODEL_SET_ACTIVE, code) if code == BN_CLICKED => {
             let selected = ctx_rc
@@ -2277,19 +3129,22 @@ fn handle_models_command(
             }
         }
         (IDC_MODEL_DOWNLOAD, code) if code == BN_CLICKED => {
-            let selected = ctx_rc
-                .try_borrow()
-                .ok()
-                .and_then(|ctx| selected_profile_id(&ctx.state));
+            let selected = ctx_rc.try_borrow().ok().and_then(|ctx| {
+                ctx.state.selected_available_row().and_then(|row| {
+                    (!matches!(row.status, ModelInstallStatus::Downloading { .. }))
+                        .then_some(row.id)
+                })
+            });
             if let Some(id) = selected {
                 emit_settings_event(event_tx, UiEvent::DownloadModel(id.to_owned()));
             }
         }
         (IDC_MODEL_CANCEL, code) if code == BN_CLICKED => {
-            let selected = ctx_rc
-                .try_borrow()
-                .ok()
-                .and_then(|ctx| selected_profile_id(&ctx.state));
+            let selected = ctx_rc.try_borrow().ok().and_then(|ctx| {
+                ctx.state.selected_available_row().and_then(|row| {
+                    matches!(row.status, ModelInstallStatus::Downloading { .. }).then_some(row.id)
+                })
+            });
             if let Some(id) = selected {
                 emit_settings_event(event_tx, UiEvent::CancelDownload(id.to_owned()));
             }
@@ -2298,7 +3153,7 @@ fn handle_models_command(
             let selected = ctx_rc
                 .try_borrow()
                 .ok()
-                .and_then(|ctx| selected_profile_id(&ctx.state));
+                .and_then(|ctx| ctx.state.selected_installed_row().map(|row| row.id));
             if let Some(id) = selected {
                 emit_settings_event(event_tx, UiEvent::DeleteModel(id.to_owned()));
             }
@@ -2389,6 +3244,193 @@ fn register_settings_class(hinstance: HINSTANCE) -> Result<(), UiError> {
     )
 }
 
+fn handle_dpi_changed(
+    hwnd: HWND,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    ctx_rc: &Rc<RefCell<SettingsWindowContext>>,
+) {
+    let low_word = u32::try_from(wparam.0 & 0xFFFF).unwrap_or(0);
+    let new_dpi = if low_word > 0 {
+        effective_dpi(low_word)
+    } else {
+        window_dpi(hwnd)
+    };
+    let nc_dpi = window_dpi(hwnd);
+
+    let suggested_ptr = lparam.0 as *const RECT;
+    let suggested_rect = if suggested_ptr.is_null() {
+        None
+    } else {
+        // SAFETY: `WM_DPICHANGED` passes a valid pointer to Windows' suggested `RECT` in `lparam`.
+        Some(unsafe { *suggested_ptr })
+    };
+    let work_area = suggested_rect
+        .as_ref()
+        .and_then(monitor_work_area_for_rect)
+        .or_else(|| monitor_work_area_for_window(hwnd));
+    let Ok((outer_w, outer_h)) =
+        compute_outer_size_for_client_and_nc_dpi_in_work_area(new_dpi, nc_dpi, work_area)
+    else {
+        return;
+    };
+
+    let (raw_x, raw_y) = if let Some(suggested) = suggested_rect {
+        (suggested.left, suggested.top)
+    } else {
+        let mut current = RECT::default();
+        // SAFETY: `hwnd` is a valid top-level window handle on this UI thread.
+        if unsafe { GetWindowRect(hwnd, &raw mut current) }.is_ok() {
+            (current.left, current.top)
+        } else {
+            centered_window_origin_in_work_area(outer_w, outer_h, work_area)
+        }
+    };
+    let (anchor_x, anchor_y) = match work_area {
+        Some(wa) => clamp_origin_to_work_area(raw_x, raw_y, outer_w, outer_h, wa),
+        None => (raw_x, raw_y),
+    };
+
+    let controls = {
+        let Ok(mut ctx) = ctx_rc.try_borrow_mut() else {
+            return;
+        };
+        ctx.outer_size = (outer_w, outer_h);
+        Rc::clone(&ctx.controls)
+    };
+
+    // SAFETY: `hwnd` is a valid top-level window handle on the UI thread; no `RefCell` borrow held.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            anchor_x,
+            anchor_y,
+            outer_w,
+            outer_h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
+
+    // Create the new DPI-scaled font and apply it to every child control BEFORE replacing
+    // `ctx.font` so the previous `HFONT` is dropped only after no control references it.
+    let new_font = create_ui_font_for_dpi(new_dpi);
+    let new_font_handle = new_font.0;
+    if !new_font_handle.is_invalid() {
+        for placement in &controls.placements {
+            // SAFETY: Each `placement.hwnd` is a valid child HWND owned by `hwnd`;
+            // `new_font_handle` stays alive until moved into `ctx.font` immediately after.
+            unsafe {
+                SendMessageW(
+                    placement.hwnd,
+                    WM_SETFONT,
+                    Some(WPARAM(new_font_handle.0 as usize)),
+                    Some(LPARAM(0)),
+                );
+            }
+        }
+        if let Ok(mut ctx) = ctx_rc.try_borrow_mut() {
+            ctx.font = new_font;
+        }
+    }
+
+    // Refresh icons for the new monitor DPI if creation succeeds; send `WM_SETICON` before
+    // dropping the previous `OwnedIcon` handles.
+    if let Ok((new_big, new_small)) = create_settings_icons_for_dpi(new_dpi) {
+        apply_window_icons(hwnd, &new_big, &new_small);
+        if let Ok(mut ctx) = ctx_rc.try_borrow_mut() {
+            ctx.icon_big = new_big;
+            ctx.icon_small = new_small;
+        }
+    }
+
+    let (actual_client_w, actual_client_h) = actual_client_size(hwnd, new_dpi);
+    relayout_controls(&controls, actual_client_w, actual_client_h, new_dpi);
+
+    let scaled_extent = scaled_model_list_horizontal_extent(new_dpi);
+    // SAFETY: Both handles are valid `LISTBOX` child controls owned by `hwnd`.
+    unsafe {
+        SendMessageW(
+            controls.installed_model_list,
+            LB_SETHORIZONTALEXTENT,
+            Some(WPARAM(scaled_extent)),
+            None,
+        );
+        SendMessageW(
+            controls.available_model_list,
+            LB_SETHORIZONTALEXTENT,
+            Some(WPARAM(scaled_extent)),
+            None,
+        );
+    }
+
+    enforce_tab_z_order(controls.tab);
+    force_repaint_settings(hwnd);
+}
+
+fn handle_get_minmax_info(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    ctx_rc: &Rc<RefCell<SettingsWindowContext>>,
+) -> LRESULT {
+    let mmi_ptr = lparam.0 as *mut MINMAXINFO;
+    if mmi_ptr.is_null() {
+        // SAFETY: Delegate when `lparam` is null.
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    // SAFETY: Let `DefWindowProcW` populate default monitor track limits, then ensure
+    // `ptMaxTrackSize` allows the exact DPI-scaled Settings dimensions so `Save` and
+    // `Close` are never truncated on smaller displays.
+    let _ = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    if let Ok(ctx) = ctx_rc.try_borrow() {
+        let (outer_w, outer_h) = ctx.outer_size;
+        // SAFETY: `WM_GETMINMAXINFO` passes a valid writable `MINMAXINFO` pointer.
+        unsafe {
+            let mmi = &mut *mmi_ptr;
+            mmi.ptMaxTrackSize.x = mmi.ptMaxTrackSize.x.max(outer_w);
+            mmi.ptMaxTrackSize.y = mmi.ptMaxTrackSize.y.max(outer_h);
+        }
+    }
+    LRESULT(0)
+}
+
+fn handle_settings_notify(
+    hwnd: HWND,
+    lparam: LPARAM,
+    ctx_rc: &Rc<RefCell<SettingsWindowContext>>,
+) -> bool {
+    let hdr_ptr = lparam.0 as *const NMHDR;
+    if hdr_ptr.is_null() {
+        return false;
+    }
+    // SAFETY: `WM_NOTIFY` passes a valid pointer to an `NMHDR` struct in `lparam`.
+    let hdr = unsafe { *hdr_ptr };
+    let controls = ctx_rc.try_borrow().ok().map(|ctx| Rc::clone(&ctx.controls));
+    if let Some(controls) = controls
+        && hdr.hwndFrom == controls.tab
+        && hdr.code == TCN_SELCHANGE
+    {
+        // SAFETY: `controls.tab` is a valid `WC_TABCONTROLW`; no `RefCell` borrow held.
+        let idx = unsafe { SendMessageW(controls.tab, TCM_GETCURSEL, None, None) }.0;
+        let new_tab = SettingsTab::from_index(idx);
+        if let Ok(mut ctx) = ctx_rc.try_borrow_mut() {
+            ctx.state.active_tab = new_tab;
+        }
+        switch_visible_tab(&controls, new_tab);
+        refresh_validation_ui(ctx_rc);
+        match new_tab {
+            SettingsTab::Models => refresh_models_list_and_selection(ctx_rc),
+            SettingsTab::AudioSubtitles => refresh_audio_meters_from_ctx(ctx_rc),
+            SettingsTab::General => {}
+        }
+        force_repaint_settings(hwnd);
+        return true;
+    }
+    false
+}
+
 unsafe extern "system" fn settings_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -2412,29 +3454,14 @@ unsafe extern "system" fn settings_wnd_proc(
             let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
             LRESULT(0)
         }
+        WM_GETMINMAXINFO => handle_get_minmax_info(hwnd, msg, wparam, lparam, &ctx_rc),
+        WM_DPICHANGED => {
+            handle_dpi_changed(hwnd, wparam, lparam, &ctx_rc);
+            LRESULT(0)
+        }
         WM_NOTIFY => {
-            let hdr_ptr = lparam.0 as *const NMHDR;
-            if !hdr_ptr.is_null() {
-                // SAFETY: `WM_NOTIFY` passes a valid pointer to an `NMHDR` struct in `lparam`.
-                let hdr = unsafe { *hdr_ptr };
-                let controls = ctx_rc.try_borrow().ok().map(|ctx| Rc::clone(&ctx.controls));
-                if let Some(controls) = controls
-                    && hdr.hwndFrom == controls.tab
-                    && hdr.code == TCN_SELCHANGE
-                {
-                    // SAFETY: `controls.tab` is a valid `WC_TABCONTROLW`; no `RefCell` borrow held.
-                    let idx = unsafe { SendMessageW(controls.tab, TCM_GETCURSEL, None, None) }.0;
-                    let new_tab = SettingsTab::from_index(idx);
-                    if let Ok(mut ctx) = ctx_rc.try_borrow_mut() {
-                        ctx.state.active_tab = new_tab;
-                    }
-                    switch_visible_tab(&controls, new_tab);
-                    refresh_validation_ui(&ctx_rc);
-                    if new_tab == SettingsTab::AudioSubtitles {
-                        refresh_audio_meters_from_ctx(&ctx_rc);
-                    }
-                    return LRESULT(0);
-                }
+            if handle_settings_notify(hwnd, lparam, &ctx_rc) {
+                return LRESULT(0);
             }
             // SAFETY: Delegate unhandled notifications to `DefWindowProcW`.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -2473,11 +3500,21 @@ unsafe extern "system" fn settings_wnd_proc(
                 (
                     ctx.controls.error_banner,
                     ctx.controls.footer_status,
+                    ctx.controls.vad_status,
                     ctx.is_valid,
+                    ctx.state.is_vad_error(),
                     ctx.error_bg_brush.0,
                 )
             });
-            if let Some((error_banner, footer_status, is_valid, error_bg_brush)) = style_info {
+            if let Some((
+                error_banner,
+                footer_status,
+                vad_status,
+                is_valid,
+                vad_is_error,
+                error_bg_brush,
+            )) = style_info
+            {
                 if ctrl == error_banner {
                     // SAFETY: `hdc` is provided by Windows for `WM_CTLCOLORSTATIC`; crimson text
                     // `#b91c1c` (`0x001C1CB9`) on soft red `#fee2e2` (`0x00E2E2FE`).
@@ -2488,7 +3525,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                     return LRESULT(error_bg_brush.0 as isize);
                 }
-                if ctrl == footer_status && !is_valid {
+                if (ctrl == footer_status && !is_valid) || (ctrl == vad_status && vad_is_error) {
                     // SAFETY: `hdc` is provided by Windows for `WM_CTLCOLORSTATIC`; returning
                     // `GetSysColorBrush(COLOR_BTNFACE)` directly preserves the crimson text color
                     // instead of letting `DefWindowProcW` reset it to black.
@@ -2624,16 +3661,17 @@ mod tests {
     #[test]
     fn apply_config_preserves_selection_statuses_and_retry_state() {
         let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
-        form.selected_catalog_index = 3;
+        let failed_id = "sense-voice-cjk-en";
+        let installed_id = "streaming-bilingual-zh-en";
+        form.selected_available_profile_id = Some(failed_id.to_owned());
+        form.selected_installed_profile_id = Some(installed_id.to_owned());
         form.active_tab = SettingsTab::Models;
         form.model_statuses.insert(
-            default_catalog()[3].id.to_owned(),
+            failed_id.to_owned(),
             ModelInstallStatus::Error("SHA-256 digest mismatch".to_owned()),
         );
-        form.model_statuses.insert(
-            default_catalog()[1].id.to_owned(),
-            ModelInstallStatus::Installed,
-        );
+        form.model_statuses
+            .insert(installed_id.to_owned(), ModelInstallStatus::Installed);
         form.audio_levels.me_dbfs = -18.0;
 
         let updated = AppConfig {
@@ -2643,34 +3681,31 @@ mod tests {
         };
         form.apply_config(&updated);
 
-        assert_eq!(form.selected_catalog_index, 3);
+        assert_eq!(
+            form.selected_available_profile_id.as_deref(),
+            Some(failed_id)
+        );
+        assert_eq!(
+            form.selected_installed_profile_id.as_deref(),
+            Some(installed_id)
+        );
         assert_eq!(form.active_tab, SettingsTab::Models);
         assert_eq!(form.listening_mode, ListeningMode::AlwaysOn);
         assert_eq!(form.subtitle_font_size, 22);
         assert!((form.audio_levels.me_dbfs - (-18.0)).abs() < f32::EPSILON);
 
-        let failed_view = form.models_selection_view();
-        assert_eq!(failed_view.download_button, DownloadButtonState::Retry);
-        assert_eq!(failed_view.download_button.label(), "Retry");
-        assert!(failed_view.download_button.is_enabled());
-        assert!(!failed_view.can_cancel);
-        assert!(!failed_view.can_delete);
+        let view = form.models_selection_view();
+        assert_eq!(view.download_button, DownloadButtonState::Retry);
+        assert_eq!(view.download_button.label(), "Retry");
+        assert!(view.download_button.is_enabled());
+        assert!(!view.can_cancel);
+        assert!(view.can_delete);
+        assert!(!view.can_set_active);
         assert!(
-            failed_view.status_text.contains("SHA-256 digest mismatch"),
+            view.status_text.contains("SHA-256 digest mismatch"),
             "status text should surface failure reason: {}",
-            failed_view.status_text
+            view.status_text
         );
-
-        // Installed profile disables Download and enables Delete.
-        form.selected_catalog_index = 1;
-        let installed_view = form.models_selection_view();
-        assert_eq!(
-            installed_view.download_button,
-            DownloadButtonState::Disabled
-        );
-        assert_eq!(installed_view.download_button.label(), "Download");
-        assert!(!installed_view.download_button.is_enabled());
-        assert!(installed_view.can_delete);
     }
 
     #[test]
@@ -2723,17 +3758,146 @@ mod tests {
         assert_eq!(dbfs_to_meter_percent(f32::NAN), 0);
     }
 
-    fn catalog_index(profile_id: &str) -> usize {
-        default_catalog()
-            .iter()
-            .position(|spec| spec.id == profile_id)
-            .expect("profile exists in default catalog")
+    #[test]
+    fn silero_vad_never_appears_in_installed_or_available_lists_across_all_statuses() {
+        let statuses = [
+            ModelInstallStatus::NotInstalled,
+            ModelInstallStatus::Downloading {
+                bytes_downloaded: 600,
+                total_bytes: 1200,
+            },
+            ModelInstallStatus::Installed,
+            ModelInstallStatus::Error("offline".to_owned()),
+        ];
+
+        for status in statuses {
+            let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
+            form.model_statuses
+                .insert(SILERO_VAD_PROFILE_ID.to_owned(), status.clone());
+
+            let installed = form.installed_model_rows();
+            let available = form.available_model_rows();
+            assert!(
+                installed
+                    .iter()
+                    .all(|r| r.id != SILERO_VAD_PROFILE_ID && r.kind != ModelKind::Vad),
+                "Silero VAD must never appear in installed_model_rows for status {status:?}"
+            );
+            assert!(
+                available
+                    .iter()
+                    .all(|r| r.id != SILERO_VAD_PROFILE_ID && r.kind != ModelKind::Vad),
+                "Silero VAD must never appear in available_model_rows for status {status:?}"
+            );
+            assert_eq!(
+                installed.len() + available.len(),
+                default_catalog().len() - 1,
+                "both lists together must partition all 9 non-VAD catalog entries"
+            );
+        }
     }
 
     #[test]
-    fn active_asr_row_always_shows_active_and_real_install_status() {
-        let cases = [
-            (ModelInstallStatus::Installed, "[Active \u{00b7} Installed]"),
+    fn vad_row_view_reports_exact_labels_retry_and_error_flags() {
+        let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
+
+        // Not installed
+        let not_installed = form.vad_row_view();
+        assert_eq!(not_installed.status_label, "Not installed");
+        assert!(not_installed.full_text.ends_with("\u{2014} Not installed"));
+        assert!(not_installed.can_retry);
+        assert!(!not_installed.is_error);
+
+        // Downloading
+        form.model_statuses.insert(
+            SILERO_VAD_PROFILE_ID.to_owned(),
+            ModelInstallStatus::Downloading {
+                bytes_downloaded: 60,
+                total_bytes: 100,
+            },
+        );
+        let downloading = form.vad_row_view();
+        assert_eq!(downloading.status_label, "Downloading (60%)");
+        assert!(
+            downloading
+                .full_text
+                .ends_with("\u{2014} Downloading (60%)")
+        );
+        assert!(!downloading.can_retry);
+        assert!(!downloading.is_error);
+
+        // Installed
+        form.model_statuses.insert(
+            SILERO_VAD_PROFILE_ID.to_owned(),
+            ModelInstallStatus::Installed,
+        );
+        let ready = form.vad_row_view();
+        assert_eq!(ready.status_label, "Ready");
+        assert!(ready.full_text.ends_with("\u{2014} Ready"));
+        assert!(!ready.can_retry);
+        assert!(!ready.is_error);
+
+        // Error
+        form.model_statuses.insert(
+            SILERO_VAD_PROFILE_ID.to_owned(),
+            ModelInstallStatus::Error("TLS handshake failed".to_owned()),
+        );
+        let errored = form.vad_row_view();
+        assert_eq!(errored.status_label, "Error: TLS handshake failed");
+        assert!(
+            errored
+                .full_text
+                .ends_with("\u{2014} Error: TLS handshake failed")
+        );
+        assert!(errored.can_retry);
+        assert!(errored.is_error);
+    }
+
+    #[test]
+    fn two_list_partitioning_preserves_active_asr_and_addon_badges() {
+        let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
+        let active_asr_id = form.active_model_profile.clone();
+
+        // Install a non-active ASR and both optional add-ons, leaving the active ASR uninstalled.
+        form.model_statuses.insert(
+            "parakeet-tdt-0.6b-v3-int8".to_owned(),
+            ModelInstallStatus::Installed,
+        );
+        form.model_statuses.insert(
+            "remote-diarization-pack".to_owned(),
+            ModelInstallStatus::Installed,
+        );
+        form.model_statuses.insert(
+            "overlap-convtasnet".to_owned(),
+            ModelInstallStatus::Installed,
+        );
+        form.model_statuses.insert(
+            SILERO_VAD_PROFILE_ID.to_owned(),
+            ModelInstallStatus::Installed,
+        );
+
+        let installed = form.installed_model_rows();
+        assert_eq!(installed.len(), 3);
+        let parakeet = installed
+            .iter()
+            .find(|r| r.id == "parakeet-tdt-0.6b-v3-int8")
+            .expect("parakeet in installed list");
+        assert!(parakeet.format_list_line().ends_with("[Installed]"));
+        for addon_id in ["remote-diarization-pack", "overlap-convtasnet"] {
+            let addon = installed
+                .iter()
+                .find(|r| r.id == addon_id)
+                .expect("installed add-on in installed list");
+            assert!(
+                addon
+                    .format_list_line()
+                    .ends_with("[Installed \u{00b7} Auto-used]"),
+                "expected installed add-on '{addon_id}' to show Installed · Auto-used"
+            );
+        }
+
+        // Uninstalled active ASR appears in Available Models Catalog with Active status badges.
+        let active_cases = [
             (
                 ModelInstallStatus::NotInstalled,
                 "[Active \u{00b7} Not installed]",
@@ -2750,140 +3914,184 @@ mod tests {
                 "[Active \u{00b7} Error: TLS handshake failed]",
             ),
         ];
-
-        for (status, expected_tag) in cases {
-            let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
-            form.model_statuses
-                .insert(form.active_model_profile.clone(), status);
-            let rows = form.catalog_rows();
-            let active_row = rows
+        for (status, expected_tag) in active_cases {
+            form.model_statuses.insert(active_asr_id.clone(), status);
+            let available = form.available_model_rows();
+            assert_eq!(available.len(), 6);
+            let active_row = available
                 .iter()
-                .find(|row| row.is_active)
-                .expect("default catalog includes active ASR profile");
-            let line = active_row.format_list_line();
+                .find(|r| r.id == active_asr_id)
+                .expect("uninstalled active ASR appears in Available Models Catalog");
             assert!(
-                line.ends_with(expected_tag),
-                "expected active row line to end with '{expected_tag}', got '{line}'"
+                active_row.format_list_line().ends_with(expected_tag),
+                "expected active available row to end with '{expected_tag}', got '{}'",
+                active_row.format_list_line()
             );
         }
+
+        // Installing the active ASR moves it into Installed Models with [Active · Installed].
+        form.model_statuses
+            .insert(active_asr_id.clone(), ModelInstallStatus::Installed);
+        let installed = form.installed_model_rows();
+        let active_row = installed
+            .iter()
+            .find(|r| r.id == active_asr_id)
+            .expect("installed active ASR appears in Installed Models");
+        assert!(
+            active_row
+                .format_list_line()
+                .ends_with("[Active \u{00b7} Installed]")
+        );
+        assert!(
+            form.available_model_rows()
+                .iter()
+                .all(|r| r.id != active_asr_id)
+        );
     }
 
     #[test]
-    fn installed_non_asr_rows_display_auto_used_badge() {
+    fn selection_stays_pinned_by_profile_id_across_progress_and_list_moves() {
         let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
-        let non_asr_ids = [
-            "silero-vad-v6.3",
-            "remote-diarization-pack",
-            "overlap-convtasnet",
-        ];
-        for id in non_asr_ids {
-            form.model_statuses
-                .insert(id.to_owned(), ModelInstallStatus::Installed);
-        }
+        // Select the 3rd available model (`sense-voice-cjk-en`).
+        form.select_available_index(2);
+        assert_eq!(
+            form.selected_available_row().map(|r| r.id),
+            Some("sense-voice-cjk-en")
+        );
 
-        let rows = form.catalog_rows();
-        for id in non_asr_ids {
-            let row = rows
-                .iter()
-                .find(|r| r.id == id)
-                .expect("non-ASR entry exists in catalog");
-            assert_ne!(row.kind, ModelKind::Asr);
-            let line = row.format_list_line();
-            assert!(
-                line.ends_with("[Installed \u{00b7} Auto-used]"),
-                "expected installed non-ASR row '{id}' to end with '[Installed · Auto-used]', got '{line}'"
-            );
-        }
+        // Background download progress on an earlier model (`streaming-en`) and Silero VAD
+        // must not change the selected profile.
+        assert!(form.set_download_progress("streaming-en", 30, 100));
+        assert!(form.set_download_progress(SILERO_VAD_PROFILE_ID, 50, 100));
+        form.reconcile_model_selections();
+        assert_eq!(
+            form.selected_available_row().map(|r| r.id),
+            Some("sense-voice-cjk-en")
+        );
 
-        // Non-installed states on non-ASR entries must keep their regular status label.
+        // When `streaming-en` finishes installing and shifts out of Available, selection
+        // stays pinned to `sense-voice-cjk-en` even though its index decreased.
+        form.model_statuses
+            .insert("streaming-en".to_owned(), ModelInstallStatus::Installed);
+        form.reconcile_model_selections();
+        assert_eq!(
+            form.selected_available_row().map(|r| r.id),
+            Some("sense-voice-cjk-en")
+        );
+        assert_eq!(
+            form.selected_installed_row().map(|r| r.id),
+            Some("streaming-en")
+        );
+    }
+
+    #[test]
+    fn models_selection_view_button_matrix_and_status_priority() {
+        let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
+        let active_asr_id = form.active_model_profile.clone();
+
+        // Initially: Installed is empty, Available has all 9 non-VAD models, VAD is NotInstalled.
+        let initial = form.models_selection_view();
+        assert!(initial.vad_row.can_retry);
+        assert!(!initial.can_set_active);
+        assert!(!initial.can_delete);
+        assert_eq!(initial.download_button, DownloadButtonState::Download);
+        assert!(!initial.can_cancel);
+        assert_eq!(initial.progress_pct, 0);
+        assert_eq!(initial.status_text, IDLE_DOWNLOAD_STATUS);
+
+        // VAD error surfaces in status_text when no download or selected available error exists.
         form.model_statuses.insert(
-            "silero-vad-v6.3".to_owned(),
-            ModelInstallStatus::NotInstalled,
+            SILERO_VAD_PROFILE_ID.to_owned(),
+            ModelInstallStatus::Error("proxy refused".to_owned()),
+        );
+        let vad_err = form.models_selection_view();
+        assert!(vad_err.vad_row.can_retry);
+        assert!(vad_err.vad_row.is_error);
+        assert!(vad_err.status_text.contains("proxy refused"));
+
+        // Selected available error takes precedence over VAD error.
+        form.model_statuses.insert(
+            active_asr_id.clone(),
+            ModelInstallStatus::Error("HTTP 503".to_owned()),
+        );
+        let avail_err = form.models_selection_view();
+        assert_eq!(avail_err.download_button, DownloadButtonState::Retry);
+        assert!(avail_err.status_text.contains("HTTP 503"));
+
+        // Active download on VAD takes precedence over selected available error.
+        form.model_statuses.insert(
+            SILERO_VAD_PROFILE_ID.to_owned(),
+            ModelInstallStatus::Downloading {
+                bytes_downloaded: 70,
+                total_bytes: 100,
+            },
+        );
+        let vad_dl = form.models_selection_view();
+        assert!(!vad_dl.vad_row.can_retry);
+        assert_eq!(vad_dl.progress_pct, 70);
+        assert!(vad_dl.status_text.contains("Silero VAD v6.3"));
+        assert!(vad_dl.status_text.contains("70%"));
+
+        // Selected available downloading takes precedence over other active downloads and enables Cancel.
+        form.model_statuses.insert(
+            active_asr_id.clone(),
+            ModelInstallStatus::Downloading {
+                bytes_downloaded: 25,
+                total_bytes: 100,
+            },
+        );
+        let sel_dl = form.models_selection_view();
+        assert_eq!(sel_dl.download_button, DownloadButtonState::Disabled);
+        assert!(sel_dl.can_cancel);
+        assert_eq!(sel_dl.progress_pct, 25);
+        assert!(sel_dl.status_text.contains("25%"));
+
+        // Installed list button matrix: active ASR, add-on, non-active ASR.
+        form.model_statuses.insert(
+            SILERO_VAD_PROFILE_ID.to_owned(),
+            ModelInstallStatus::Installed,
+        );
+        form.model_statuses
+            .insert(active_asr_id.clone(), ModelInstallStatus::Installed);
+        form.model_statuses.insert(
+            "parakeet-tdt-0.6b-v3-int8".to_owned(),
+            ModelInstallStatus::Installed,
         );
         form.model_statuses.insert(
             "remote-diarization-pack".to_owned(),
-            ModelInstallStatus::Downloading {
-                bytes_downloaded: 30,
-                total_bytes: 100,
-            },
+            ModelInstallStatus::Installed,
         );
-        form.model_statuses.insert(
-            "overlap-convtasnet".to_owned(),
-            ModelInstallStatus::Error("network reset".to_owned()),
-        );
-        let rows = form.catalog_rows();
-        assert!(
-            rows[catalog_index("silero-vad-v6.3")]
-                .format_list_line()
-                .ends_with("[Not installed]")
-        );
-        assert!(
-            rows[catalog_index("remote-diarization-pack")]
-                .format_list_line()
-                .ends_with("[Downloading (30%)]")
-        );
-        assert!(
-            rows[catalog_index("overlap-convtasnet")]
-                .format_list_line()
-                .ends_with("[Error: network reset]")
-        );
-    }
 
-    #[test]
-    fn set_active_enabled_only_for_installed_non_active_asr_profile() {
-        let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
-        let active_asr_id = form.active_model_profile.clone();
-        let other_asr_id = "parakeet-tdt-0.6b-v3-int8";
-        let active_idx = catalog_index(&active_asr_id);
-        let other_idx = catalog_index(other_asr_id);
+        // Selected active ASR -> Delete enabled, Set Active disabled.
+        form.selected_installed_profile_id = Some(active_asr_id);
+        let active_inst = form.models_selection_view();
+        assert!(!active_inst.can_set_active);
+        assert!(active_inst.can_delete);
+        assert!(!active_inst.vad_row.can_retry);
 
-        // Uninstalled non-active ASR -> disabled.
-        form.selected_catalog_index = other_idx;
-        assert!(!form.models_selection_view().can_set_active);
+        // Selected installed add-on -> Delete enabled, Set Active disabled.
+        form.selected_installed_profile_id = Some("remote-diarization-pack".to_owned());
+        let addon_inst = form.models_selection_view();
+        assert!(!addon_inst.can_set_active);
+        assert!(addon_inst.can_delete);
 
-        // Downloading non-active ASR -> disabled.
-        form.model_statuses.insert(
-            other_asr_id.to_owned(),
-            ModelInstallStatus::Downloading {
-                bytes_downloaded: 50,
-                total_bytes: 100,
-            },
-        );
-        assert!(!form.models_selection_view().can_set_active);
+        // Selected installed non-active ASR -> Set Active AND Delete enabled.
+        form.selected_installed_profile_id = Some("parakeet-tdt-0.6b-v3-int8".to_owned());
+        let non_active_inst = form.models_selection_view();
+        assert!(non_active_inst.can_set_active);
+        assert!(non_active_inst.can_delete);
 
-        // Errored non-active ASR -> disabled.
-        form.model_statuses.insert(
-            other_asr_id.to_owned(),
-            ModelInstallStatus::Error("download failed".to_owned()),
-        );
-        assert!(!form.models_selection_view().can_set_active);
-
-        // Already-active installed ASR -> disabled.
-        form.model_statuses
-            .insert(active_asr_id, ModelInstallStatus::Installed);
-        form.selected_catalog_index = active_idx;
-        assert!(!form.models_selection_view().can_set_active);
-
-        // Installed non-ASR entries -> disabled.
-        for non_asr_id in [
-            "silero-vad-v6.3",
-            "remote-diarization-pack",
-            "overlap-convtasnet",
-        ] {
+        // When every non-VAD catalog model is installed, Available is empty and Download/Cancel are disabled.
+        for spec in default_catalog() {
             form.model_statuses
-                .insert(non_asr_id.to_owned(), ModelInstallStatus::Installed);
-            form.selected_catalog_index = catalog_index(non_asr_id);
-            assert!(
-                !form.models_selection_view().can_set_active,
-                "Set Active must be disabled for non-ASR entry '{non_asr_id}'"
-            );
+                .insert(spec.id.to_owned(), ModelInstallStatus::Installed);
         }
-
-        // Installed non-active ASR -> enabled.
-        form.model_statuses
-            .insert(other_asr_id.to_owned(), ModelInstallStatus::Installed);
-        form.selected_catalog_index = other_idx;
-        assert!(form.models_selection_view().can_set_active);
+        form.reconcile_model_selections();
+        assert_eq!(form.available_model_rows().len(), 0);
+        let all_installed = form.models_selection_view();
+        assert_eq!(all_installed.download_button, DownloadButtonState::Disabled);
+        assert!(!all_installed.can_cancel);
+        assert!(all_installed.can_delete);
     }
 
     #[test]
@@ -2913,68 +4121,199 @@ mod tests {
         assert!(!form.can_save());
     }
 
+    fn send_button_click(hwnd: HWND, cmd_id: isize) {
+        let wparam = WPARAM((usize::try_from(cmd_id).unwrap_or(0)) | ((BN_CLICKED as usize) << 16));
+        // SAFETY: `hwnd` is a valid hidden `Win32SettingsWindow` on the current thread;
+        // sending `WM_COMMAND` simulates a button click on `cmd_id`.
+        unsafe {
+            SendMessageW(hwnd, WM_COMMAND, Some(wparam), None);
+        }
+    }
+
+    fn listbox_items(list: HWND) -> Vec<String> {
+        use windows::Win32::UI::WindowsAndMessaging::{LB_GETCOUNT, LB_GETTEXT, LB_GETTEXTLEN};
+
+        // SAFETY: `list` is a valid Win32 `LISTBOX` child handle on this UI thread.
+        let count = unsafe { SendMessageW(list, LB_GETCOUNT, None, None) }.0;
+        let Ok(count) = usize::try_from(count) else {
+            return Vec::new();
+        };
+        let mut items = Vec::with_capacity(count);
+        for i in 0..count {
+            // SAFETY: `i < count` is a valid listbox index.
+            let len = unsafe { SendMessageW(list, LB_GETTEXTLEN, Some(WPARAM(i)), None) }.0;
+            let Ok(len) = usize::try_from(len) else {
+                continue;
+            };
+            let mut buf = vec![0_u16; len + 1];
+            // SAFETY: `buf` is allocated with `len + 1` UTF-16 code units for `LB_GETTEXT`.
+            let written = unsafe {
+                SendMessageW(
+                    list,
+                    LB_GETTEXT,
+                    Some(WPARAM(i)),
+                    Some(LPARAM(buf.as_mut_ptr() as isize)),
+                )
+            }
+            .0;
+            if let Ok(n) = usize::try_from(written) {
+                items.push(String::from_utf16_lossy(&buf[..n]));
+            }
+        }
+        items
+    }
+
     #[test]
-    fn set_active_button_click_emits_event_only_for_installed_non_active_asr() {
-        let (event_tx, event_rx) = crossbeam_channel::bounded::<UiEvent>(8);
+    fn win32_vad_retry_and_available_download_cancel_emit_exact_events() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+
+        let (event_tx, event_rx) = crossbeam_channel::bounded::<UiEvent>(16);
+        let mut window =
+            Win32SettingsWindow::create(&AppConfig::default(), default_docs(), event_tx)
+                .expect("create hidden Win32SettingsWindow");
+
+        let active_asr_id = AppConfig::default().active_model_profile;
+        let controls = Rc::clone(&window.context.borrow().controls);
+
+        // Empty Installed Models shows placeholder, disables Set Active & Delete, emits nothing.
+        assert_eq!(
+            listbox_items(controls.installed_model_list),
+            vec![EMPTY_INSTALLED_MODELS_PLACEHOLDER]
+        );
+        // SAFETY: Valid Win32 button handles owned by `window`.
+        unsafe {
+            assert!(!IsWindowEnabled(controls.model_set_active_btn).as_bool());
+            assert!(!IsWindowEnabled(controls.model_delete_btn).as_bool());
+            assert!(IsWindowEnabled(controls.vad_retry_btn).as_bool());
+            assert!(IsWindowEnabled(controls.model_download_btn).as_bool());
+            assert!(!IsWindowEnabled(controls.model_cancel_btn).as_bool());
+        }
+        send_button_click(window.hwnd(), IDC_MODEL_SET_ACTIVE);
+        send_button_click(window.hwnd(), IDC_MODEL_DELETE);
+        send_button_click(window.hwnd(), IDC_MODEL_CANCEL);
+        assert!(event_rx.try_recv().is_err());
+
+        // Silero VAD never appears in Available Models Catalog.
+        let available_lines = listbox_items(controls.available_model_list);
+        assert_eq!(available_lines.len(), default_catalog().len() - 1);
+        assert!(
+            available_lines
+                .iter()
+                .all(|line| !line.contains("Silero VAD"))
+        );
+
+        // Clicking Retry on compact Auto-Listen VAD row emits DownloadModel("silero-vad-v6.3").
+        send_button_click(window.hwnd(), IDC_VAD_RETRY);
+        assert_eq!(
+            event_rx.try_recv().ok(),
+            Some(UiEvent::DownloadModel(SILERO_VAD_PROFILE_ID.to_owned()))
+        );
+
+        // Clicking Download on selected Available model emits DownloadModel(active_asr_id).
+        send_button_click(window.hwnd(), IDC_MODEL_DOWNLOAD);
+        assert_eq!(
+            event_rx.try_recv().ok(),
+            Some(UiEvent::DownloadModel(active_asr_id.clone()))
+        );
+
+        // While Downloading, Download is disabled and Cancel emits CancelDownload.
+        window.update_download_progress(&active_asr_id, 40, 100);
+        // SAFETY: Valid Win32 button handles owned by `window`.
+        unsafe {
+            assert!(!IsWindowEnabled(controls.model_download_btn).as_bool());
+            assert!(IsWindowEnabled(controls.model_cancel_btn).as_bool());
+        }
+        send_button_click(window.hwnd(), IDC_MODEL_DOWNLOAD);
+        assert!(event_rx.try_recv().is_err());
+        send_button_click(window.hwnd(), IDC_MODEL_CANCEL);
+        assert_eq!(
+            event_rx.try_recv().ok(),
+            Some(UiEvent::CancelDownload(active_asr_id))
+        );
+    }
+
+    #[test]
+    fn win32_installed_set_active_delete_and_all_installed_placeholder_behave_correctly() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+
+        let (event_tx, event_rx) = crossbeam_channel::bounded::<UiEvent>(16);
         let mut window =
             Win32SettingsWindow::create(&AppConfig::default(), default_docs(), event_tx)
                 .expect("create hidden Win32SettingsWindow");
 
         let active_asr_id = AppConfig::default().active_model_profile;
         let other_asr_id = "parakeet-tdt-0.6b-v3-int8";
-        let active_idx = catalog_index(&active_asr_id);
-        let other_idx = catalog_index(other_asr_id);
-        let vad_idx = catalog_index(SILERO_VAD_PROFILE_ID);
+        let addon_id = "remote-diarization-pack";
+        let controls = Rc::clone(&window.context.borrow().controls);
 
-        let click_set_active = |hwnd: HWND| {
-            let wparam = WPARAM(
-                (usize::try_from(IDC_MODEL_SET_ACTIVE).unwrap_or(0))
-                    | ((BN_CLICKED as usize) << 16),
-            );
-            // SAFETY: `hwnd` is a valid hidden `Win32SettingsWindow` on the current thread;
-            // sending `WM_COMMAND` simulates a button click on `IDC_MODEL_SET_ACTIVE`.
-            unsafe {
-                SendMessageW(hwnd, WM_COMMAND, Some(wparam), None);
-            }
-        };
-
-        // 1. Uninstalled non-active ASR -> emits nothing.
-        window.context.borrow_mut().state.selected_catalog_index = other_idx;
-        click_set_active(window.hwnd());
-        assert!(event_rx.try_recv().is_err());
-
-        // Install active ASR and Silero VAD, leaving `other_asr_id` uninstalled.
+        // Install VAD, active ASR, non-active ASR, and add-on; verify VAD Ready & Retry disabled.
         let mut statuses = HashMap::new();
-        statuses.insert(active_asr_id.clone(), ModelInstallStatus::Installed);
         statuses.insert(
             SILERO_VAD_PROFILE_ID.to_owned(),
             ModelInstallStatus::Installed,
         );
+        statuses.insert(active_asr_id.clone(), ModelInstallStatus::Installed);
+        statuses.insert(other_asr_id.to_owned(), ModelInstallStatus::Installed);
+        statuses.insert(addon_id.to_owned(), ModelInstallStatus::Installed);
         window.update_model_statuses(statuses.clone());
 
-        // Verify Auto-Listen VAD header displays `Installed · Auto-used`.
-        let vad_header = get_window_text(window.context.borrow().controls.vad_status);
+        let vad_header = get_window_text(controls.vad_status);
         assert!(
-            vad_header.contains("Installed \u{00b7} Auto-used"),
-            "expected VAD header to contain 'Installed · Auto-used', got '{vad_header}'"
+            vad_header.ends_with("\u{2014} Ready"),
+            "expected VAD header to end with '— Ready', got '{vad_header}'"
+        );
+        // SAFETY: Valid Win32 button handle owned by `window`.
+        assert!(!unsafe { IsWindowEnabled(controls.vad_retry_btn).as_bool() });
+        send_button_click(window.hwnd(), IDC_VAD_RETRY);
+        assert!(event_rx.try_recv().is_err());
+
+        let installed_lines = listbox_items(controls.installed_model_list);
+        assert_eq!(installed_lines.len(), 3);
+        assert!(
+            installed_lines
+                .iter()
+                .all(|line| !line.contains("Silero VAD"))
         );
 
-        // 2. Already-active installed ASR -> emits nothing.
-        window.context.borrow_mut().state.selected_catalog_index = active_idx;
-        click_set_active(window.hwnd());
+        // Active ASR selected in Installed -> Set Active emits nothing, Delete emits DeleteModel.
+        window
+            .context
+            .borrow_mut()
+            .state
+            .selected_installed_profile_id = Some(active_asr_id.clone());
+        refresh_models_selection_ui(&window.context);
+        send_button_click(window.hwnd(), IDC_MODEL_SET_ACTIVE);
         assert!(event_rx.try_recv().is_err());
+        send_button_click(window.hwnd(), IDC_MODEL_DELETE);
+        assert_eq!(
+            event_rx.try_recv().ok(),
+            Some(UiEvent::DeleteModel(active_asr_id.clone()))
+        );
 
-        // 3. Installed non-ASR entry (`silero-vad-v6.3`) -> emits nothing.
-        window.context.borrow_mut().state.selected_catalog_index = vad_idx;
-        click_set_active(window.hwnd());
+        // Installed add-on selected -> Set Active emits nothing, Delete emits DeleteModel(addon_id).
+        window
+            .context
+            .borrow_mut()
+            .state
+            .selected_installed_profile_id = Some(addon_id.to_owned());
+        refresh_models_selection_ui(&window.context);
+        send_button_click(window.hwnd(), IDC_MODEL_SET_ACTIVE);
         assert!(event_rx.try_recv().is_err());
+        send_button_click(window.hwnd(), IDC_MODEL_DELETE);
+        assert_eq!(
+            event_rx.try_recv().ok(),
+            Some(UiEvent::DeleteModel(addon_id.to_owned()))
+        );
 
-        // 4. Installed non-active ASR -> emits `UiEvent::SetActiveModel` immediately without
-        //    mutating local `active_model_profile` before backend confirmation.
-        statuses.insert(other_asr_id.to_owned(), ModelInstallStatus::Installed);
-        window.update_model_statuses(statuses);
-        window.context.borrow_mut().state.selected_catalog_index = other_idx;
-        click_set_active(window.hwnd());
+        // Installed non-active ASR selected -> Set Active emits SetActiveModel immediately without
+        // overwriting unsaved General edits on update_active_model_profile.
+        window
+            .context
+            .borrow_mut()
+            .state
+            .selected_installed_profile_id = Some(other_asr_id.to_owned());
+        refresh_models_selection_ui(&window.context);
+        send_button_click(window.hwnd(), IDC_MODEL_SET_ACTIVE);
         assert_eq!(
             event_rx.try_recv().ok(),
             Some(UiEvent::SetActiveModel(other_asr_id.to_owned()))
@@ -2984,24 +4323,658 @@ mod tests {
             active_asr_id
         );
 
-        // Unsaved draft edit in General output_dir edit control must survive `update_active_model_profile`.
-        let edit_hwnd = window.context.borrow().controls.output_dir_edit;
+        let edit_hwnd = controls.output_dir_edit;
         set_window_text(edit_hwnd, r"\\unsaved\invalid-draft");
         window.context.borrow_mut().state.output_dir_text = r"\\unsaved\invalid-draft".to_owned();
-
         window.update_active_model_profile(other_asr_id);
         assert_eq!(
             window.context.borrow().state.active_model_profile,
             other_asr_id
         );
         assert_eq!(get_window_text(edit_hwnd), r"\\unsaved\invalid-draft");
+        send_button_click(window.hwnd(), IDC_MODEL_SET_ACTIVE);
+        assert!(event_rx.try_recv().is_err());
+
+        // All catalog entries installed -> Available Models Catalog shows empty placeholder and
+        // clicking Download or Cancel emits nothing.
+        for spec in default_catalog() {
+            statuses.insert(spec.id.to_owned(), ModelInstallStatus::Installed);
+        }
+        window.update_model_statuses(statuses);
         assert_eq!(
-            window.context.borrow().state.output_dir_text,
-            r"\\unsaved\invalid-draft"
+            listbox_items(controls.available_model_list),
+            vec![EMPTY_AVAILABLE_MODELS_PLACEHOLDER]
+        );
+        // SAFETY: Valid Win32 button handles owned by `window`.
+        unsafe {
+            assert!(!IsWindowEnabled(controls.model_download_btn).as_bool());
+            assert!(!IsWindowEnabled(controls.model_cancel_btn).as_bool());
+        }
+        send_button_click(window.hwnd(), IDC_MODEL_DOWNLOAD);
+        send_button_click(window.hwnd(), IDC_MODEL_CANCEL);
+        assert!(event_rx.try_recv().is_err());
+    }
+
+    fn send_dpi_changed(hwnd: HWND, dpi: u32) {
+        let (outer_w, outer_h) = compute_settings_outer_size(dpi).expect("outer size for dpi");
+        let suggested = RECT {
+            left: 40,
+            top: 40,
+            right: 40 + outer_w,
+            bottom: 40 + outer_h,
+        };
+        let dpi_word = dpi as usize;
+        let wparam = WPARAM(dpi_word | (dpi_word << 16));
+        // SAFETY: `hwnd` is a valid `Win32SettingsWindow` on the current thread and `suggested`
+        // remains alive for the duration of the synchronous `SendMessageW` call.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_DPICHANGED,
+                Some(wparam),
+                Some(LPARAM((&raw const suggested) as isize)),
+            );
+        }
+    }
+
+    fn switch_tab_via_notify(hwnd: HWND, tab_ctrl: HWND, tab: SettingsTab) {
+        use windows::Win32::UI::Controls::TCM_SETCURSEL;
+
+        // SAFETY: `tab_ctrl` is a valid `WC_TABCONTROLW` child control owned by `hwnd`.
+        unsafe {
+            SendMessageW(tab_ctrl, TCM_SETCURSEL, Some(WPARAM(tab as usize)), None);
+        }
+        let nmhdr = NMHDR {
+            hwndFrom: tab_ctrl,
+            idFrom: usize::try_from(IDC_TAB_CONTROL).unwrap_or(0),
+            code: TCN_SELCHANGE,
+        };
+        // SAFETY: `hwnd` is valid and `nmhdr` remains alive for synchronous `SendMessageW`.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_NOTIFY,
+                Some(WPARAM(nmhdr.idFrom)),
+                Some(LPARAM((&raw const nmhdr) as isize)),
+            );
+        }
+    }
+
+    fn child_rect_in_parent_client(parent: HWND, child: HWND) -> RECT {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::ScreenToClient;
+
+        let mut rect = RECT::default();
+        // SAFETY: `child` is a valid Win32 control handle on the current thread.
+        unsafe { GetWindowRect(child, &raw mut rect) }.expect("GetWindowRect(child)");
+        let mut tl = POINT {
+            x: rect.left,
+            y: rect.top,
+        };
+        let mut br = POINT {
+            x: rect.right,
+            y: rect.bottom,
+        };
+        // SAFETY: `parent` is valid and `tl`/`br` are valid writable `POINT` structs.
+        unsafe {
+            let _ = ScreenToClient(parent, &raw mut tl);
+            let _ = ScreenToClient(parent, &raw mut br);
+        }
+        RECT {
+            left: tl.x,
+            top: tl.y,
+            right: br.x,
+            bottom: br.y,
+        }
+    }
+
+    fn is_window_below_in_z_order(upper: HWND, lower: HWND) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{GW_HWNDNEXT, GetWindow};
+
+        let mut cur = upper;
+        for _ in 0..256 {
+            // SAFETY: `cur` is a valid sibling child `HWND`; `GW_HWNDNEXT` walks toward the bottom
+            // of the sibling z-order.
+            let Ok(next) = (unsafe { GetWindow(cur, GW_HWNDNEXT) }) else {
+                return false;
+            };
+            if next.is_invalid() {
+                return false;
+            }
+            if next == lower {
+                return true;
+            }
+            cur = next;
+        }
+        false
+    }
+
+    #[test]
+    fn settings_outer_size_and_logical_bounds_fit_with_margin_across_hidpi_scales() {
+        // Verify scale_logical_px fallback and clamping behavior.
+        assert_eq!(scale_logical_px(100, 0), 100);
+        assert_eq!(scale_logical_px(100, 96), 100);
+        assert_eq!(scale_logical_px(100, 10), 50); // clamped to 48 DPI
+        assert_eq!(scale_logical_px(100, 960), 500); // clamped to 480 DPI
+        assert_eq!(scale_logical_px(15, 144), 23);
+
+        let (event_tx, _event_rx) = crossbeam_channel::bounded::<UiEvent>(8);
+        let window = Win32SettingsWindow::create(&AppConfig::default(), default_docs(), event_tx)
+            .expect("create hidden Win32SettingsWindow");
+        let controls = Rc::clone(&window.context.borrow().controls);
+
+        assert!(
+            controls.placements.iter().any(|p| p.hwnd == controls.tab),
+            "tab control must be tracked in placements"
+        );
+        assert!(
+            controls
+                .placements
+                .iter()
+                .any(|p| p.hwnd == controls.save_btn),
+            "Save button must be tracked in placements"
+        );
+        assert!(
+            controls
+                .placements
+                .iter()
+                .any(|p| p.hwnd == controls.close_btn),
+            "Close button must be tracked in placements"
         );
 
-        // Clicking Set Active again on the now-active profile must emit nothing.
-        click_set_active(window.hwnd());
-        assert!(event_rx.try_recv().is_err());
+        // Verify compact default height fits Windows 11 taskbar work areas at 150% and 200% DPI.
+        let (outer_144_w, outer_144_h) =
+            compute_settings_outer_size(144).expect("compute 144 DPI outer size");
+        assert!(
+            outer_144_w <= 1920 && outer_144_h <= 1008,
+            "144 DPI outer {outer_144_w}x{outer_144_h} must fit inside 1920x1008 work area"
+        );
+        let (outer_192_w, outer_192_h) =
+            compute_settings_outer_size(192).expect("compute 192 DPI outer size");
+        assert!(
+            outer_192_w <= 2560 && outer_192_h <= 1344,
+            "192 DPI outer {outer_192_w}x{outer_192_h} must fit inside 2560x1344 work area"
+        );
+
+        for dpi in [96_u32, 120, 144, 168, 192] {
+            let scaled_client_w = scale_logical_px(SETTINGS_LOGICAL_CLIENT_WIDTH, dpi);
+            let scaled_client_h = scale_logical_px(SETTINGS_LOGICAL_CLIENT_HEIGHT, dpi);
+            let (outer_w, outer_h) =
+                compute_settings_outer_size(dpi).expect("compute outer size for dpi");
+            assert!(
+                outer_w > scaled_client_w,
+                "outer width {outer_w} must exceed scaled client width {scaled_client_w} at {dpi} DPI"
+            );
+            assert!(
+                outer_h > scaled_client_h,
+                "outer height {outer_h} must exceed scaled client height {scaled_client_h} at {dpi} DPI"
+            );
+
+            let min_margin = scale_logical_px(16, dpi);
+            let tab_rect = controls
+                .placements
+                .iter()
+                .find(|p| p.hwnd == controls.tab)
+                .map(|p| {
+                    layout_control_rect(
+                        p.logical_bounds,
+                        p.role,
+                        scaled_client_w,
+                        scaled_client_h,
+                        dpi,
+                    )
+                })
+                .expect("tab placement");
+            let tab_bottom = tab_rect[1] + tab_rect[3];
+
+            for p in &controls.placements {
+                let [sx, sy, sw, sh] = layout_control_rect(
+                    p.logical_bounds,
+                    p.role,
+                    scaled_client_w,
+                    scaled_client_h,
+                    dpi,
+                );
+                assert!(
+                    sx >= 0 && sy >= 0 && sw > 0 && sh > 0,
+                    "control bounds must be positive at {dpi} DPI: [{sx}, {sy}, {sw}, {sh}]"
+                );
+                assert!(
+                    sx + sw <= scaled_client_w && sy + sh <= scaled_client_h,
+                    "control [{sx}, {sy}, {sw}, {sh}] exceeds scaled client {scaled_client_w}x{scaled_client_h} at {dpi} DPI"
+                );
+                if p.hwnd == controls.save_btn || p.hwnd == controls.close_btn {
+                    let bottom_margin = scaled_client_h - (sy + sh);
+                    assert!(
+                        bottom_margin >= min_margin,
+                        "footer button bottom margin {bottom_margin} < {min_margin} at {dpi} DPI"
+                    );
+                    assert!(
+                        sy > tab_bottom,
+                        "footer button top {sy} must sit below tab bottom {tab_bottom} at {dpi} DPI"
+                    );
+                } else if p.hwnd != controls.tab && p.hwnd != controls.footer_status {
+                    assert!(
+                        sy + sh <= tab_bottom,
+                        "tab child [{sx}, {sy}, {sw}, {sh}] overflows tab bottom {tab_bottom} at {dpi} DPI"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn settings_tight_work_area_clamps_and_keeps_footer_buttons_unclipped() {
+        let (event_tx, _event_rx) = crossbeam_channel::bounded::<UiEvent>(8);
+        let window = Win32SettingsWindow::create(&AppConfig::default(), default_docs(), event_tx)
+            .expect("create hidden Win32SettingsWindow");
+        let controls = Rc::clone(&window.context.borrow().controls);
+
+        let (outer_192_w, outer_192_h) =
+            compute_settings_outer_size(192).expect("compute 192 DPI outer size");
+        // Tight work-area clamping (1920x1080 @ 200% / 192 DPI, work area 1920x1008).
+        let tight_wa = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1008,
+        };
+        let (clamped_w, clamped_h) = compute_settings_outer_size_for_work_area(192, Some(tight_wa))
+            .expect("clamped outer size");
+        assert!(
+            clamped_w <= 1920 && clamped_h <= 1008,
+            "clamped outer {clamped_w}x{clamped_h} must fit inside 1920x1008 work area"
+        );
+        assert_eq!(clamped_h, 1008);
+
+        let nc_w = outer_192_w - scale_logical_px(SETTINGS_LOGICAL_CLIENT_WIDTH, 192);
+        let nc_h = outer_192_h - scale_logical_px(SETTINGS_LOGICAL_CLIENT_HEIGHT, 192);
+        let clamped_client_w = clamped_w - nc_w;
+        let clamped_client_h = clamped_h - nc_h;
+        let rect_for = |target: HWND| {
+            controls
+                .placements
+                .iter()
+                .find(|p| p.hwnd == target)
+                .map(|p| {
+                    layout_control_rect(
+                        p.logical_bounds,
+                        p.role,
+                        clamped_client_w,
+                        clamped_client_h,
+                        192,
+                    )
+                })
+                .expect("placement exists")
+        };
+
+        let clamped_tab = rect_for(controls.tab);
+        let clamped_tab_bottom = clamped_tab[1] + clamped_tab[3];
+        let clamped_save = rect_for(controls.save_btn);
+        let clamped_close = rect_for(controls.close_btn);
+        for (name, rect) in [("Save", clamped_save), ("Close", clamped_close)] {
+            assert!(
+                rect[1] > clamped_tab_bottom,
+                "{name} top {} must sit below clamped tab bottom {clamped_tab_bottom}",
+                rect[1]
+            );
+            assert!(
+                rect[1] + rect[3] <= clamped_client_h - scale_logical_px(16, 192),
+                "{name} {rect:?} must keep positive bottom margin inside clamped client {clamped_client_h}"
+            );
+        }
+        assert!(clamped_save[0] + clamped_save[2] < clamped_close[0]);
+        for p in &controls.placements {
+            let [sx, sy, sw, sh] = layout_control_rect(
+                p.logical_bounds,
+                p.role,
+                clamped_client_w,
+                clamped_client_h,
+                192,
+            );
+            assert!(
+                sx >= 0
+                    && sy >= 0
+                    && sw > 0
+                    && sh > 0
+                    && sx + sw <= clamped_client_w
+                    && sy + sh <= clamped_client_h,
+                "clamped control [{sx}, {sy}, {sw}, {sh}] out of {clamped_client_w}x{clamped_client_h}"
+            );
+            if p.hwnd != controls.tab
+                && p.hwnd != controls.footer_status
+                && p.hwnd != controls.save_btn
+                && p.hwnd != controls.close_btn
+            {
+                assert!(
+                    sy + sh <= clamped_tab_bottom,
+                    "clamped tab child [{sx}, {sy}, {sw}, {sh}] overflows clamped tab bottom {clamped_tab_bottom}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn win32_settings_window_wm_dpichanged_scales_client_and_footer_buttons_without_clipping() {
+        let (event_tx, _event_rx) = crossbeam_channel::bounded::<UiEvent>(8);
+        let window = Win32SettingsWindow::create(&AppConfig::default(), default_docs(), event_tx)
+            .expect("create hidden Win32SettingsWindow");
+        let controls = Rc::clone(&window.context.borrow().controls);
+
+        for dpi in [96_u32, 120, 144, 168, 192] {
+            send_dpi_changed(window.hwnd(), dpi);
+
+            let mut win_rect = RECT::default();
+            // SAFETY: `window.hwnd()` is a valid top-level window handle on this UI thread.
+            unsafe { GetWindowRect(window.hwnd(), &raw mut win_rect) }.expect("GetWindowRect");
+            let mut client = RECT::default();
+            // SAFETY: `window.hwnd()` is a valid top-level window handle on this UI thread.
+            unsafe { GetClientRect(window.hwnd(), &raw mut client) }.expect("GetClientRect");
+            let ideal_w = scale_logical_px(SETTINGS_LOGICAL_CLIENT_WIDTH, dpi);
+            let ideal_h = scale_logical_px(SETTINGS_LOGICAL_CLIENT_HEIGHT, dpi);
+            let client_w = client.right - client.left;
+            let client_h = client.bottom - client.top;
+            let outer_w = win_rect.right - win_rect.left;
+            let outer_h = win_rect.bottom - win_rect.top;
+            if let Some(wa) = monitor_work_area_for_window(window.hwnd()) {
+                assert!(
+                    outer_w <= wa.right - wa.left && outer_h <= wa.bottom - wa.top,
+                    "outer {outer_w}x{outer_h} must fit monitor work area {wa:?} at {dpi} DPI"
+                );
+                let (unclamped_w, unclamped_h) =
+                    compute_outer_size_for_client_and_nc_dpi(dpi, window_dpi(window.hwnd()))
+                        .expect("unclamped outer size");
+                if unclamped_w <= wa.right - wa.left && unclamped_h <= wa.bottom - wa.top {
+                    assert_eq!(
+                        (client_w, client_h),
+                        (ideal_w, ideal_h),
+                        "unclamped client rect must match DPI-scaled logical size at {dpi} DPI"
+                    );
+                }
+            }
+
+            let min_margin = scale_logical_px(12, dpi);
+            let tab_rect = child_rect_in_parent_client(window.hwnd(), controls.tab);
+            let save_rect = child_rect_in_parent_client(window.hwnd(), controls.save_btn);
+            let close_rect = child_rect_in_parent_client(window.hwnd(), controls.close_btn);
+            for (name, rect) in [("Save", save_rect), ("Close", close_rect)] {
+                assert!(
+                    rect.left >= 0
+                        && rect.top >= 0
+                        && rect.right <= client_w
+                        && rect.bottom <= client_h,
+                    "{name} button {rect:?} clipped outside {client_w}x{client_h} client at {dpi} DPI"
+                );
+                assert!(
+                    rect.top > tab_rect.bottom,
+                    "{name} button {rect:?} overlaps tab frame {tab_rect:?} at {dpi} DPI"
+                );
+                let bottom_margin = client_h - rect.bottom;
+                assert!(
+                    bottom_margin >= min_margin,
+                    "{name} button bottom margin {bottom_margin} < {min_margin} at {dpi} DPI"
+                );
+            }
+            assert!(
+                save_rect.right < close_rect.left,
+                "Save ({save_rect:?}) and Close ({close_rect:?}) must not overlap at {dpi} DPI"
+            );
+        }
+    }
+
+    #[test]
+    fn win32_settings_window_clipping_styles_and_tab_z_order() {
+        use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongPtrW};
+
+        let (event_tx, _event_rx) = crossbeam_channel::bounded::<UiEvent>(8);
+        let window = Win32SettingsWindow::create(&AppConfig::default(), default_docs(), event_tx)
+            .expect("create hidden Win32SettingsWindow");
+        let controls = Rc::clone(&window.context.borrow().controls);
+
+        // SAFETY: `window.hwnd()` is a valid top-level window handle on this UI thread.
+        let top_style = unsafe { GetWindowLongPtrW(window.hwnd(), GWL_STYLE) }.cast_unsigned();
+        assert_ne!(
+            top_style & (WS_CLIPCHILDREN.0 as usize),
+            0,
+            "Settings window must set WS_CLIPCHILDREN"
+        );
+
+        for (name, ctrl) in [
+            ("tab", controls.tab),
+            ("installed_model_list", controls.installed_model_list),
+            ("available_model_list", controls.available_model_list),
+            ("save_btn", controls.save_btn),
+            ("close_btn", controls.close_btn),
+        ] {
+            // SAFETY: `ctrl` is a valid child window handle owned by `window`.
+            let style = unsafe { GetWindowLongPtrW(ctrl, GWL_STYLE) }.cast_unsigned();
+            assert_ne!(
+                style & (WS_CLIPSIBLINGS.0 as usize),
+                0,
+                "{name} must set WS_CLIPSIBLINGS"
+            );
+        }
+
+        assert!(
+            is_window_below_in_z_order(controls.installed_model_list, controls.tab),
+            "tab control must sit below installed_model_list in sibling z-order"
+        );
+        assert!(
+            is_window_below_in_z_order(controls.available_model_list, controls.tab),
+            "tab control must sit below available_model_list in sibling z-order"
+        );
+
+        // Verify tab remains at HWND_BOTTOM after tab switch and WM_DPICHANGED.
+        switch_tab_via_notify(window.hwnd(), controls.tab, SettingsTab::Models);
+        send_dpi_changed(window.hwnd(), 144);
+        assert!(
+            is_window_below_in_z_order(controls.installed_model_list, controls.tab),
+            "tab control must stay below installed_model_list after tab switch and DPI change"
+        );
+        assert!(
+            is_window_below_in_z_order(controls.available_model_list, controls.tab),
+            "tab control must stay below available_model_list after tab switch and DPI change"
+        );
+    }
+
+    #[test]
+    fn win32_tab_switches_and_hide_reopen_during_download_repaint_both_model_lists() {
+        use windows::Win32::Graphics::Gdi::GetUpdateRect;
+
+        let (event_tx, _event_rx) = crossbeam_channel::bounded::<UiEvent>(16);
+        let mut window =
+            Win32SettingsWindow::create(&AppConfig::default(), default_docs(), event_tx)
+                .expect("create Win32SettingsWindow");
+        let controls = Rc::clone(&window.context.borrow().controls);
+        let active_asr_id = AppConfig::default().active_model_profile;
+
+        let mut statuses = HashMap::new();
+        statuses.insert(
+            "parakeet-tdt-0.6b-v3-int8".to_owned(),
+            ModelInstallStatus::Installed,
+        );
+        window.update_model_statuses(statuses);
+        window.show_and_focus();
+
+        // Switch General -> Models and confirm both model listboxes are visible and painted.
+        switch_tab_via_notify(window.hwnd(), controls.tab, SettingsTab::Models);
+        for (name, list) in [
+            ("installed_model_list", controls.installed_model_list),
+            ("available_model_list", controls.available_model_list),
+        ] {
+            // SAFETY: `list` is a valid child listbox handle on this UI thread.
+            let visible = unsafe { IsWindowVisible(list) }.as_bool();
+            assert!(visible, "{name} must be visible on General -> Models");
+            // SAFETY: Passing `None` with `erase = false` queries whether a dirty paint rect remains.
+            let has_dirty = unsafe { GetUpdateRect(list, None, false) }.as_bool();
+            assert!(
+                !has_dirty,
+                "{name} must have no unrepainted dirty region after General -> Models"
+            );
+        }
+
+        // Switch Models -> Audio & Subtitles -> Models.
+        switch_tab_via_notify(window.hwnd(), controls.tab, SettingsTab::AudioSubtitles);
+        switch_tab_via_notify(window.hwnd(), controls.tab, SettingsTab::Models);
+        for (name, list) in [
+            ("installed_model_list", controls.installed_model_list),
+            ("available_model_list", controls.available_model_list),
+        ] {
+            // SAFETY: `list` is a valid child listbox handle on this UI thread.
+            assert!(
+                unsafe { IsWindowVisible(list) }.as_bool(),
+                "{name} must be visible on Audio & Subtitles -> Models"
+            );
+            // SAFETY: Query whether any unrepainted dirty region remains.
+            assert!(
+                !unsafe { GetUpdateRect(list, None, false) }.as_bool(),
+                "{name} must have no unrepainted dirty region after Audio & Subtitles -> Models"
+            );
+        }
+
+        // Hide Settings, push live download progress while hidden, then reopen via show_and_focus.
+        window.hide();
+        assert!(!window.is_visible());
+        window.update_download_progress(&active_asr_id, 65, 100);
+        window.show_and_focus();
+        assert!(window.is_visible());
+
+        let available_items = listbox_items(controls.available_model_list);
+        assert!(
+            available_items.iter().any(|line| line.contains("65%")),
+            "available_model_list must show updated 65% progress after reopen: {available_items:?}"
+        );
+        let expected_installed_name =
+            audex_core::catalog::find_profile("parakeet-tdt-0.6b-v3-int8")
+                .expect("catalog entry")
+                .display_name;
+        let installed_items = listbox_items(controls.installed_model_list);
+        assert!(
+            installed_items
+                .iter()
+                .any(|line| line.contains(expected_installed_name)),
+            "installed_model_list must retain installed models after reopen: {installed_items:?}"
+        );
+
+        for (name, list) in [
+            ("installed_model_list", controls.installed_model_list),
+            ("available_model_list", controls.available_model_list),
+        ] {
+            // SAFETY: `list` is a valid child listbox handle on this UI thread.
+            assert!(
+                unsafe { IsWindowVisible(list) }.as_bool(),
+                "{name} must be visible after hide/progress/show_and_focus"
+            );
+            // SAFETY: Query whether any unrepainted dirty region remains.
+            assert!(
+                !unsafe { GetUpdateRect(list, None, false) }.as_bool(),
+                "{name} must have no unrepainted dirty region after hide/progress/show_and_focus"
+            );
+        }
+
+        window.hide();
+    }
+
+    #[test]
+    fn win32_vad_and_available_progress_ticks_preserve_listbox_scroll_position() {
+        use windows::Win32::UI::Controls::PBM_GETPOS;
+
+        let (event_tx, _event_rx) = crossbeam_channel::bounded::<UiEvent>(8);
+        let mut window =
+            Win32SettingsWindow::create(&AppConfig::default(), default_docs(), event_tx)
+                .expect("create hidden Win32SettingsWindow");
+        let controls = Rc::clone(&window.context.borrow().controls);
+
+        // Populate enough items in both lists so scrolling is active (5 installed, 4 available
+        // or 0 installed + 9 available; test with 7 installed + 2 available first, then 9 available).
+        // Put 9 items in Available (default state) so `LB_SETTOPINDEX` can scroll down cleanly.
+        let avail_count = listbox_items(controls.available_model_list).len();
+        assert!(avail_count >= 9);
+
+        // Scroll Available Models Catalog down to a non-zero top index.
+        // SAFETY: `available_model_list` is a valid `LISTBOX` child handle on this UI thread.
+        unsafe {
+            SendMessageW(
+                controls.available_model_list,
+                LB_SETTOPINDEX,
+                Some(WPARAM(3)),
+                None,
+            );
+        }
+        // SAFETY: Query actual top index achieved by the listbox.
+        let avail_top_before =
+            unsafe { SendMessageW(controls.available_model_list, LB_GETTOPINDEX, None, None) }.0;
+        assert!(
+            avail_top_before > 0,
+            "expected Available listbox to scroll to a non-zero top index, got {avail_top_before}"
+        );
+
+        // 1. Progress updates for Silero VAD must update VAD label and progress bar WITHOUT
+        //    rebuilding listboxes or resetting scroll position.
+        window.update_download_progress(SILERO_VAD_PROFILE_ID, 45, 100);
+        let vad_text = get_window_text(controls.vad_status);
+        assert!(
+            vad_text.ends_with("\u{2014} Downloading (45%)"),
+            "expected VAD label to show 45%, got '{vad_text}'"
+        );
+        // SAFETY: `download_progress` is a valid `PROGRESS_CLASSW` child control.
+        let bar_pos = unsafe { SendMessageW(controls.download_progress, PBM_GETPOS, None, None) }.0;
+        assert_eq!(bar_pos, 45);
+        // SAFETY: Query scroll offset after VAD progress tick.
+        let avail_top_after_vad =
+            unsafe { SendMessageW(controls.available_model_list, LB_GETTOPINDEX, None, None) }.0;
+        assert_eq!(
+            avail_top_after_vad, avail_top_before,
+            "VAD progress tick must not reset Available listbox scroll position"
+        );
+
+        // 2. Progress updates for an Available model refresh Available list while preserving
+        //    scroll position via LB_GETTOPINDEX / LB_SETTOPINDEX.
+        let active_asr_id = AppConfig::default().active_model_profile;
+        window.update_download_progress(&active_asr_id, 52, 100);
+        // SAFETY: Query scroll offset after Available model progress tick.
+        let avail_top_after_asr =
+            unsafe { SendMessageW(controls.available_model_list, LB_GETTOPINDEX, None, None) }.0;
+        assert_eq!(
+            avail_top_after_asr, avail_top_before,
+            "Available model progress tick must preserve Available listbox scroll position"
+        );
+
+        // 3. Also verify Installed listbox scroll position is untouched during VAD & Available ticks.
+        let mut statuses = HashMap::new();
+        for spec in default_catalog()
+            .iter()
+            .filter(|s| s.id != SILERO_VAD_PROFILE_ID && s.id != active_asr_id)
+        {
+            statuses.insert(spec.id.to_owned(), ModelInstallStatus::Installed);
+        }
+        window.update_model_statuses(statuses);
+        assert!(listbox_items(controls.installed_model_list).len() >= 8);
+        // SAFETY: Scroll Installed Models listbox to a non-zero top index.
+        unsafe {
+            SendMessageW(
+                controls.installed_model_list,
+                LB_SETTOPINDEX,
+                Some(WPARAM(3)),
+                None,
+            );
+        }
+        // SAFETY: Query top index on Installed Models listbox.
+        let inst_top_before =
+            unsafe { SendMessageW(controls.installed_model_list, LB_GETTOPINDEX, None, None) }.0;
+        assert!(
+            inst_top_before > 0,
+            "expected Installed listbox to scroll to a non-zero top index, got {inst_top_before}"
+        );
+
+        window.update_download_progress(SILERO_VAD_PROFILE_ID, 80, 100);
+        window.update_download_progress(&active_asr_id, 77, 100);
+        // SAFETY: Query top index on Installed Models listbox after VAD and Available ticks.
+        let inst_top_after =
+            unsafe { SendMessageW(controls.installed_model_list, LB_GETTOPINDEX, None, None) }.0;
+        assert_eq!(
+            inst_top_after, inst_top_before,
+            "VAD and Available progress ticks must never reset Installed listbox scroll position"
+        );
     }
 }

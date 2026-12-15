@@ -16,13 +16,14 @@ use audex_audio::{DualWasapiCapture, LiveAudioLevels};
 use audex_core::cache::rebuild_model_cache;
 use audex_core::catalog::{
     ModelKind, ModelProfileSpec, OVERLAP_SEPARATION_PROFILE_ID, REMOTE_DIARIZATION_PROFILE_ID,
-    SILERO_VAD_PROFILE_ID, default_catalog, find_profile, required_profiles_for_mode,
+    SILERO_VAD_PROFILE_ID, default_catalog, find_profile, is_auto_download_allowed,
+    required_profiles_for_mode,
 };
 use audex_core::config::{AppConfig, CONFIG_FILE_NAME, ListeningMode};
 use audex_core::migrations::MigrationRunner;
 use audex_core::pipeline::{
     AutoStartPolicy, ListeningState, SessionCoordinator, SessionPaths, append_auto_start_note,
-    format_tray_tooltip,
+    format_tray_tooltip, format_tray_tooltip_downloading_vad,
 };
 use audex_core::ports::{
     AudioDeviceEvent, AutostartManager, DualAudioFrame, InferenceBackend, NotificationLevel,
@@ -95,7 +96,7 @@ enum AutoStartOutcome {
 }
 
 enum ReadinessFailure {
-    MissingModels,
+    MissingModels(Vec<&'static str>),
     VadInitFailed(String),
 }
 
@@ -159,6 +160,26 @@ impl WorkerFallbackSource for ChildWorkerBackend {
     }
 }
 
+trait ModelDownloadStarter {
+    fn start_download(
+        &mut self,
+        spec: &'static ModelProfileSpec,
+        ctx: &mut RuntimeContext,
+    ) -> std::result::Result<(), String>;
+}
+
+struct ThreadedModelDownloadStarter;
+
+impl ModelDownloadStarter for ThreadedModelDownloadStarter {
+    fn start_download(
+        &mut self,
+        spec: &'static ModelProfileSpec,
+        ctx: &mut RuntimeContext,
+    ) -> std::result::Result<(), String> {
+        start_threaded_model_download(spec, ctx)
+    }
+}
+
 struct RuntimeContext {
     config_path: PathBuf,
     cache_dir: PathBuf,
@@ -187,11 +208,12 @@ impl RuntimeContext {
 
 type RuntimeCoordinator<V, I> = SessionCoordinator<V, I, UiHandle, UiHandle>;
 
-struct RuntimeController<V, I, C> {
+struct RuntimeController<V, I, C, D = ThreadedModelDownloadStarter> {
     ctx: RuntimeContext,
     vad_handle: V,
     coordinator: RuntimeCoordinator<V, I>,
     capture: C,
+    download_starter: D,
 }
 
 /// Launches the resident Windows tray desktop application (`CliAction::Run`).
@@ -369,6 +391,7 @@ fn run_coordinator_thread(
         vad_handle,
         coordinator,
         capture: None,
+        download_starter: ThreadedModelDownloadStarter,
     };
     let _ = controller.try_start_listening(StartTrigger::Explicit);
 
@@ -428,11 +451,12 @@ fn run_coordinator_thread(
     }
 }
 
-impl<V, I, C> RuntimeController<V, I, C>
+impl<V, I, C, D> RuntimeController<V, I, C, D>
 where
     V: VoiceActivityDetector + VadLoader,
     I: WorkerFallbackSource,
     C: CaptureController,
+    D: ModelDownloadStarter,
 {
     fn stop_capture(&mut self) {
         self.capture.stop();
@@ -447,7 +471,18 @@ where
     fn sync_tray_mode(&self) {
         let state = self.coordinator.state().tray_state();
         let mode = self.coordinator.config().listening_mode;
-        let tooltip = self.coordinator.tooltip();
+        let tooltip = if self.coordinator.state() == &ListeningState::Idle
+            && mode == ListeningMode::VoiceActivated
+            && !self.ctx.auto_start.is_manually_paused()
+            && self
+                .ctx
+                .active_downloads
+                .contains_key(SILERO_VAD_PROFILE_ID)
+        {
+            format_tray_tooltip_downloading_vad(self.coordinator.config())
+        } else {
+            self.coordinator.tooltip()
+        };
         if let Err(err) = self
             .ctx
             .ui_handle
@@ -634,7 +669,7 @@ where
                 self.apply_and_persist_config(new_cfg, true);
             }
             UiEvent::DownloadModel(profile_id) => {
-                start_user_model_download(profile_id, &mut self.ctx);
+                self.handle_user_download_model(&profile_id);
             }
             UiEvent::CancelDownload(profile_id) => {
                 if let Some(active) = self.ctx.active_downloads.get(&profile_id) {
@@ -676,17 +711,119 @@ where
         self.try_start_listening(StartTrigger::AutoWhenReady)
     }
 
+    fn start_model_download(&mut self, profile_id: &str, notify_if_unknown_or_busy: bool) -> bool {
+        if self.ctx.active_downloads.contains_key(profile_id) {
+            return true;
+        }
+        if self.ctx.active_import.is_some() {
+            if notify_if_unknown_or_busy {
+                send_notification(
+                    &self.ctx.ui_handle,
+                    NotificationLevel::Info,
+                    "Offline Import In Progress",
+                    "Wait for the current offline model import to finish before starting a download.",
+                );
+            }
+            return false;
+        }
+        let Some(spec) = find_profile(profile_id) else {
+            if notify_if_unknown_or_busy {
+                send_notification(
+                    &self.ctx.ui_handle,
+                    NotificationLevel::Error,
+                    "Unknown Model",
+                    format!("Unknown model profile '{profile_id}'."),
+                );
+            }
+            return false;
+        };
+
+        self.ctx.download_errors.remove(spec.id);
+        match self.download_starter.start_download(spec, &mut self.ctx) {
+            Ok(()) => {
+                push_model_statuses(&self.ctx);
+                true
+            }
+            Err(msg) => {
+                self.ctx
+                    .download_errors
+                    .insert(spec.id.to_owned(), msg.clone());
+                push_model_statuses(&self.ctx);
+                if notify_if_unknown_or_busy {
+                    send_notification(
+                        &self.ctx.ui_handle,
+                        NotificationLevel::Error,
+                        "Model Download Failed",
+                        msg,
+                    );
+                }
+                false
+            }
+        }
+    }
+
+    fn handle_user_download_model(&mut self, profile_id: &str) {
+        let started = self.start_model_download(profile_id, true);
+        if started && profile_id == SILERO_VAD_PROFILE_ID {
+            let mode = self.coordinator.config().listening_mode;
+            if mode == ListeningMode::VoiceActivated
+                && !self.ctx.auto_start.is_manually_paused()
+                && matches!(self.coordinator.state(), ListeningState::Error { .. })
+                && is_profile_installed(
+                    &self.ctx.cache_dir,
+                    &self.coordinator.config().active_model_profile,
+                )
+                && let Err(err) = self.coordinator.stop_listening()
+            {
+                warn!(
+                    error = %err,
+                    "failed to transition coordinator to Idle while retrying Silero VAD download"
+                );
+            }
+            self.sync_tray_mode();
+        }
+    }
+
     fn try_start_listening(&mut self, trigger: StartTrigger) -> AutoStartOutcome {
         if let Err(failure) = self.check_model_readiness(self.coordinator.config()) {
-            if trigger == StartTrigger::AutoWhenReady
-                && matches!(failure, ReadinessFailure::MissingModels)
-            {
-                return AutoStartOutcome::NotAttempted;
+            match failure {
+                ReadinessFailure::MissingModels(missing) => {
+                    if trigger == StartTrigger::AutoWhenReady {
+                        if self.coordinator.config().listening_mode == ListeningMode::VoiceActivated
+                            && missing.as_slice() == [SILERO_VAD_PROFILE_ID]
+                            && self
+                                .ctx
+                                .active_downloads
+                                .contains_key(SILERO_VAD_PROFILE_ID)
+                            && matches!(self.coordinator.state(), ListeningState::Error { .. })
+                        {
+                            if let Err(err) = self.coordinator.stop_listening() {
+                                warn!(
+                                    error = %err,
+                                    "failed to clear stale missing-model error while awaiting automatic Silero VAD download"
+                                );
+                            }
+                            self.sync_tray_mode();
+                        }
+                        return AutoStartOutcome::NotAttempted;
+                    }
+                    self.stop_capture();
+                    let waiting_on_auto_vad =
+                        self.handle_missing_models_failure(missing, true, true);
+                    self.sync_tray_mode();
+                    return if waiting_on_auto_vad {
+                        AutoStartOutcome::NotAttempted
+                    } else {
+                        AutoStartOutcome::Failed
+                    };
+                }
+                ReadinessFailure::VadInitFailed(err) => {
+                    self.stop_capture();
+                    self.handle_vad_init_failure(&err, true);
+                    self.sync_tray_mode();
+                    return AutoStartOutcome::Failed;
+                }
             }
-            self.stop_capture();
-            self.handle_readiness_failure(failure, true);
-            self.sync_tray_mode();
-            return AutoStartOutcome::Failed;
         }
 
         if let Err(err) = self.capture.ensure_started(self.ctx.start_instant) {
@@ -736,18 +873,22 @@ where
         config: &AppConfig,
     ) -> std::result::Result<(), ReadinessFailure> {
         let required = required_profiles_for_mode(config);
-        if required.is_empty()
-            || !required
-                .iter()
-                .all(|profile_id| is_profile_installed(&self.ctx.cache_dir, profile_id))
-        {
-            return Err(ReadinessFailure::MissingModels);
+        if required.is_empty() {
+            return Err(ReadinessFailure::MissingModels(Vec::new()));
+        }
+        let missing: Vec<&'static str> = required
+            .iter()
+            .copied()
+            .filter(|profile_id| !is_profile_installed(&self.ctx.cache_dir, profile_id))
+            .collect();
+        if !missing.is_empty() {
+            return Err(ReadinessFailure::MissingModels(missing));
         }
 
         if required.contains(&SILERO_VAD_PROFILE_ID) {
             match self.vad_handle.ensure_silero_loaded() {
                 Ok(true) => Ok(()),
-                Ok(false) => Err(ReadinessFailure::MissingModels),
+                Ok(false) => Err(ReadinessFailure::MissingModels(vec![SILERO_VAD_PROFILE_ID])),
                 Err(err) => {
                     warn!(error = %err, "failed to initialize Silero VAD runtime");
                     Err(ReadinessFailure::VadInitFailed(err.to_string()))
@@ -758,25 +899,64 @@ where
         }
     }
 
-    fn handle_readiness_failure(&mut self, failure: ReadinessFailure, report_to_coordinator: bool) {
-        match failure {
-            ReadinessFailure::MissingModels => {
-                if report_to_coordinator && let Err(err) = self.coordinator.start_listening(false) {
-                    warn!(error = %err, "failed to report missing models when starting listening");
-                }
-                self.ctx.auto_start.on_missing_models_blocked();
-            }
-            ReadinessFailure::VadInitFailed(err) => {
-                if report_to_coordinator
-                    && let Err(coord_err) = self
-                        .coordinator
-                        .report_error("VAD Initialization Failed", format_vad_init_error(&err))
-                {
-                    warn!(error = %coord_err, "failed to report VAD initialization failure to coordinator");
-                }
-                self.ctx.auto_start.on_non_model_error();
-            }
+    fn handle_missing_models_failure(
+        &mut self,
+        missing: Vec<&'static str>,
+        allow_auto_vad: bool,
+        report_to_coordinator: bool,
+    ) -> bool {
+        let mode = self.coordinator.config().listening_mode;
+        let vad_was_missing = missing.contains(&SILERO_VAD_PROFILE_ID);
+        if allow_auto_vad
+            && mode == ListeningMode::VoiceActivated
+            && vad_was_missing
+            && is_auto_download_allowed(SILERO_VAD_PROFILE_ID)
+        {
+            let _ = self.start_model_download(SILERO_VAD_PROFILE_ID, false);
         }
+
+        let vad_downloading = mode == ListeningMode::VoiceActivated
+            && vad_was_missing
+            && self
+                .ctx
+                .active_downloads
+                .contains_key(SILERO_VAD_PROFILE_ID);
+        let unmet_missing: Vec<&str> = missing
+            .into_iter()
+            .filter(|&id| !(vad_downloading && id == SILERO_VAD_PROFILE_ID))
+            .collect();
+
+        if vad_downloading && unmet_missing.is_empty() {
+            if self.coordinator.state() != &ListeningState::Idle
+                && let Err(err) = self.coordinator.stop_listening()
+            {
+                warn!(
+                    error = %err,
+                    "failed to transition coordinator to Idle while awaiting automatic Silero VAD download"
+                );
+            }
+            self.ctx.auto_start.on_missing_models_blocked();
+            return true;
+        }
+
+        if report_to_coordinator
+            && let Err(err) = self.coordinator.report_missing_models(&unmet_missing)
+        {
+            warn!(error = %err, "failed to report missing models when starting listening");
+        }
+        self.ctx.auto_start.on_missing_models_blocked();
+        false
+    }
+
+    fn handle_vad_init_failure(&mut self, err: &str, report_to_coordinator: bool) {
+        if report_to_coordinator
+            && let Err(coord_err) = self
+                .coordinator
+                .report_error("VAD Initialization Failed", format_vad_init_error(err))
+        {
+            warn!(error = %coord_err, "failed to report VAD initialization failure to coordinator");
+        }
+        self.ctx.auto_start.on_non_model_error();
     }
 
     fn apply_config_update_or_notify(&mut self, new_cfg: AppConfig, context_log: &str) -> bool {
@@ -794,6 +974,10 @@ where
     }
 
     fn apply_live_config_to_coordinator(&mut self, new_cfg: &AppConfig) {
+        let prev_mode = self.coordinator.config().listening_mode;
+        let entering_auto_listen = prev_mode != ListeningMode::VoiceActivated
+            && new_cfg.listening_mode == ListeningMode::VoiceActivated;
+
         if self.coordinator.state().is_active() {
             if let Err(failure) = self.check_model_readiness(new_cfg) {
                 // Stop the running session/worker cleanly BEFORE updating the active profile so we
@@ -803,7 +987,18 @@ where
                     new_cfg.clone(),
                     "failed to store updated config while idle",
                 );
-                self.handle_readiness_failure(failure, updated);
+                match failure {
+                    ReadinessFailure::MissingModels(missing) => {
+                        let allow_auto_vad = updated
+                            && entering_auto_listen
+                            && !self.ctx.auto_start.is_manually_paused();
+                        let _ =
+                            self.handle_missing_models_failure(missing, allow_auto_vad, updated);
+                    }
+                    ReadinessFailure::VadInitFailed(err) => {
+                        self.handle_vad_init_failure(&err, updated);
+                    }
+                }
                 return;
             }
 
@@ -821,6 +1016,15 @@ where
                 new_cfg.clone(),
                 "failed to apply live config update",
             ) {
+                return;
+            }
+            if entering_auto_listen
+                && !self.ctx.auto_start.is_manually_paused()
+                && let Err(ReadinessFailure::MissingModels(missing)) =
+                    self.check_model_readiness(self.coordinator.config())
+                && missing.contains(&SILERO_VAD_PROFILE_ID)
+            {
+                let _ = self.handle_missing_models_failure(missing, true, true);
                 return;
             }
             if let AutoStartOutcome::Started {
@@ -1020,6 +1224,7 @@ where
                     "Model Download Complete",
                     &body,
                 );
+                self.sync_tray_mode();
             }
             Err(DownloadError::Cancelled) => {
                 self.ctx.download_errors.remove(&finished.profile_id);
@@ -1030,20 +1235,42 @@ where
                     "Download Cancelled",
                     format!("Cancelled download for {display_name}."),
                 );
+                self.sync_tray_mode();
             }
             Err(err) => {
                 let reason = err.to_string();
+                let is_silero_vad = finished.profile_id == SILERO_VAD_PROFILE_ID;
                 warn!(profile_id = %finished.profile_id, error = %reason, "model download failed");
                 self.ctx
                     .download_errors
                     .insert(finished.profile_id, reason.clone());
                 push_model_statuses(&self.ctx);
-                send_notification(
-                    &self.ctx.ui_handle,
-                    NotificationLevel::Error,
-                    "Model Download Failed",
-                    format!("{display_name}: {reason}"),
-                );
+
+                let message = format!("{display_name}: {reason}");
+                if is_silero_vad
+                    && self.coordinator.config().listening_mode == ListeningMode::VoiceActivated
+                    && !self.ctx.auto_start.is_manually_paused()
+                    && !self.coordinator.state().is_active()
+                {
+                    if let Err(coord_err) = self
+                        .coordinator
+                        .report_error("Model Download Failed", message)
+                    {
+                        warn!(
+                            error = %coord_err,
+                            "failed to report Silero VAD download failure to coordinator"
+                        );
+                    }
+                    self.ctx.auto_start.on_missing_models_blocked();
+                    self.sync_tray_mode();
+                } else {
+                    send_notification(
+                        &self.ctx.ui_handle,
+                        NotificationLevel::Error,
+                        "Model Download Failed",
+                        message,
+                    );
+                }
             }
         }
     }
@@ -1156,6 +1383,7 @@ where
             );
         }
         self.notify_acquisition_result(outcome, level, title, &body);
+        self.sync_tray_mode();
     }
 
     fn handle_rebuild_cache(&mut self) {
@@ -1189,6 +1417,7 @@ where
                 );
             }
         }
+        self.sync_tray_mode();
     }
 
     fn shutdown(&mut self) {
@@ -1237,21 +1466,11 @@ fn validate_and_persist_config(config: &AppConfig, ctx: &RuntimeContext) -> bool
     true
 }
 
-fn start_user_model_download(profile_id: String, ctx: &mut RuntimeContext) {
-    if ctx.active_downloads.contains_key(&profile_id) {
-        return;
-    }
-    let Some(spec) = find_profile(&profile_id) else {
-        send_notification(
-            &ctx.ui_handle,
-            NotificationLevel::Error,
-            "Unknown Model",
-            format!("Unknown model profile '{profile_id}'."),
-        );
-        return;
-    };
-
-    ctx.download_errors.remove(&profile_id);
+fn start_threaded_model_download(
+    spec: &'static ModelProfileSpec,
+    ctx: &mut RuntimeContext,
+) -> std::result::Result<(), String> {
+    let profile_id = spec.id.to_owned();
     let download_id = ctx.alloc_job_id();
     let cancel = Arc::new(AtomicBool::new(false));
     let expected_total = spec.total_size_bytes();
@@ -1338,19 +1557,9 @@ fn start_user_model_download(profile_id: String, ctx: &mut RuntimeContext) {
                     total_bytes,
                 },
             );
-            push_model_statuses(ctx);
+            Ok(())
         }
-        Err(err) => {
-            let msg = format!("Could not start download thread: {err}");
-            ctx.download_errors.insert(profile_id, msg.clone());
-            push_model_statuses(ctx);
-            send_notification(
-                &ctx.ui_handle,
-                NotificationLevel::Error,
-                "Model Download Failed",
-                msg,
-            );
-        }
+        Err(err) => Err(format!("Could not start download thread: {err}")),
     }
 }
 
@@ -1394,6 +1603,17 @@ fn join_active_import(ctx: &mut RuntimeContext) {
 }
 
 fn start_offline_import(folder: PathBuf, ctx: &mut RuntimeContext) {
+    start_offline_import_with(folder, ctx, |spec, source_dir, cache_dir| {
+        import_offline_profile(spec, source_dir, cache_dir).map(|_| ())
+    });
+}
+
+fn start_offline_import_with<F>(folder: PathBuf, ctx: &mut RuntimeContext, import_fn: F)
+where
+    F: Fn(&'static ModelProfileSpec, &Path, &Path) -> std::result::Result<(), DownloadError>
+        + Send
+        + 'static,
+{
     if ctx.active_import.is_some() {
         send_notification(
             &ctx.ui_handle,
@@ -1402,6 +1622,14 @@ fn start_offline_import(folder: PathBuf, ctx: &mut RuntimeContext) {
             "Wait for the current offline model import to finish before starting another.",
         );
         return;
+    }
+
+    if ctx.active_downloads.contains_key(SILERO_VAD_PROFILE_ID)
+        && find_profile(SILERO_VAD_PROFILE_ID)
+            .is_some_and(|vad_spec| find_offline_source_dir(&folder, vad_spec).is_some())
+    {
+        cancel_and_join_download(ctx, SILERO_VAD_PROFILE_ID);
+        push_model_statuses(ctx);
     }
 
     let import_id = ctx.alloc_job_id();
@@ -1430,8 +1658,8 @@ fn start_offline_import(folder: PathBuf, ctx: &mut RuntimeContext) {
                     ));
                     continue;
                 }
-                match import_offline_profile(spec, &source_dir, &cache_dir) {
-                    Ok(_) => {
+                match import_fn(spec, &source_dir, &cache_dir) {
+                    Ok(()) => {
                         imported_profile_ids.push(spec.id);
                         imported_names.push(spec.display_name);
                     }
@@ -1633,12 +1861,12 @@ mod tests {
 
     use super::*;
 
-    struct TestRuntimeHarness<V, I, C> {
+    struct TestRuntimeHarness<V, I, C, D = ThreadedModelDownloadStarter> {
         temp: tempfile::TempDir,
-        controller: RuntimeController<V, I, C>,
+        controller: RuntimeController<V, I, C, D>,
         loop_rx: audex_ui::UiLoopReceiver,
         _dl_rx: Receiver<DownloadFinished>,
-        _import_rx: Receiver<OfflineImportFinished>,
+        import_rx: Receiver<OfflineImportFinished>,
     }
 
     impl TestRuntimeHarness<RuntimeVad, ChildWorkerBackend, Option<DualWasapiCapture>> {
@@ -1647,32 +1875,34 @@ mod tests {
                 let vad = RuntimeVad::new(cache_dir.to_path_buf());
                 let worker_spec = WorkerLaunchSpec::current_exe(cache_dir).expect("worker spec");
                 let backend = ChildWorkerBackend::new(worker_spec);
-                (vad, backend, None)
+                (vad, backend, None, ThreadedModelDownloadStarter)
             })
         }
     }
 
-    impl TestRuntimeHarness<FakeVad, FakeInferenceBackend, FakeCapture> {
+    impl TestRuntimeHarness<FakeVad, FakeInferenceBackend, FakeCapture, FakeDownloadStarter> {
         fn with_fakes(initial_config: AppConfig) -> Self {
             Self::with_adapters(initial_config, |_| {
                 (
                     FakeVad::new(),
                     FakeInferenceBackend::default(),
                     FakeCapture::default(),
+                    FakeDownloadStarter::default(),
                 )
             })
         }
     }
 
-    impl<V, I, C> TestRuntimeHarness<V, I, C>
+    impl<V, I, C, D> TestRuntimeHarness<V, I, C, D>
     where
         V: VoiceActivityDetector + VadLoader + Clone,
         I: WorkerFallbackSource,
         C: CaptureController,
+        D: ModelDownloadStarter,
     {
         fn with_adapters(
             initial_config: AppConfig,
-            build_adapters: impl FnOnce(&Path) -> (V, I, C),
+            build_adapters: impl FnOnce(&Path) -> (V, I, C, D),
         ) -> Self {
             let temp = tempfile::tempdir().expect("tempdir");
             let config_dir = temp.path().join("config");
@@ -1689,7 +1919,7 @@ mod tests {
             let (ui_handle, loop_rx, _event_tx, _event_rx) = UiHandle::create_channels(64);
             let (dl_tx, dl_rx) = bounded(8);
             let (import_tx, import_rx) = bounded(8);
-            let (vad, backend, capture) = build_adapters(&cache_dir);
+            let (vad, backend, capture, download_starter) = build_adapters(&cache_dir);
             let vad_handle = vad.clone();
             let session_paths =
                 SessionPaths::from_app_dirs(user_documents_dir.clone(), &config_dir);
@@ -1728,10 +1958,11 @@ mod tests {
                     vad_handle,
                     coordinator,
                     capture,
+                    download_starter,
                 },
                 loop_rx,
                 _dl_rx: dl_rx,
-                _import_rx: import_rx,
+                import_rx,
             }
         }
 
@@ -1762,24 +1993,46 @@ mod tests {
         }
 
         fn complete_download(&mut self, profile_id: &str) -> Vec<UiCommand> {
-            let download_id = self.controller.ctx.alloc_job_id();
-            let total_bytes =
-                find_profile(profile_id).map_or(1, ModelProfileSpec::total_size_bytes);
-            self.controller.ctx.active_downloads.insert(
-                profile_id.to_owned(),
-                ActiveDownload {
-                    id: download_id,
-                    cancel: Arc::new(AtomicBool::new(false)),
-                    handle: None,
-                    bytes_downloaded: Arc::new(AtomicU64::new(total_bytes)),
-                    total_bytes: Arc::new(AtomicU64::new(total_bytes)),
-                },
-            );
+            let download_id =
+                if let Some(active) = self.controller.ctx.active_downloads.get(profile_id) {
+                    active.id
+                } else {
+                    let id = self.controller.ctx.alloc_job_id();
+                    let total_bytes =
+                        find_profile(profile_id).map_or(1, ModelProfileSpec::total_size_bytes);
+                    self.controller.ctx.active_downloads.insert(
+                        profile_id.to_owned(),
+                        ActiveDownload {
+                            id,
+                            cancel: Arc::new(AtomicBool::new(false)),
+                            handle: None,
+                            bytes_downloaded: Arc::new(AtomicU64::new(total_bytes)),
+                            total_bytes: Arc::new(AtomicU64::new(total_bytes)),
+                        },
+                    );
+                    id
+                };
             self.install_profile(profile_id);
             self.controller.handle_download_finished(DownloadFinished {
                 download_id,
                 profile_id: profile_id.to_owned(),
                 result: Ok(()),
+            });
+            self.drain_commands()
+        }
+
+        fn fail_active_download(&mut self, profile_id: &str, err: DownloadError) -> Vec<UiCommand> {
+            let download_id = self
+                .controller
+                .ctx
+                .active_downloads
+                .get(profile_id)
+                .unwrap_or_else(|| panic!("expected active download for '{profile_id}'"))
+                .id;
+            self.controller.handle_download_finished(DownloadFinished {
+                download_id,
+                profile_id: profile_id.to_owned(),
+                result: Err(err),
             });
             self.drain_commands()
         }
@@ -2256,6 +2509,37 @@ mod tests {
         fn notify_power_event(&self, _suspended: bool) {}
     }
 
+    #[derive(Debug, Default)]
+    struct FakeDownloadStarter {
+        started: Vec<String>,
+        start_error: Option<String>,
+    }
+
+    impl ModelDownloadStarter for FakeDownloadStarter {
+        fn start_download(
+            &mut self,
+            spec: &'static ModelProfileSpec,
+            ctx: &mut RuntimeContext,
+        ) -> std::result::Result<(), String> {
+            self.started.push(spec.id.to_owned());
+            if let Some(err) = &self.start_error {
+                return Err(err.clone());
+            }
+            let download_id = ctx.alloc_job_id();
+            ctx.active_downloads.insert(
+                spec.id.to_owned(),
+                ActiveDownload {
+                    id: download_id,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    handle: None,
+                    bytes_downloaded: Arc::new(AtomicU64::new(0)),
+                    total_bytes: Arc::new(AtomicU64::new(spec.total_size_bytes())),
+                },
+            );
+            Ok(())
+        }
+    }
+
     fn collect_notifications(commands: &[UiCommand]) -> Vec<&TrayNotification> {
         commands
             .iter()
@@ -2264,6 +2548,13 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    fn last_model_statuses(commands: &[UiCommand]) -> Option<&HashMap<String, ModelInstallStatus>> {
+        commands.iter().rev().find_map(|cmd| match cmd {
+            UiCommand::UpdateModelStatuses(statuses) => Some(statuses),
+            _ => None,
+        })
     }
 
     fn last_tray_update(
@@ -2924,6 +3215,866 @@ mod tests {
             !collect_notifications(&paused_import_cmds)[0]
                 .body
                 .contains(AUTO_START_LISTENING_NOTE)
+        );
+    }
+
+    #[test]
+    fn startup_auto_listen_with_asr_ready_auto_downloads_silero_vad_only_and_auto_starts() {
+        let mut harness = TestRuntimeHarness::with_fakes(AppConfig::default());
+        harness.install_profile(DEFAULT_ASR_PROFILE_ID);
+
+        let startup_cmds = harness.run_startup();
+
+        assert_eq!(
+            harness.controller.download_starter.started,
+            vec![SILERO_VAD_PROFILE_ID.to_owned()],
+            "startup in Auto-listen with ASR ready must auto-download Silero VAD only"
+        );
+        assert_eq!(
+            harness.controller.coordinator.state(),
+            &ListeningState::Idle
+        );
+        assert!(!harness.controller.capture.active);
+        assert_eq!(harness.controller.capture.start_attempts, 0);
+        assert!(harness.controller.ctx.auto_start.is_waiting_for_models());
+        assert!(!harness.controller.ctx.auto_start.is_manually_paused());
+        assert!(
+            collect_notifications(&startup_cmds).is_empty(),
+            "auto-VAD startup must stay silent without Models Required error: {startup_cmds:?}"
+        );
+
+        let (tray_state, tray_mode, tooltip) =
+            last_tray_update(&startup_cmds).expect("tray updated while downloading VAD");
+        assert_eq!(tray_state, TrayState::Idle);
+        assert_eq!(tray_mode, Some(ListeningMode::VoiceActivated));
+        assert_eq!(
+            tooltip,
+            format_tray_tooltip_downloading_vad(harness.controller.coordinator.config())
+        );
+
+        let statuses = last_model_statuses(&startup_cmds).expect("model statuses pushed");
+        assert!(matches!(
+            statuses.get(SILERO_VAD_PROFILE_ID),
+            Some(ModelInstallStatus::Downloading { .. })
+        ));
+
+        // Completing the automatic Silero VAD download auto-starts Monitoring.
+        let dl_cmds = harness.complete_download(SILERO_VAD_PROFILE_ID);
+        assert_eq!(
+            harness.controller.coordinator.state(),
+            &ListeningState::Monitoring
+        );
+        assert!(harness.controller.capture.active);
+        assert_eq!(harness.controller.capture.start_attempts, 1);
+        assert!(!harness.controller.ctx.auto_start.is_waiting_for_models());
+
+        let (state, _, tooltip) = last_tray_update(&dl_cmds).expect("tray updated to Monitoring");
+        assert_eq!(state, TrayState::Monitoring);
+        assert!(tooltip.contains("Monitoring"));
+
+        let notes = collect_notifications(&dl_cmds);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].level, NotificationLevel::Info);
+        assert_eq!(notes[0].title, "Model Download Complete");
+        assert!(notes[0].body.contains(AUTO_START_LISTENING_NOTE));
+    }
+
+    #[test]
+    fn startup_auto_listen_with_both_asr_and_vad_missing_downloads_vad_only_and_names_missing_asr()
+    {
+        let mut harness = TestRuntimeHarness::with_fakes(AppConfig::default());
+
+        let commands = harness.run_startup();
+
+        assert_eq!(
+            harness.controller.download_starter.started,
+            vec![SILERO_VAD_PROFILE_ID.to_owned()],
+            "only Silero VAD may auto-download; ASR profiles must never auto-download"
+        );
+        assert!(matches!(
+            harness.controller.coordinator.state(),
+            ListeningState::Error { .. }
+        ));
+        assert!(!harness.controller.capture.active);
+        assert!(harness.controller.ctx.auto_start.is_waiting_for_models());
+
+        let notes = collect_notifications(&commands);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].level, NotificationLevel::Error);
+        assert_eq!(notes[0].title, "Models Required");
+        assert!(
+            notes[0].body.contains("Streaming Bilingual EN/ZH"),
+            "Models Required must name active ASR profile, got: {}",
+            notes[0].body
+        );
+        assert!(
+            !notes[0].body.contains("Silero VAD"),
+            "Models Required must omit Silero VAD while auto-VAD is downloading, got: {}",
+            notes[0].body
+        );
+    }
+
+    #[test]
+    fn switching_always_on_to_auto_listen_while_active_triggers_auto_vad() {
+        // 1. Active Always-on (Listening) -> SetMode(VoiceActivated) with VAD missing.
+        let cfg = AppConfig {
+            listening_mode: ListeningMode::AlwaysOn,
+            ..AppConfig::default()
+        };
+        let mut active_harness = TestRuntimeHarness::with_fakes(cfg.clone());
+        active_harness.install_profile(DEFAULT_ASR_PROFILE_ID);
+        let _ = active_harness.run_startup();
+        assert_eq!(
+            active_harness.controller.coordinator.state(),
+            &ListeningState::Listening
+        );
+        assert!(
+            active_harness
+                .controller
+                .download_starter
+                .started
+                .is_empty(),
+            "Always-on startup must not start downloads"
+        );
+
+        let switch_cmds =
+            active_harness.send_event(UiEvent::SetMode(ListeningMode::VoiceActivated));
+        assert_eq!(
+            active_harness.controller.download_starter.started,
+            vec![SILERO_VAD_PROFILE_ID.to_owned()]
+        );
+        assert_eq!(
+            active_harness.controller.coordinator.state(),
+            &ListeningState::Idle
+        );
+        assert!(!active_harness.controller.capture.active);
+        assert!(
+            active_harness
+                .controller
+                .ctx
+                .auto_start
+                .is_waiting_for_models()
+        );
+        assert!(
+            collect_notifications(&switch_cmds).is_empty(),
+            "switching to Auto-listen while auto-VAD downloads must not flash Models Required: {switch_cmds:?}"
+        );
+        let (state, mode, tooltip) = last_tray_update(&switch_cmds).expect("tray updated");
+        assert_eq!(state, TrayState::Idle);
+        assert_eq!(mode, Some(ListeningMode::VoiceActivated));
+        assert_eq!(
+            tooltip,
+            format_tray_tooltip_downloading_vad(active_harness.controller.coordinator.config())
+        );
+
+        let dl_cmds = active_harness.complete_download(SILERO_VAD_PROFILE_ID);
+        assert_eq!(
+            active_harness.controller.coordinator.state(),
+            &ListeningState::Monitoring
+        );
+        assert!(active_harness.controller.capture.active);
+        assert!(
+            collect_notifications(&dl_cmds)[0]
+                .body
+                .contains(AUTO_START_LISTENING_NOTE)
+        );
+
+        // 2. Active Always-on -> SaveConfig switching into VoiceActivated with VAD missing.
+        let mut save_harness = TestRuntimeHarness::with_fakes(cfg);
+        save_harness.install_profile(DEFAULT_ASR_PROFILE_ID);
+        let _ = save_harness.run_startup();
+        let mut updated_cfg = save_harness.controller.coordinator.config().clone();
+        updated_cfg.listening_mode = ListeningMode::VoiceActivated;
+        let save_cmds = save_harness.send_event(UiEvent::SaveConfig(updated_cfg));
+        assert_eq!(
+            save_harness.controller.download_starter.started,
+            vec![SILERO_VAD_PROFILE_ID.to_owned()]
+        );
+        assert_eq!(
+            save_harness.controller.coordinator.state(),
+            &ListeningState::Idle
+        );
+        assert!(
+            collect_notifications(&save_cmds).is_empty(),
+            "SaveConfig mode switch while auto-VAD downloads must not emit error: {save_cmds:?}"
+        );
+        let _ = save_harness.complete_download(SILERO_VAD_PROFILE_ID);
+        assert_eq!(
+            save_harness.controller.coordinator.state(),
+            &ListeningState::Monitoring
+        );
+    }
+
+    #[test]
+    fn switching_always_on_to_auto_listen_while_inactive_triggers_auto_vad() {
+        let cfg = AppConfig {
+            listening_mode: ListeningMode::AlwaysOn,
+            ..AppConfig::default()
+        };
+
+        // 1. Inactive & not manually paused in Always-on -> SetMode(VoiceActivated) with ASR
+        //    installed and VAD missing: starts auto-VAD and auto-starts Monitoring on completion.
+        let mut idle_harness = TestRuntimeHarness::with_fakes(cfg.clone());
+        idle_harness.install_profile(DEFAULT_ASR_PROFILE_ID);
+        assert_eq!(
+            idle_harness.controller.coordinator.state(),
+            &ListeningState::Idle
+        );
+        let idle_switch_cmds =
+            idle_harness.send_event(UiEvent::SetMode(ListeningMode::VoiceActivated));
+        assert_eq!(
+            idle_harness.controller.download_starter.started,
+            vec![SILERO_VAD_PROFILE_ID.to_owned()]
+        );
+        assert_eq!(
+            idle_harness.controller.coordinator.state(),
+            &ListeningState::Idle
+        );
+        assert!(
+            idle_harness
+                .controller
+                .ctx
+                .auto_start
+                .is_waiting_for_models()
+        );
+        assert!(
+            collect_notifications(&idle_switch_cmds).is_empty(),
+            "idle switch to Auto-listen while auto-VAD downloads must stay silent: {idle_switch_cmds:?}"
+        );
+        let (_, _, idle_tooltip) = last_tray_update(&idle_switch_cmds).expect("tray updated");
+        assert_eq!(
+            idle_tooltip,
+            format_tray_tooltip_downloading_vad(idle_harness.controller.coordinator.config())
+        );
+
+        let idle_dl_cmds = idle_harness.complete_download(SILERO_VAD_PROFILE_ID);
+        assert_eq!(
+            idle_harness.controller.coordinator.state(),
+            &ListeningState::Monitoring
+        );
+        assert!(idle_harness.controller.capture.active);
+        assert!(
+            collect_notifications(&idle_dl_cmds)[0]
+                .body
+                .contains(AUTO_START_LISTENING_NOTE)
+        );
+
+        // 2. Waiting in Always-on with missing ASR -> SetMode(VoiceActivated) with VAD missing:
+        //    starts auto-VAD ONLY and reports missing ASR.
+        let mut waiting_harness = TestRuntimeHarness::with_fakes(cfg);
+        let _ = waiting_harness.run_startup();
+        assert!(
+            waiting_harness
+                .controller
+                .download_starter
+                .started
+                .is_empty(),
+            "Always-on missing ASR startup must not start downloads"
+        );
+        let wait_switch_cmds =
+            waiting_harness.send_event(UiEvent::SetMode(ListeningMode::VoiceActivated));
+        assert_eq!(
+            waiting_harness.controller.download_starter.started,
+            vec![SILERO_VAD_PROFILE_ID.to_owned()]
+        );
+        assert!(matches!(
+            waiting_harness.controller.coordinator.state(),
+            ListeningState::Error { .. }
+        ));
+        let notes = collect_notifications(&wait_switch_cmds);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].title, "Models Required");
+        assert!(notes[0].body.contains("Streaming Bilingual EN/ZH"));
+        assert!(!notes[0].body.contains("Silero VAD"));
+    }
+
+    #[test]
+    fn auto_vad_download_failure_reports_error_and_recovers_via_retry_or_start_listening() {
+        // 1. Recovery via Retry button (`UiEvent::DownloadModel("silero-vad-v6.3")`).
+        let mut retry_harness = TestRuntimeHarness::with_fakes(AppConfig::default());
+        retry_harness.install_profile(DEFAULT_ASR_PROFILE_ID);
+        let _ = retry_harness.run_startup();
+
+        let fail_cmds = retry_harness.fail_active_download(
+            SILERO_VAD_PROFILE_ID,
+            DownloadError::Http("network unreachable".to_owned()),
+        );
+        assert!(matches!(
+            retry_harness.controller.coordinator.state(),
+            ListeningState::Error { .. }
+        ));
+        assert!(
+            retry_harness
+                .controller
+                .ctx
+                .auto_start
+                .is_waiting_for_models()
+        );
+        assert!(!retry_harness.controller.ctx.auto_start.is_manually_paused());
+        let (state, _, _) = last_tray_update(&fail_cmds).expect("tray transitioned to Error");
+        assert_eq!(state, TrayState::Error);
+
+        let statuses = last_model_statuses(&fail_cmds).expect("model statuses updated on error");
+        assert!(matches!(
+            statuses.get(SILERO_VAD_PROFILE_ID),
+            Some(ModelInstallStatus::Error(msg)) if msg.contains("network unreachable")
+        ));
+
+        let fail_notes = collect_notifications(&fail_cmds);
+        assert_eq!(
+            fail_notes.len(),
+            1,
+            "VAD failure must emit exactly one Error notification: {fail_notes:?}"
+        );
+        assert_eq!(fail_notes[0].level, NotificationLevel::Error);
+        assert_eq!(fail_notes[0].title, "Model Download Failed");
+        assert!(fail_notes[0].body.contains("Silero VAD v6.3 (VAD)"));
+        assert!(fail_notes[0].body.contains("network unreachable"));
+
+        let retry_cmds =
+            retry_harness.send_event(UiEvent::DownloadModel(SILERO_VAD_PROFILE_ID.to_owned()));
+        assert_eq!(retry_harness.controller.download_starter.started.len(), 2);
+        assert_eq!(
+            retry_harness.controller.coordinator.state(),
+            &ListeningState::Idle
+        );
+        let (retry_state, _, retry_tooltip) =
+            last_tray_update(&retry_cmds).expect("tray updated on Retry");
+        assert_eq!(retry_state, TrayState::Idle);
+        assert_eq!(
+            retry_tooltip,
+            format_tray_tooltip_downloading_vad(retry_harness.controller.coordinator.config())
+        );
+
+        let recovered_cmds = retry_harness.complete_download(SILERO_VAD_PROFILE_ID);
+        assert_eq!(
+            retry_harness.controller.coordinator.state(),
+            &ListeningState::Monitoring
+        );
+        assert!(retry_harness.controller.capture.active);
+        assert!(
+            collect_notifications(&recovered_cmds)[0]
+                .body
+                .contains(AUTO_START_LISTENING_NOTE)
+        );
+
+        // 2. Recovery via tray `Start Listening` (`UiEvent::StartListening`).
+        let mut start_harness = TestRuntimeHarness::with_fakes(AppConfig::default());
+        start_harness.install_profile(DEFAULT_ASR_PROFILE_ID);
+        let _ = start_harness.run_startup();
+        let _ = start_harness.fail_active_download(
+            SILERO_VAD_PROFILE_ID,
+            DownloadError::Http("connection reset".to_owned()),
+        );
+        assert!(matches!(
+            start_harness.controller.coordinator.state(),
+            ListeningState::Error { .. }
+        ));
+
+        let restart_cmds = start_harness.send_event(UiEvent::StartListening);
+        assert_eq!(start_harness.controller.download_starter.started.len(), 2);
+        assert_eq!(
+            start_harness.controller.coordinator.state(),
+            &ListeningState::Idle
+        );
+        assert!(
+            collect_notifications(&restart_cmds).is_empty(),
+            "StartListening retry while auto-VAD downloads must not emit error: {restart_cmds:?}"
+        );
+        let (restart_state, _, restart_tooltip) =
+            last_tray_update(&restart_cmds).expect("tray updated on StartListening retry");
+        assert_eq!(restart_state, TrayState::Idle);
+        assert_eq!(
+            restart_tooltip,
+            format_tray_tooltip_downloading_vad(start_harness.controller.coordinator.config())
+        );
+
+        let start_recovered_cmds = start_harness.complete_download(SILERO_VAD_PROFILE_ID);
+        assert_eq!(
+            start_harness.controller.coordinator.state(),
+            &ListeningState::Monitoring
+        );
+        assert!(start_harness.controller.capture.active);
+        assert!(
+            collect_notifications(&start_recovered_cmds)[0]
+                .body
+                .contains(AUTO_START_LISTENING_NOTE)
+        );
+    }
+
+    #[test]
+    fn start_listening_with_missing_asr_in_always_on_names_asr_with_zero_auto_downloads() {
+        let mut cfg = AppConfig {
+            listening_mode: ListeningMode::AlwaysOn,
+            ..AppConfig::default()
+        };
+        cfg.set_active_model_profile("streaming-en")
+            .expect("set streaming-en");
+        let mut harness = TestRuntimeHarness::with_fakes(cfg);
+
+        let commands = harness.send_event(UiEvent::StartListening);
+
+        assert!(
+            harness.controller.download_starter.started.is_empty(),
+            "Always-on must never trigger automatic downloads"
+        );
+        assert!(matches!(
+            harness.controller.coordinator.state(),
+            ListeningState::Error { .. }
+        ));
+        assert!(!harness.controller.capture.active);
+        assert!(harness.controller.ctx.auto_start.is_waiting_for_models());
+
+        let notes = collect_notifications(&commands);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].level, NotificationLevel::Error);
+        assert_eq!(notes[0].title, "Models Required");
+        assert!(
+            notes[0].body.contains("Streaming English"),
+            "Models Required must name configured active ASR profile, got: {}",
+            notes[0].body
+        );
+        assert!(
+            !notes[0].body.contains("Silero VAD"),
+            "Always-on must not require Silero VAD, got: {}",
+            notes[0].body
+        );
+    }
+
+    #[test]
+    fn stop_listening_while_auto_vad_downloading_enforces_manual_pause_when_vad_finishes() {
+        let mut harness = TestRuntimeHarness::with_fakes(AppConfig::default());
+        harness.install_profile(DEFAULT_ASR_PROFILE_ID);
+        let _ = harness.run_startup();
+        assert!(
+            harness
+                .controller
+                .ctx
+                .active_downloads
+                .contains_key(SILERO_VAD_PROFILE_ID)
+        );
+
+        let stop_cmds = harness.send_event(UiEvent::StopListening);
+        assert!(harness.controller.ctx.auto_start.is_manually_paused());
+        assert!(!harness.controller.ctx.auto_start.is_waiting_for_models());
+        let (state, _, tooltip) = last_tray_update(&stop_cmds).expect("tray updated on stop");
+        assert_eq!(state, TrayState::Idle);
+        assert!(
+            !tooltip.contains("Downloading Silero VAD"),
+            "manual pause must clear downloading-VAD tooltip, got: {tooltip}"
+        );
+
+        // Background VAD download finishes caching, but manual pause blocks auto-start.
+        let dl_cmds = harness.complete_download(SILERO_VAD_PROFILE_ID);
+        assert_eq!(
+            harness.controller.coordinator.state(),
+            &ListeningState::Idle
+        );
+        assert!(!harness.controller.capture.active);
+        assert_eq!(harness.controller.capture.start_attempts, 0);
+        let notes = collect_notifications(&dl_cmds);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].title, "Model Download Complete");
+        assert!(!notes[0].body.contains(AUTO_START_LISTENING_NOTE));
+    }
+
+    #[test]
+    fn switching_auto_listen_to_always_on_while_auto_vad_downloading_starts_listening_immediately()
+    {
+        let mut harness = TestRuntimeHarness::with_fakes(AppConfig::default());
+        harness.install_profile(DEFAULT_ASR_PROFILE_ID);
+        let _ = harness.run_startup();
+        assert_eq!(
+            harness.controller.coordinator.state(),
+            &ListeningState::Idle
+        );
+        assert!(
+            harness
+                .controller
+                .ctx
+                .active_downloads
+                .contains_key(SILERO_VAD_PROFILE_ID)
+        );
+
+        let switch_cmds = harness.send_event(UiEvent::SetMode(ListeningMode::AlwaysOn));
+        assert_eq!(
+            harness.controller.coordinator.state(),
+            &ListeningState::Listening
+        );
+        assert!(harness.controller.capture.active);
+        assert!(
+            harness
+                .controller
+                .coordinator
+                .inference_mut()
+                .is_worker_running()
+        );
+        assert!(
+            harness
+                .controller
+                .ctx
+                .active_downloads
+                .contains_key(SILERO_VAD_PROFILE_ID),
+            "in-flight Silero VAD download should continue quietly in background"
+        );
+        let (state, mode, _) = last_tray_update(&switch_cmds).expect("tray updated to Listening");
+        assert_eq!(state, TrayState::Listening);
+        assert_eq!(mode, Some(ListeningMode::AlwaysOn));
+
+        // VAD finishes quietly while Always-on Listening stays uninterrupted.
+        let dl_cmds = harness.complete_download(SILERO_VAD_PROFILE_ID);
+        assert_eq!(
+            harness.controller.coordinator.state(),
+            &ListeningState::Listening
+        );
+        assert!(harness.controller.capture.active);
+        let notes = collect_notifications(&dl_cmds);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].title, "Model Download Complete");
+        assert!(!notes[0].body.contains(AUTO_START_LISTENING_NOTE));
+    }
+
+    #[test]
+    fn rebuild_cache_in_auto_listen_does_not_trigger_auto_vad_redownload_loop() {
+        let mut harness = TestRuntimeHarness::with_fakes(AppConfig::default());
+        rebuild_model_cache(&harness.controller.ctx.cache_dir).expect("initialize cache marker");
+        harness.install_profile(SILERO_VAD_PROFILE_ID);
+        harness.install_profile(DEFAULT_ASR_PROFILE_ID);
+        let _ = harness.run_startup();
+        assert_eq!(
+            harness.controller.coordinator.state(),
+            &ListeningState::Monitoring
+        );
+        assert!(
+            harness.controller.download_starter.started.is_empty(),
+            "startup with ready models must not start downloads"
+        );
+
+        let rebuild_cmds = harness.send_event(UiEvent::RebuildCache);
+        assert_eq!(
+            harness.controller.coordinator.state(),
+            &ListeningState::Idle
+        );
+        assert!(!harness.controller.capture.active);
+        assert!(harness.controller.ctx.auto_start.is_waiting_for_models());
+        assert!(!harness.controller.ctx.auto_start.is_manually_paused());
+        assert!(
+            !is_profile_installed(&harness.controller.ctx.cache_dir, SILERO_VAD_PROFILE_ID),
+            "Rebuild Cache must clear Silero VAD from disk"
+        );
+        assert!(
+            !is_profile_installed(&harness.controller.ctx.cache_dir, DEFAULT_ASR_PROFILE_ID),
+            "Rebuild Cache must clear ASR profile from disk"
+        );
+        assert!(
+            harness.controller.download_starter.started.is_empty(),
+            "Rebuild Cache must not trigger an automatic Silero VAD re-download loop"
+        );
+        assert!(harness.controller.ctx.active_downloads.is_empty());
+        assert!(
+            collect_notifications(&rebuild_cmds)
+                .iter()
+                .any(|note| note.title == "Model Cache Rebuilt"),
+            "expected Model Cache Rebuilt notification, got: {rebuild_cmds:?}"
+        );
+    }
+
+    #[test]
+    fn duplicate_auto_vad_triggers_are_deduplicated_into_a_single_download() {
+        let mut harness = TestRuntimeHarness::with_fakes(AppConfig::default());
+        harness.install_profile(DEFAULT_ASR_PROFILE_ID);
+
+        // 1. Startup initiates the single Silero VAD download.
+        let _ = harness.run_startup();
+        assert_eq!(
+            harness.controller.download_starter.started,
+            vec![SILERO_VAD_PROFILE_ID.to_owned()]
+        );
+
+        // 2. Subsequent StartListening, Retry DownloadModel, and repeated startup triggers
+        //    must all deduplicate into the active download.
+        let start_cmds = harness.send_event(UiEvent::StartListening);
+        assert!(
+            collect_notifications(&start_cmds).is_empty(),
+            "duplicate StartListening while VAD is downloading must stay silent: {start_cmds:?}"
+        );
+
+        let retry_cmds =
+            harness.send_event(UiEvent::DownloadModel(SILERO_VAD_PROFILE_ID.to_owned()));
+        assert!(
+            collect_notifications(&retry_cmds).is_empty(),
+            "duplicate DownloadModel while VAD is downloading must stay silent: {retry_cmds:?}"
+        );
+
+        assert_eq!(
+            harness.controller.download_starter.started,
+            vec![SILERO_VAD_PROFILE_ID.to_owned()],
+            "duplicate VAD download triggers must deduplicate into one active download"
+        );
+        assert_eq!(harness.controller.ctx.active_downloads.len(), 1);
+    }
+
+    #[test]
+    fn auto_vad_spawn_failure_names_silero_vad_in_models_required() {
+        let mut harness = TestRuntimeHarness::with_fakes(AppConfig::default());
+        harness.install_profile(DEFAULT_ASR_PROFILE_ID);
+        harness.controller.download_starter.start_error =
+            Some("Could not start download thread: os error".to_owned());
+
+        let commands = harness.run_startup();
+
+        assert!(matches!(
+            harness.controller.coordinator.state(),
+            ListeningState::Error { .. }
+        ));
+        assert!(harness.controller.ctx.active_downloads.is_empty());
+        assert!(harness.controller.ctx.auto_start.is_waiting_for_models());
+
+        let notes = collect_notifications(&commands);
+        assert_eq!(
+            notes.len(),
+            1,
+            "auto-VAD spawn failure should emit single Models Required error: {notes:?}"
+        );
+        assert_eq!(notes[0].title, "Models Required");
+        assert!(
+            notes[0].body.contains("Silero VAD v6.3 (VAD)"),
+            "Models Required must name Silero VAD when it failed to start downloading: {}",
+            notes[0].body
+        );
+    }
+
+    #[test]
+    fn offline_import_with_silero_vad_cancels_active_auto_vad_and_auto_starts() {
+        let mut harness = TestRuntimeHarness::with_fakes(AppConfig::default());
+        harness.install_profile(DEFAULT_ASR_PROFILE_ID);
+
+        let _ = harness.run_startup();
+        let vad_cancel = Arc::clone(
+            &harness
+                .controller
+                .ctx
+                .active_downloads
+                .get(SILERO_VAD_PROFILE_ID)
+                .expect("auto-VAD download active on startup")
+                .cancel,
+        );
+        assert!(!vad_cancel.load(Ordering::Acquire));
+
+        let offline_dir = harness.temp.path().join("offline_vad_bundle");
+        let vad_spec = find_profile(SILERO_VAD_PROFILE_ID).expect("silero-vad-v6.3 in catalog");
+        let vad_subdir = offline_dir.join(vad_spec.id);
+        fs::create_dir_all(&vad_subdir).expect("create offline VAD subdir");
+        for file in vad_spec.files {
+            fs::write(vad_subdir.join(file.relative_path), b"offline-vad-stub")
+                .expect("write offline VAD stub");
+        }
+
+        start_offline_import_with(
+            offline_dir,
+            &mut harness.controller.ctx,
+            |spec, _source_dir, cache_dir| {
+                install_stub_profile(cache_dir, spec.id);
+                Ok(())
+            },
+        );
+
+        assert!(
+            vad_cancel.load(Ordering::Acquire),
+            "offline import containing Silero VAD must cancel the background auto-VAD download"
+        );
+        assert!(
+            !harness
+                .controller
+                .ctx
+                .active_downloads
+                .contains_key(SILERO_VAD_PROFILE_ID),
+            "active auto-VAD download must be removed before spawning offline import"
+        );
+
+        let finished = harness
+            .import_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("offline import thread finished");
+        assert!(
+            finished.failed_profiles.is_empty(),
+            "offline import of Silero VAD must not fail with 'cancel it first': {:?}",
+            finished.failed_profiles
+        );
+        assert_eq!(finished.imported_profile_ids, vec![SILERO_VAD_PROFILE_ID]);
+
+        let _ = harness.drain_commands();
+        harness.controller.handle_offline_import_finished(&finished);
+        let cmds = harness.drain_commands();
+
+        assert_eq!(
+            harness.controller.coordinator.state(),
+            &ListeningState::Monitoring
+        );
+        assert!(harness.controller.capture.active);
+        assert!(!harness.controller.ctx.auto_start.is_waiting_for_models());
+        let (state, _, _) = last_tray_update(&cmds).expect("tray updated to Monitoring");
+        assert_eq!(state, TrayState::Monitoring);
+        let notes = collect_notifications(&cmds);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].title, "Offline Models Imported");
+        assert!(notes[0].body.contains(AUTO_START_LISTENING_NOTE));
+    }
+
+    #[test]
+    fn model_downloads_are_blocked_while_offline_import_is_active() {
+        let mut harness = TestRuntimeHarness::with_fakes(AppConfig::default());
+        harness.controller.ctx.active_import = Some(ActiveOfflineImport {
+            id: 99,
+            handle: None,
+        });
+
+        // 1. User-triggered download emits an Info notification and does not spawn a download.
+        let user_cmds = harness.send_event(UiEvent::DownloadModel("streaming-en".to_owned()));
+        assert!(
+            harness.controller.download_starter.started.is_empty(),
+            "user download must not spawn while offline import is active"
+        );
+        assert!(harness.controller.ctx.active_downloads.is_empty());
+        let notes = collect_notifications(&user_cmds);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].level, NotificationLevel::Info);
+        assert_eq!(notes[0].title, "Offline Import In Progress");
+        assert!(
+            notes[0]
+                .body
+                .contains("Wait for the current offline model import")
+        );
+
+        // 2. Automatic silent VAD download returns false quietly without spawning or extra info.
+        let auto_started = harness
+            .controller
+            .start_model_download(SILERO_VAD_PROFILE_ID, false);
+        assert!(!auto_started);
+        assert!(
+            harness.controller.download_starter.started.is_empty(),
+            "automatic VAD download must not spawn while offline import is active"
+        );
+        assert!(harness.drain_commands().is_empty());
+    }
+
+    #[test]
+    fn active_asr_becoming_ready_while_auto_vad_downloads_clears_stale_error_to_idle() {
+        // 1. Set Active on an installed ASR while auto-VAD is still downloading.
+        let mut set_active_harness = TestRuntimeHarness::with_fakes(AppConfig::default());
+        set_active_harness.install_profile("streaming-en");
+        let _ = set_active_harness.run_startup();
+        assert!(matches!(
+            set_active_harness.controller.coordinator.state(),
+            ListeningState::Error { .. }
+        ));
+        assert!(
+            set_active_harness
+                .controller
+                .ctx
+                .active_downloads
+                .contains_key(SILERO_VAD_PROFILE_ID)
+        );
+        assert!(
+            set_active_harness
+                .controller
+                .ctx
+                .auto_start
+                .is_waiting_for_models()
+        );
+
+        let set_cmds = set_active_harness.send_set_active("streaming-en");
+        assert_eq!(
+            set_active_harness.controller.coordinator.state(),
+            &ListeningState::Idle
+        );
+        assert!(
+            set_active_harness
+                .controller
+                .ctx
+                .auto_start
+                .is_waiting_for_models(),
+            "clearing stale error must keep waiting_for_models armed"
+        );
+        assert!(
+            !set_active_harness
+                .controller
+                .ctx
+                .auto_start
+                .is_manually_paused(),
+            "clearing stale error must not set manual pause"
+        );
+        let (state, mode, tooltip) =
+            last_tray_update(&set_cmds).expect("tray updated after Set Active");
+        assert_eq!(state, TrayState::Idle);
+        assert_eq!(mode, Some(ListeningMode::VoiceActivated));
+        assert_eq!(
+            tooltip,
+            format_tray_tooltip_downloading_vad(set_active_harness.controller.coordinator.config())
+        );
+
+        // Once the in-flight VAD download finishes, Monitoring still auto-starts cleanly.
+        let _ = set_active_harness.complete_download(SILERO_VAD_PROFILE_ID);
+        assert_eq!(
+            set_active_harness.controller.coordinator.state(),
+            &ListeningState::Monitoring
+        );
+        assert!(set_active_harness.controller.capture.active);
+
+        // 2. Completing an explicit ASR download while auto-VAD is still downloading.
+        let mut dl_harness = TestRuntimeHarness::with_fakes(AppConfig::default());
+        let _ = dl_harness.run_startup();
+        assert!(matches!(
+            dl_harness.controller.coordinator.state(),
+            ListeningState::Error { .. }
+        ));
+        let dl_cmds = dl_harness.complete_download(DEFAULT_ASR_PROFILE_ID);
+        assert_eq!(
+            dl_harness.controller.coordinator.state(),
+            &ListeningState::Idle
+        );
+        assert!(dl_harness.controller.ctx.auto_start.is_waiting_for_models());
+        assert!(!dl_harness.controller.ctx.auto_start.is_manually_paused());
+        let (dl_state, _, dl_tooltip) =
+            last_tray_update(&dl_cmds).expect("tray updated after ASR download");
+        assert_eq!(dl_state, TrayState::Idle);
+        assert_eq!(
+            dl_tooltip,
+            format_tray_tooltip_downloading_vad(dl_harness.controller.coordinator.config())
+        );
+
+        // 3. Completing an offline import of the active ASR while auto-VAD is still downloading.
+        let mut import_harness = TestRuntimeHarness::with_fakes(AppConfig::default());
+        let _ = import_harness.run_startup();
+        assert!(matches!(
+            import_harness.controller.coordinator.state(),
+            ListeningState::Error { .. }
+        ));
+        let import_cmds = import_harness.complete_offline_import(&[DEFAULT_ASR_PROFILE_ID]);
+        assert_eq!(
+            import_harness.controller.coordinator.state(),
+            &ListeningState::Idle
+        );
+        assert!(
+            import_harness
+                .controller
+                .ctx
+                .auto_start
+                .is_waiting_for_models()
+        );
+        assert!(
+            !import_harness
+                .controller
+                .ctx
+                .auto_start
+                .is_manually_paused()
+        );
+        let (imp_state, _, imp_tooltip) =
+            last_tray_update(&import_cmds).expect("tray updated after ASR offline import");
+        assert_eq!(imp_state, TrayState::Idle);
+        assert_eq!(
+            imp_tooltip,
+            format_tray_tooltip_downloading_vad(import_harness.controller.coordinator.config())
         );
     }
 }

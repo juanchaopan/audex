@@ -11,6 +11,7 @@ pub use auto_start::{AUTO_START_LISTENING_NOTE, AutoStartPolicy, append_auto_sta
 pub use coordinator::{
     FALLBACK_TRANSCRIPTS_SUBDIR, PipelineError, SessionCoordinator, SessionPaths,
     VAD_SPEECH_THRESHOLD, active_model_display_name, format_tray_tooltip,
+    format_tray_tooltip_downloading_vad,
 };
 pub use ring_buffer::{PRE_SPEECH_MAX_SAMPLES_PER_SOURCE, PreSpeechRingBuffer, SAMPLE_RATE_16K_HZ};
 pub use state_machine::{

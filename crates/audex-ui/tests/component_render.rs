@@ -7,13 +7,23 @@ use std::path::PathBuf;
 use audex_core::config::AppConfig;
 use audex_core::ports::{OverlayPresenter, SpeakerLabel, SubtitleLine, SubtitleSnapshot};
 use audex_ui::{
-    ALL_TRAY_STATES, OwnedIcon, PNG_MAGIC, UiError, UiEvent, WarpOverlayPresenter,
-    Win32SettingsWindow, create_tray_hicon, decode_png_rgba, render_subtitle_snapshot_png,
-    render_subtitle_surface_png, render_tray_icon_rgba, render_tray_states_strip_png,
+    ALL_TRAY_STATES, OwnedIcon, PNG_MAGIC, SETTINGS_LOGICAL_CLIENT_HEIGHT,
+    SETTINGS_LOGICAL_CLIENT_WIDTH, UiError, UiEvent, WarpOverlayPresenter, Win32SettingsWindow,
+    compute_settings_outer_size, compute_settings_outer_size_for_work_area, create_tray_hicon,
+    decode_png_rgba, render_subtitle_snapshot_png, render_subtitle_surface_png,
+    render_tray_icon_rgba, render_tray_states_strip_png, scale_logical_px,
 };
 use crossbeam_channel::bounded;
-use windows::Win32::Foundation::WPARAM;
-use windows::Win32::UI::WindowsAndMessaging::{ICON_BIG, ICON_SMALL, SendMessageW, WM_GETICON};
+use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
+};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GW_CHILD, GW_HWNDNEXT, GWL_STYLE, GetClientRect, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    ICON_BIG, ICON_SMALL, SendMessageW, WM_DPICHANGED, WM_GETICON, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS,
+};
 
 const BANNER_TEXT: &str = "Audex \u{2014} Ready";
 const BANNER_WIDTH: u32 = 480;
@@ -315,4 +325,125 @@ fn settings_window_attaches_audex_big_and_small_icons() {
         icon_small.0, 0,
         "Settings window must attach a valid ICON_SMALL Audex icon"
     );
+}
+
+#[test]
+fn settings_window_hidpi_client_sizing_and_clipping_flags() {
+    let (event_tx, _event_rx) = bounded::<UiEvent>(8);
+    let settings = Win32SettingsWindow::create(
+        &AppConfig::default(),
+        PathBuf::from(r"C:\Users\Alex\Documents\Audex Transcripts"),
+        event_tx,
+    )
+    .expect("create hidden Win32SettingsWindow");
+
+    // SAFETY: `settings.hwnd()` is a valid top-level window handle on the current thread.
+    let top_style = unsafe { GetWindowLongPtrW(settings.hwnd(), GWL_STYLE) }.cast_unsigned();
+    assert_ne!(
+        top_style & (WS_CLIPCHILDREN.0 as usize),
+        0,
+        "Settings top-level window must set WS_CLIPCHILDREN"
+    );
+
+    // Every child control must include `WS_CLIPSIBLINGS` so sibling controls never overpaint
+    // each other when switching tabs or repainting live progress.
+    let mut child_count = 0_usize;
+    // SAFETY: `settings.hwnd()` is valid; `GetWindow(..., GW_CHILD)` returns the first child.
+    let mut cur = unsafe { GetWindow(settings.hwnd(), GW_CHILD) }.ok();
+    while let Some(child) = cur {
+        if child.is_invalid() {
+            break;
+        }
+        child_count += 1;
+        // SAFETY: `child` is a valid child window handle owned by `settings`.
+        let child_style = unsafe { GetWindowLongPtrW(child, GWL_STYLE) }.cast_unsigned();
+        assert_ne!(
+            child_style & (WS_CLIPSIBLINGS.0 as usize),
+            0,
+            "every Settings child control must set WS_CLIPSIBLINGS"
+        );
+        // SAFETY: `child` is valid; `GW_HWNDNEXT` iterates sibling controls.
+        cur = unsafe { GetWindow(child, GW_HWNDNEXT) }.ok();
+    }
+    assert!(
+        child_count >= 30,
+        "expected full Settings control tree, found only {child_count} child controls"
+    );
+
+    // Verify unconstrained HiDPI outer sizing fits 1920x1080 @ 150% and 2560x1440 @ 200%,
+    // and tight work-area clamping fits 1920x1080 @ 200% (1920x1008 taskbar work area).
+    let (w_144, h_144) = compute_settings_outer_size(144).expect("144 DPI outer size");
+    assert!(w_144 <= 1920 && h_144 <= 1008);
+    let (w_192, h_192) = compute_settings_outer_size(192).expect("192 DPI outer size");
+    assert!(w_192 <= 2560 && h_192 <= 1344);
+    let tight_1080_wa = RECT {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1008,
+    };
+    let (clamped_w, clamped_h) =
+        compute_settings_outer_size_for_work_area(192, Some(tight_1080_wa))
+            .expect("clamped 192 DPI outer size");
+    assert!(clamped_w <= 1920 && clamped_h <= 1008);
+
+    for dpi in [96_u32, 120, 144, 168, 192] {
+        let expected_w = scale_logical_px(SETTINGS_LOGICAL_CLIENT_WIDTH, dpi);
+        let expected_h = scale_logical_px(SETTINGS_LOGICAL_CLIENT_HEIGHT, dpi);
+        let (outer_w, outer_h) = compute_settings_outer_size(dpi).expect("outer size for dpi");
+        assert!(outer_w > expected_w && outer_h > expected_h);
+
+        let suggested = RECT {
+            left: 32,
+            top: 32,
+            right: 32 + outer_w,
+            bottom: 32 + outer_h,
+        };
+        let dpi_word = dpi as usize;
+        let wparam = WPARAM(dpi_word | (dpi_word << 16));
+        // SAFETY: `settings.hwnd()` is valid and `suggested` stays alive across `SendMessageW`.
+        unsafe {
+            SendMessageW(
+                settings.hwnd(),
+                WM_DPICHANGED,
+                Some(wparam),
+                Some(LPARAM((&raw const suggested) as isize)),
+            );
+        }
+
+        let mut win_rect = RECT::default();
+        // SAFETY: `settings.hwnd()` is valid and `win_rect` is a writable `RECT`.
+        unsafe { GetWindowRect(settings.hwnd(), &raw mut win_rect) }.expect("GetWindowRect");
+        let mut client = RECT::default();
+        // SAFETY: `settings.hwnd()` is valid and `client` is a writable `RECT`.
+        unsafe { GetClientRect(settings.hwnd(), &raw mut client) }.expect("GetClientRect");
+
+        // SAFETY: `suggested` is a valid `RECT` and `info.cbSize` is initialized.
+        let monitor_wa = unsafe {
+            let hmon = MonitorFromRect(&raw const suggested, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: u32::try_from(size_of::<MONITORINFO>()).unwrap_or(40),
+                ..MONITORINFO::default()
+            };
+            (!hmon.is_invalid() && GetMonitorInfoW(hmon, &raw mut info).as_bool())
+                .then_some(info.rcWork)
+        };
+        if let Some(wa) = monitor_wa {
+            let actual_outer_w = win_rect.right - win_rect.left;
+            let actual_outer_h = win_rect.bottom - win_rect.top;
+            assert!(
+                actual_outer_w <= wa.right - wa.left && actual_outer_h <= wa.bottom - wa.top,
+                "Settings outer rect {actual_outer_w}x{actual_outer_h} must fit work area {wa:?} at {dpi} DPI"
+            );
+            // SAFETY: `settings.hwnd()` is valid on this UI thread.
+            let nc_dpi = unsafe { GetDpiForWindow(settings.hwnd()) };
+            if outer_w <= wa.right - wa.left && outer_h <= wa.bottom - wa.top && nc_dpi == dpi {
+                assert_eq!(
+                    (client.right - client.left, client.bottom - client.top),
+                    (expected_w, expected_h),
+                    "Settings client area must match scaled logical size at {dpi} DPI"
+                );
+            }
+        }
+    }
 }

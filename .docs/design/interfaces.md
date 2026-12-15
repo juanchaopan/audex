@@ -59,11 +59,16 @@ Worker -> Parent (`WorkerResponse`):
 - `AutostartManager`: reads and writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Audex`.
 - **Desktop Settings Window (`audex-ui`)**:
   - Attaches the programmatic Audex `"A"` icon (`ICON_BIG` and `ICON_SMALL`) to the Settings window so `WM_GETICON`, title bar, taskbar button, and Alt+Tab display the Audex icon.
-  - Emits `UiEvent::SetActiveModel(profile_id)` immediately when clicking `Set Active` in `Settings -> Models`, allowing `audex-app` to persist `active_model_profile` to `config.toml` and switch the live model without requiring `Save` or overwriting unsaved draft edits on other tabs.
+  - **Per-Monitor HiDPI sizing (`100%`–`200%` / `96`–`192` DPI)**: Computes the outer Settings window dimensions from the scaled logical client area via `AdjustWindowRectExForDpi` and scales control bounds, margins, and UI font metrics using `GetDpiForWindow` (updating geometry and font cleanly on `WM_DPICHANGED` across monitors) so the bottom `Save` and `Close` buttons and all three tabs always have full bottom margin and never clip.
+  - **Win32 clipping & repaint contract**: Top-level Settings window and sibling controls use `WS_CLIPCHILDREN` / `WS_CLIPSIBLINGS` with consistent tab-control z-order (`HWND_BOTTOM` for the tab frame, child controls above it) and trigger explicit `RedrawWindow` / `InvalidateRect` refreshes on tab switches, window show from the tray, and live download progress updates so both model lists paint immediately without requiring row clicks.
+  - **Two-list `Settings -> Models` contract**:
+    - Compact top `Auto-Listen VAD` status row displays `Silero VAD v6.3` state (`Ready`, `Downloading (N%)`, or `Error: <reason>`) with a `Retry` button emitting `UiEvent::DownloadModel("silero-vad-v6.3")`; `silero-vad-v6.3` never appears in either model list.
+    - **Installed Models** list contains installed ASR profiles and installed optional add-on packs (`Set Active` emits `UiEvent::SetActiveModel(profile_id)` immediately without requiring `Save` or overwriting unsaved edits on other tabs; `Delete` emits `UiEvent::DeleteModel(profile_id)`).
+    - **Available Models Catalog** list contains not-yet-installed ASR profiles and optional add-on packs (`Download` / `Retry` emits `UiEvent::DownloadModel(profile_id)`; `Cancel` emits `UiEvent::CancelDownload(profile_id)`).
 
-## 4. Explicit Model Download & Offline Import (`audex-inference::downloader`)
+## 4. Scoped Model Download & Offline Import (`audex-inference::downloader`)
 
-- **Network isolation**: `ureq` + `rustls` (`ring`) + `rustls-platform-verifier` + Windows WinHTTP proxy discovery live exclusively inside `audex-inference::downloader` and are invoked ONLY when the user clicks `Download` or `Retry` in `Settings -> Models`. No background update checks, telemetry, or audio/transcript HTTP requests exist anywhere in the codebase.
+- **Network isolation**: `ureq` + `rustls` (`ring`) + `rustls-platform-verifier` + Windows WinHTTP proxy discovery live exclusively inside `audex-inference::downloader`. Automatic background downloads are restricted strictly to the pinned `Silero VAD v6.3` runtime component (`silero-vad-v6.3`, 1.2 MB, MIT) when Audex launches in `Auto-listen` mode, switches to `Auto-listen`, or receives `Start Listening` in `Auto-listen` while VAD is uninstalled. All ASR model profiles and optional add-on packs are downloaded ONLY when the user explicitly clicks `Download` or `Retry` in `Settings -> Models`. No background update checks, telemetry, or audio/transcript HTTP requests exist anywhere in the codebase.
 - **TLS & proxy contract**:
   - Uses `rustls` (`ring` crypto provider) with `rustls-platform-verifier` so server certificates are strictly verified against the Windows OS certificate store (including corporate root CAs installed in Windows) without ever disabling TLS verification.
   - Resolves proxies in priority order: standard environment variables (`ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`) first, then Windows user system proxy configuration via `Win32_Networking_WinHttp` (manual `ProxyServer`, per-protocol `https=`/`http=`/`socks=`, `ProxyOverride` bypass list, and PAC/WPAD auto-configuration) with HTTP CONNECT and SOCKS4/SOCKS5 support.
@@ -75,6 +80,6 @@ Worker -> Parent (`WorkerResponse`):
   - Computes streaming SHA-256 and refuses installation if the digest does not match the pinned catalog manifest.
 - **Offline import contract**:
   - User selects a local folder via `Import Offline Folder…`.
-  - Importer validates required filenames and SHA-256 digests against the pinned catalog entry, copies verified files atomically into `%LOCALAPPDATA%\Audex\models\<profile-id>\`, writes `manifest.json`, and makes the zero-network profile immediately selectable.
+  - Importer validates required filenames and SHA-256 digests against the pinned catalog entry (including `silero-vad-v6.3`, ASR profiles, and add-on packs), copies verified files atomically into `%LOCALAPPDATA%\Audex\models\<profile-id>\`, writes `manifest.json`, and makes the zero-network profile immediately usable.
 
-Last changed: #7 (2026-12-14)
+Last changed: #12 (2026-12-14)

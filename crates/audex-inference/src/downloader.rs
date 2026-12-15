@@ -1,8 +1,12 @@
 //! Isolated synchronous HTTPS model downloader and zero-network offline importer.
 //!
-//! `ureq` lives exclusively in this module and is invoked ONLY by explicit user-triggered
-//! download actions. Audio capture and transcription paths must never import or invoke
-//! network functions from this module.
+//! `ureq` lives exclusively in this module. Under ADR 0014, automatic background downloads
+//! are strictly scoped to the pinned, SHA-256-verified `Silero VAD v6.3` runtime component
+//! (`silero-vad-v6.3`, 1.2 MB, MIT) when `Auto-listen` mode is active. All ASR profiles and
+//! optional add-on packs remain explicit user-initiated downloads only, and zero-network
+//! offline folder import is supported for all models (including `Silero VAD v6.3`). Audio
+//! capture and transcription paths must never import or invoke network functions from this
+//! module.
 
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
@@ -32,7 +36,8 @@ use crate::proxy::{
 };
 use crate::proxy::{ResolvedProxy, redact_proxy_credentials, resolve_proxy_for_url};
 
-/// Default TCP/TLS connection timeout for explicit user-initiated model downloads.
+/// Default TCP/TLS connection timeout for scoped automatic `Silero VAD v6.3` and
+/// explicit user-initiated model downloads.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Default per-read socket timeout while streaming model weights over HTTPS.

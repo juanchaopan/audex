@@ -163,10 +163,11 @@ impl ListeningStateMachine {
         actions
     }
 
-    /// Handles turning master listening ON.
+    /// Handles turning master listening ON using [`MISSING_MODELS_ERROR_REASON`] when
+    /// `models_ready` is `false`.
     ///
-    /// - When `models_ready` is `false`, transitions to [`ListeningState::Error`] without
-    ///   requesting a worker start (and closes any open session cleanly).
+    /// - When `models_ready` is `false`, transitions to [`ListeningState::Error`] via
+    ///   [`Self::on_error`] without requesting a worker start (closing any open session cleanly).
     /// - When already active (`Monitoring`, `Listening`, or `Transcribing`), updates the mode
     ///   without orphaning an active session or overlay.
     /// - In `VoiceActivated` (Auto-listen), transitions to [`ListeningState::Monitoring`].
@@ -175,19 +176,7 @@ impl ListeningStateMachine {
         self.mode = mode;
 
         if !models_ready {
-            let was_transcribing = self.state == ListeningState::Transcribing;
-            self.speech_onset_ms = None;
-            self.last_speech_ms = None;
-            let mut actions = self.transition_to(ListeningState::Error {
-                reason: MISSING_MODELS_ERROR_REASON.to_owned(),
-            });
-            actions.close_session = was_transcribing;
-            actions.hide_overlay = true;
-            if self.worker_running {
-                self.worker_running = false;
-                actions.shutdown_worker = true;
-            }
-            return actions;
+            return self.on_error(MISSING_MODELS_ERROR_REASON);
         }
 
         if self.state.is_active() {
