@@ -163,24 +163,32 @@ impl ListeningStateMachine {
         actions
     }
 
-    /// Handles turning master listening ON.
+    /// Handles turning master listening ON using an optional explicit `missing_reason`
+    /// when `models_ready` is `false`.
     ///
-    /// - When `models_ready` is `false`, transitions to [`ListeningState::Error`] without
+    /// - When `models_ready` is `false`, transitions to [`ListeningState::Error`] with
+    ///   `missing_reason` (or [`MISSING_MODELS_ERROR_REASON`] when `None` or blank) without
     ///   requesting a worker start (and closes any open session cleanly).
     /// - When already active (`Monitoring`, `Listening`, or `Transcribing`), updates the mode
     ///   without orphaning an active session or overlay.
     /// - In `VoiceActivated` (Auto-listen), transitions to [`ListeningState::Monitoring`].
     /// - In `AlwaysOn`, transitions to [`ListeningState::Listening`] and requests a warm worker.
-    pub fn start_listening(&mut self, mode: ListeningMode, models_ready: bool) -> PipelineActions {
+    pub fn start_listening_with_reason(
+        &mut self,
+        mode: ListeningMode,
+        models_ready: bool,
+        missing_reason: Option<String>,
+    ) -> PipelineActions {
         self.mode = mode;
 
         if !models_ready {
+            let reason = missing_reason
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or_else(|| MISSING_MODELS_ERROR_REASON.to_owned());
             let was_transcribing = self.state == ListeningState::Transcribing;
             self.speech_onset_ms = None;
             self.last_speech_ms = None;
-            let mut actions = self.transition_to(ListeningState::Error {
-                reason: MISSING_MODELS_ERROR_REASON.to_owned(),
-            });
+            let mut actions = self.transition_to(ListeningState::Error { reason });
             actions.close_session = was_transcribing;
             actions.hide_overlay = true;
             if self.worker_running {
@@ -195,6 +203,12 @@ impl ListeningStateMachine {
         }
 
         self.enter_standby()
+    }
+
+    /// Handles turning master listening ON using [`MISSING_MODELS_ERROR_REASON`] when
+    /// `models_ready` is `false`.
+    pub fn start_listening(&mut self, mode: ListeningMode, models_ready: bool) -> PipelineActions {
+        self.start_listening_with_reason(mode, models_ready, None)
     }
 
     /// Updates the listening mode live (for example, after saving Settings).
@@ -552,5 +566,33 @@ mod tests {
         assert_eq!(sm.state(), &ListeningState::Transcribing);
         assert!(!repeat.hide_overlay);
         assert!(!repeat.close_session);
+    }
+
+    #[test]
+    fn start_listening_with_reason_records_explicit_reason_and_falls_back_when_blank() {
+        let mut sm = ListeningStateMachine::new(ListeningMode::VoiceActivated);
+
+        let custom = sm.start_listening_with_reason(
+            ListeningMode::VoiceActivated,
+            false,
+            Some("Missing required model: Streaming English.".to_owned()),
+        );
+        assert!(custom.state_changed);
+        assert_eq!(
+            custom.new_state,
+            ListeningState::Error {
+                reason: "Missing required model: Streaming English.".to_owned(),
+            }
+        );
+
+        let fallback =
+            sm.start_listening_with_reason(ListeningMode::AlwaysOn, false, Some("   ".to_owned()));
+        assert!(fallback.state_changed);
+        assert_eq!(
+            fallback.new_state,
+            ListeningState::Error {
+                reason: MISSING_MODELS_ERROR_REASON.to_owned(),
+            }
+        );
     }
 }

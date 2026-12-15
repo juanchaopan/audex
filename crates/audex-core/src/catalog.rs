@@ -821,6 +821,52 @@ pub const fn default_profile_for_tier(tier: ModelTier) -> &'static str {
     }
 }
 
+/// Returns `true` if `profile_id` is permitted for scoped automatic background download
+/// under ADR 0014.
+///
+/// Only the pinned `Silero VAD v6.3` runtime component (`silero-vad-v6.3`) may auto-download
+/// when `Auto-listen` mode is active. All ASR profiles, optional add-on packs, and unknown
+/// IDs are strictly denied.
+pub fn is_auto_download_allowed(profile_id: &str) -> bool {
+    profile_id == SILERO_VAD_PROFILE_ID
+}
+
+/// Formats a concise English missing-models diagnostic message explicitly naming every missing
+/// required model's catalog display name.
+///
+/// Each ID is resolved via [`find_profile`] (falling back to the raw trimmed ID when unknown)
+/// and deduplicated while preserving order. When no non-empty IDs are provided, falls back to
+/// [`crate::pipeline::MISSING_MODELS_ERROR_REASON`].
+pub fn format_missing_models_reason(missing_profile_ids: &[&str]) -> String {
+    let mut seen = HashSet::with_capacity(missing_profile_ids.len());
+    let mut display_names = Vec::with_capacity(missing_profile_ids.len());
+
+    for raw_id in missing_profile_ids {
+        let trimmed = raw_id.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let display_name = find_profile(trimmed).map_or(trimmed, |profile| profile.display_name);
+        if seen.insert(display_name) {
+            display_names.push(display_name);
+        }
+    }
+
+    if display_names.is_empty() {
+        return crate::pipeline::MISSING_MODELS_ERROR_REASON.to_owned();
+    }
+
+    let label = if display_names.len() == 1 {
+        "Missing required model"
+    } else {
+        "Missing required models"
+    };
+    format!(
+        "{label}: {}. Open Settings -> Models to download, retry, or import offline.",
+        display_names.join(", ")
+    )
+}
+
 /// Returns the pinned catalog profile IDs required before listening can start for `config`.
 ///
 /// - `VoiceActivated` (Auto-listen) requires Silero VAD (`silero-vad-v6.3`) and the active ASR profile.
@@ -1110,5 +1156,64 @@ mod tests {
             .set_active_model_profile("streaming-en")
             .expect("set streaming-en");
         assert_eq!(required_profiles_for_mode(&always_on), vec!["streaming-en"]);
+    }
+
+    #[test]
+    fn is_auto_download_allowed_permits_only_pinned_silero_vad() {
+        assert!(is_auto_download_allowed(SILERO_VAD_PROFILE_ID));
+
+        for profile in asr_profiles() {
+            assert!(
+                !is_auto_download_allowed(profile.id),
+                "ASR profile '{}' must not auto-download",
+                profile.id
+            );
+        }
+        assert!(!is_auto_download_allowed(REMOTE_DIARIZATION_PROFILE_ID));
+        assert!(!is_auto_download_allowed(OVERLAP_SEPARATION_PROFILE_ID));
+        assert!(!is_auto_download_allowed("unknown-model"));
+        assert!(!is_auto_download_allowed(""));
+    }
+
+    #[test]
+    fn format_missing_models_reason_handles_single_multiple_dedup_unknown_and_empty() {
+        let single_asr = format_missing_models_reason(&[DEFAULT_ASR_PROFILE_ID]);
+        assert_eq!(
+            single_asr,
+            "Missing required model: Streaming Bilingual EN/ZH. Open Settings -> Models to download, retry, or import offline."
+        );
+
+        let single_vad = format_missing_models_reason(&[SILERO_VAD_PROFILE_ID]);
+        assert_eq!(
+            single_vad,
+            "Missing required model: Silero VAD v6.3 (VAD). Open Settings -> Models to download, retry, or import offline."
+        );
+
+        let both = format_missing_models_reason(&[DEFAULT_ASR_PROFILE_ID, SILERO_VAD_PROFILE_ID]);
+        assert_eq!(
+            both,
+            "Missing required models: Streaming Bilingual EN/ZH, Silero VAD v6.3 (VAD). Open Settings -> Models to download, retry, or import offline."
+        );
+
+        let deduped = format_missing_models_reason(&[
+            "streaming-en",
+            SILERO_VAD_PROFILE_ID,
+            "streaming-en",
+            "custom-profile-id",
+            "custom-profile-id",
+        ]);
+        assert_eq!(
+            deduped,
+            "Missing required models: Streaming English, Silero VAD v6.3 (VAD), custom-profile-id. Open Settings -> Models to download, retry, or import offline."
+        );
+
+        assert_eq!(
+            format_missing_models_reason(&[]),
+            crate::pipeline::MISSING_MODELS_ERROR_REASON
+        );
+        assert_eq!(
+            format_missing_models_reason(&["", "   "]),
+            crate::pipeline::MISSING_MODELS_ERROR_REASON
+        );
     }
 }

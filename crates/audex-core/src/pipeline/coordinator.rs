@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use jiff::ZonedDateTime;
 use thiserror::Error;
 
-use crate::catalog::{ExecutionProvider, find_profile};
+use crate::catalog::{ExecutionProvider, find_profile, format_missing_models_reason};
 use crate::config::{AppConfig, ConfigError};
 use crate::pipeline::ring_buffer::PreSpeechRingBuffer;
 use crate::pipeline::state_machine::{
@@ -73,6 +73,15 @@ pub fn format_tray_tooltip(state: &ListeningState, config: &AppConfig) -> String
     format!(
         "Audex — {} ({})",
         state.tray_state(),
+        active_model_display_name(config)
+    )
+}
+
+/// Formats the Windows system tray tooltip while `Silero VAD v6.3` is automatically
+/// downloading in `Auto-listen` mode.
+pub fn format_tray_tooltip_downloading_vad(config: &AppConfig) -> String {
+    format!(
+        "Audex — Downloading Silero VAD v6.3... ({})",
         active_model_display_name(config)
     )
 }
@@ -506,6 +515,23 @@ where
         let reason = reason.into();
         let actions = self.state_machine.on_error(reason.clone());
         self.finish_error_transition(actions, title, reason)
+    }
+
+    /// Transitions the coordinator into [`ListeningState::Error`] with an explicit
+    /// missing-models diagnostic naming every missing required model's display name,
+    /// cleanly tearing down any active session, worker, or overlay, updating the tray
+    /// icon, and surfacing a `"Models Required"` error notification.
+    pub fn report_missing_models(
+        &mut self,
+        missing_profile_ids: &[&str],
+    ) -> Result<PipelineActions, PipelineError> {
+        let reason = format_missing_models_reason(missing_profile_ids);
+        let actions = self.state_machine.start_listening_with_reason(
+            self.config.listening_mode,
+            false,
+            Some(reason.clone()),
+        );
+        self.finish_error_transition(actions, "Models Required", reason)
     }
 
     fn finish_error_transition(
@@ -2094,5 +2120,89 @@ mod tests {
         assert_eq!(coord.current_transcript_path(), Some(path_before.as_path()));
         let content = fs::read_to_string(&path_before).expect("read transcript");
         assert!(content.contains("Flushed before addon deletion."));
+    }
+
+    #[test]
+    fn report_missing_models_enters_error_state_and_notifies_every_missing_model() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = AppConfig {
+            output_dir: Some(temp.path().join("Transcripts")),
+            ..AppConfig::default()
+        };
+
+        let expected_reason = format_missing_models_reason(&[
+            crate::catalog::DEFAULT_ASR_PROFILE_ID,
+            crate::catalog::SILERO_VAD_PROFILE_ID,
+        ]);
+        let expected_for_notify = expected_reason.clone();
+
+        let mut vad = MockVoiceActivityDetector::new();
+        vad.expect_reset().times(1).return_const(());
+
+        let inference = MockInferenceBackend::new();
+
+        let mut overlay = MockOverlayPresenter::new();
+        overlay.expect_present().times(1).returning(|snap| {
+            assert!(!snap.visible);
+            Ok(())
+        });
+
+        let mut tray = MockTrayNotifier::new();
+        tray.expect_set_state()
+            .times(1)
+            .returning(|state, tooltip| {
+                assert_eq!(state, TrayState::Error);
+                assert!(tooltip.contains("Error"));
+                Ok(())
+            });
+        tray.expect_notify().times(1).returning(move |note| {
+            assert_eq!(note.level, NotificationLevel::Error);
+            assert_eq!(note.title, "Models Required");
+            assert_eq!(note.body, expected_for_notify);
+            assert!(note.body.contains("Streaming Bilingual EN/ZH"));
+            assert!(note.body.contains("Silero VAD v6.3"));
+            Ok(())
+        });
+
+        let mut coord = SessionCoordinator::new(
+            config,
+            test_paths(temp.path()),
+            vad,
+            inference,
+            overlay,
+            tray,
+        );
+
+        let actions = coord
+            .report_missing_models(&[
+                crate::catalog::DEFAULT_ASR_PROFILE_ID,
+                crate::catalog::SILERO_VAD_PROFILE_ID,
+            ])
+            .expect("report missing models");
+        assert!(actions.state_changed);
+        assert!(actions.hide_overlay);
+        assert_eq!(
+            coord.state(),
+            &ListeningState::Error {
+                reason: expected_reason,
+            }
+        );
+    }
+
+    #[test]
+    fn format_tray_tooltip_downloading_vad_names_vad_and_active_model() {
+        let mut config = AppConfig::default();
+        assert_eq!(
+            format_tray_tooltip_downloading_vad(&config),
+            "Audex — Downloading Silero VAD v6.3... (Streaming Bilingual EN/ZH)"
+        );
+
+        config
+            .set_active_model_profile("streaming-en")
+            .expect("set streaming-en");
+        assert_eq!(
+            format_tray_tooltip_downloading_vad(&config),
+            "Audex — Downloading Silero VAD v6.3... (Streaming English)"
+        );
     }
 }
