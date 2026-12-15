@@ -32,6 +32,9 @@ windows = { workspace = true, features = [
   "Win32_UI_WindowsAndMessaging",
 ] }
 
+[build-dependencies]
+winresource.workspace = true
+
 [dev-dependencies]
 assert_cmd.workspace = true
 tempfile.workspace = true

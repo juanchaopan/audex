@@ -69,16 +69,71 @@ try {
         }
     }
 
+    $dotnetToolsPath = Join-Path $repoRoot 'dotnet-tools.json'
+    if (-not (Test-Path -LiteralPath $dotnetToolsPath)) {
+        throw 'dotnet-tools.json not found at repository root.'
+    }
+    $dotnetTools = [System.IO.File]::ReadAllText($dotnetToolsPath) | ConvertFrom-Json
+    $wixToolProp = if ($null -ne $dotnetTools -and $dotnetTools.PSObject.Properties['tools'] -and $null -ne $dotnetTools.tools) {
+        $dotnetTools.tools.PSObject.Properties['wix']
+    } else {
+        $null
+    }
+    $wixVersion = if ($null -ne $wixToolProp -and $null -ne $wixToolProp.Value -and $wixToolProp.Value.PSObject.Properties['version']) {
+        [string]$wixToolProp.Value.version
+    } else {
+        ''
+    }
+    $wixVersion = $wixVersion.Trim()
+    if ($wixVersion -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') {
+        throw "Missing or invalid pinned WiX version in dotnet-tools.json: '$wixVersion'"
+    }
+
     & dotnet tool restore
     if ($LASTEXITCODE -ne 0) {
         throw 'dotnet tool restore failed.'
+    }
+
+    $wixExtensionIds = @(
+        'WixToolset.UI.wixext',
+        'WixToolset.Util.wixext'
+    )
+    $installedExtensions = @(& dotnet wix --acceptEula wix7 extension list -g)
+    $listExitCode = $LASTEXITCODE
+    if ($listExitCode -ne 0 -and $listExitCode -ne 2) {
+        throw "Failed to list installed WiX extensions (exit code $listExitCode)."
+    }
+
+    $wixExtArgs = @()
+    foreach ($extId in $wixExtensionIds) {
+        $extRef = "${extId}/${wixVersion}"
+        $isInstalled = $false
+        if ($listExitCode -eq 0) {
+            $pattern = '^\s*' + [Regex]::Escape($extId) + '\s+' + [Regex]::Escape($wixVersion) + '\s*$'
+            foreach ($line in $installedExtensions) {
+                if ([string]$line -match $pattern) {
+                    $isInstalled = $true
+                    break
+                }
+            }
+        }
+
+        if (-not $isInstalled) {
+            Write-Host "Installing WiX extension ${extRef}..."
+            & dotnet wix --acceptEula wix7 extension add -g $extRef
+            if ($LASTEXITCODE -ne 0) {
+                throw "Failed to install WiX extension '${extRef}'."
+            }
+        }
+
+        $wixExtArgs += @('-ext', $extRef)
     }
 
     if (Test-Path -LiteralPath $msiPath) {
         Remove-Item -LiteralPath $msiPath -Force
     }
 
-    & dotnet wix --acceptEula wix7 build 'installer\audex.wxs' -arch x64 -d "Version=$msiVersion" -d 'BinPath=target\release\audex.exe' -d "OrtDllPath=$ortDllPath" -d "DirectMlDllPath=$directMlDllPath" -o $msiPath
+    & dotnet wix --acceptEula wix7 build 'installer\audex.wxs' @wixExtArgs -arch x64 -d "Version=$msiVersion" -d 'BinPath=target\release\audex.exe' -d "OrtDllPath=$ortDllPath" -d "DirectMlDllPath=$directMlDllPath" -o $msiPath
     if ($LASTEXITCODE -ne 0) {
         throw 'WiX MSI build failed.'
     }

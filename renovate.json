@@ -18,6 +18,7 @@
       "description": "Dev-only workspace Cargo dependencies use chore(deps)",
       "matchManagers": ["cargo"],
       "matchPackageNames": [
+        "winresource",
         "rstest",
         "mockall",
         "proptest",
