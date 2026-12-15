@@ -50,12 +50,13 @@ const TRAY_ICON_UID: u32 = 1;
 const TRAY_ICON_SIZE: u32 = 32;
 
 const IDM_STATUS_HEADER: usize = 1000;
-const IDM_TOGGLE_LISTENING: usize = 1001;
-const IDM_MODE_AUTO: usize = 1002;
-const IDM_MODE_ALWAYS_ON: usize = 1003;
-const IDM_OPEN_SETTINGS: usize = 1004;
-const IDM_OPEN_OUTPUT_FOLDER: usize = 1005;
-const IDM_EXIT: usize = 1006;
+const IDM_START_LISTENING: usize = 1001;
+const IDM_STOP_LISTENING: usize = 1002;
+const IDM_MODE_AUTO: usize = 1003;
+const IDM_MODE_ALWAYS_ON: usize = 1004;
+const IDM_OPEN_SETTINGS: usize = 1005;
+const IDM_OPEN_OUTPUT_FOLDER: usize = 1006;
+const IDM_EXIT: usize = 1007;
 
 /// All five Audex system tray icon states in canonical display order.
 pub const ALL_TRAY_STATES: [TrayState; 5] = [
@@ -459,12 +460,18 @@ pub fn format_tray_menu_status_header(state: TrayState, mode: ListeningMode) -> 
     }
 }
 
+const fn listening_action_menu_item(state: TrayState) -> (usize, &'static str) {
+    match state {
+        TrayState::Idle | TrayState::Error => (IDM_START_LISTENING, "Start Listening"),
+        TrayState::Monitoring | TrayState::Listening | TrayState::Transcribing => {
+            (IDM_STOP_LISTENING, "Stop Listening")
+        }
+    }
+}
+
 /// Returns the Start/Stop Listening label for the tray context menu based on `state`.
 pub const fn format_toggle_listening_label(state: TrayState) -> &'static str {
-    match state {
-        TrayState::Idle | TrayState::Error => "Start Listening",
-        TrayState::Monitoring | TrayState::Listening | TrayState::Transcribing => "Stop Listening",
-    }
+    listening_action_menu_item(state).1
 }
 
 struct TrayWindowContext {
@@ -679,7 +686,8 @@ fn show_tray_context_menu(hwnd: HWND, state: TrayState, mode: ListeningMode) {
     let menu = OwnedMenu(menu_handle);
 
     let header = to_wide_null(&format_tray_menu_status_header(state, mode));
-    let toggle = to_wide_null(format_toggle_listening_label(state));
+    let (listening_cmd_id, listening_label) = listening_action_menu_item(state);
+    let toggle = to_wide_null(listening_label);
     let mode_auto = to_wide_null("Auto-listen (Voice-activated)");
     let mode_always = to_wide_null("Always-on");
     let open_settings = to_wide_null("Open Settings...");
@@ -700,12 +708,7 @@ fn show_tray_context_menu(hwnd: HWND, state: TrayState, mode: ListeningMode) {
             PCWSTR(header.as_ptr()),
         );
         let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(
-            menu.0,
-            MF_STRING,
-            IDM_TOGGLE_LISTENING,
-            PCWSTR(toggle.as_ptr()),
-        );
+        let _ = AppendMenuW(menu.0, MF_STRING, listening_cmd_id, PCWSTR(toggle.as_ptr()));
         let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu.0, MF_STRING, IDM_MODE_AUTO, PCWSTR(mode_auto.as_ptr()));
         let _ = AppendMenuW(
@@ -762,7 +765,8 @@ fn show_tray_context_menu(hwnd: HWND, state: TrayState, mode: ListeningMode) {
 
 fn handle_tray_menu_command(cmd_id: usize, event_tx: &Sender<UiEvent>) -> bool {
     let event = match cmd_id {
-        IDM_TOGGLE_LISTENING => UiEvent::ToggleListening,
+        IDM_START_LISTENING => UiEvent::StartListening,
+        IDM_STOP_LISTENING => UiEvent::StopListening,
         IDM_MODE_AUTO => UiEvent::SetMode(ListeningMode::VoiceActivated),
         IDM_MODE_ALWAYS_ON => UiEvent::SetMode(ListeningMode::AlwaysOn),
         IDM_OPEN_SETTINGS => UiEvent::OpenSettings,
@@ -872,5 +876,50 @@ unsafe extern "system" fn tray_wnd_proc(
         }
         // SAFETY: Standard default message handling.
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crossbeam_channel::bounded;
+
+    use super::*;
+
+    #[test]
+    fn listening_menu_item_uses_distinct_command_ids_for_start_and_stop() {
+        assert_eq!(
+            listening_action_menu_item(TrayState::Idle),
+            (IDM_START_LISTENING, "Start Listening")
+        );
+        assert_eq!(
+            listening_action_menu_item(TrayState::Error),
+            (IDM_START_LISTENING, "Start Listening")
+        );
+        assert_eq!(
+            listening_action_menu_item(TrayState::Monitoring),
+            (IDM_STOP_LISTENING, "Stop Listening")
+        );
+        assert_eq!(
+            listening_action_menu_item(TrayState::Listening),
+            (IDM_STOP_LISTENING, "Stop Listening")
+        );
+        assert_eq!(
+            listening_action_menu_item(TrayState::Transcribing),
+            (IDM_STOP_LISTENING, "Stop Listening")
+        );
+    }
+
+    #[test]
+    fn tray_menu_commands_emit_explicit_start_and_stop_listening_events() {
+        let (tx, rx) = bounded(8);
+
+        assert!(handle_tray_menu_command(IDM_START_LISTENING, &tx));
+        assert_eq!(rx.try_recv(), Ok(UiEvent::StartListening));
+
+        assert!(handle_tray_menu_command(IDM_STOP_LISTENING, &tx));
+        assert_eq!(rx.try_recv(), Ok(UiEvent::StopListening));
+
+        assert!(!handle_tray_menu_command(9999, &tx));
+        assert!(rx.try_recv().is_err());
     }
 }

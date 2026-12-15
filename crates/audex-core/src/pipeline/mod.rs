@@ -1,9 +1,12 @@
 //! Listening state machine, 1.5 s pre-speech PCM ring buffer, and end-to-end
 //! session coordination across decoupled core port traits.
 
+mod auto_start;
 mod coordinator;
 mod ring_buffer;
 mod state_machine;
+
+pub use auto_start::{AUTO_START_LISTENING_NOTE, AutoStartPolicy, append_auto_start_note};
 
 pub use coordinator::{
     FALLBACK_TRANSCRIPTS_SUBDIR, PipelineError, SessionCoordinator, SessionPaths,

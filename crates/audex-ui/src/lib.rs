@@ -113,8 +113,10 @@ pub enum UiEvent {
     OpenOutputFolder(Option<PathBuf>),
     /// User clicked `Open Settings...` or double-clicked the system tray icon.
     OpenSettings,
-    /// User clicked `Start Listening` / `Stop Listening` in the tray menu.
-    ToggleListening,
+    /// User clicked `Start Listening` in the tray menu.
+    StartListening,
+    /// User clicked `Stop Listening` in the tray menu.
+    StopListening,
     /// User selected a listening mode radio item in the tray menu.
     SetMode(ListeningMode),
     /// User clicked `Exit` in the tray menu.
