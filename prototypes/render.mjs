@@ -22,7 +22,7 @@ const targets = [
   { file: "tray-menu-states.html", width: 760, height: 480 },
   { file: "settings-general.html", width: 760, height: 730 },
   { file: "settings-general-error.html", width: 760, height: 740 },
-  { file: "settings-models.html", width: 760, height: 960 },
+  { file: "settings-models.html", width: 760, height: 1140 },
   { file: "settings-audio-subtitles.html", width: 760, height: 710 },
   { file: "subtitle-overlay-active.html", width: 680, height: 320 },
   { file: "subtitle-overlay-idle.html", width: 680, height: 320 },

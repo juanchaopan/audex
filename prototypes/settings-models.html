@@ -14,7 +14,7 @@
       text-align: left;
       font-weight: 600;
       color: var(--text-secondary);
-      padding: 5px 6px;
+      padding: 4px 6px;
       border-bottom: 1px solid var(--border-card);
       font-size: 11px;
     }
@@ -31,7 +31,7 @@
     .model-name { font-weight: 600; color: var(--text-primary); }
     .model-sub { font-size: 10.5px; color: var(--text-secondary); }
     .progress-wrap {
-      width: 112px;
+      width: 108px;
       display: flex;
       flex-direction: column;
       gap: 3px;
@@ -47,14 +47,12 @@
       width: 42%;
       background: var(--accent);
     }
-    .addon-row {
-      display: flex;
+    .action-group {
+      display: inline-flex;
       align-items: center;
-      justify-content: space-between;
-      padding: 6px 0;
-      border-top: 1px solid #f0f0f0;
+      justify-content: flex-end;
+      gap: 6px;
     }
-    .addon-row:first-of-type { border-top: none; padding-top: 0; }
   </style>
 </head>
 <body>
@@ -74,7 +72,7 @@
     </div>
 
     <div class="content" style="gap:10px;">
-      <div class="card" style="padding:10px 14px;">
+      <div class="card" style="padding:10px 14px;gap:8px;">
         <div class="field-row">
           <div class="field-col">
             <div class="label">Execution Provider</div>
@@ -83,18 +81,22 @@
           <div class="select"><span>Auto (DirectML + CPU)</span><span>&#9662;</span></div>
         </div>
         <div class="field-row" style="border-top:1px solid #f0f0f0;padding-top:8px;">
-          <div class="field-col">
-            <div class="label">Auto-Listen VAD · Silero VAD v6.3 (MIT · 1.2 MB · CPU)</div>
+          <div class="field-col" style="gap:2px;">
+            <div class="label">Auto-Listen VAD &middot; Silero VAD v6.3 (MIT &middot; 1.2 MB &middot; CPU)</div>
+            <div class="hint">Automatically downloaded for Auto-listen mode (or installed via Import Offline Folder). Shows progress or Retry on error.</div>
           </div>
-          <span class="pill green" style="white-space:nowrap;">Installed · Auto-used</span>
+          <span class="pill green" style="white-space:nowrap;">Ready</span>
         </div>
       </div>
 
       <div class="card" style="padding:10px 12px;gap:6px;">
         <div class="field-row">
-          <div class="card-title">Speech-to-Text Model Catalog (Explicit User Download Only)</div>
+          <div class="field-col" style="gap:1px;">
+            <div class="card-title">Installed Models</div>
+            <div class="hint">Installed speech-to-text models (Set Active / Delete) and installed add-on packs (Auto-used / Delete).</div>
+          </div>
           <div style="display:flex;gap:6px;">
-            <div class="btn sm">Import Offline Folder…</div>
+            <div class="btn sm">Import Offline Folder&hellip;</div>
             <div class="btn sm">Rebuild Cache</div>
           </div>
         </div>
@@ -114,38 +116,86 @@
             <tr>
               <td>
                 <div class="model-name">Streaming Bilingual EN/ZH</div>
-                <div class="model-sub">Zipformer · Apache-2.0 · CPU</div>
+                <div class="model-sub">Zipformer &middot; Apache-2.0 &middot; CPU</div>
               </td>
               <td><span class="pill blue">Ultra-light &le;300M</span></td>
               <td>Streaming</td>
               <td>EN, ZH</td>
               <td>189 MB</td>
-              <td style="text-align:right;"><span class="pill green" style="white-space:nowrap;">Active · Installed</span></td>
+              <td style="text-align:right;">
+                <div class="action-group">
+                  <span class="pill green">Active &middot; Installed</span>
+                  <div class="btn sm danger">Delete</div>
+                </div>
+              </td>
             </tr>
             <tr>
               <td>
                 <div class="model-name">Streaming English</div>
-                <div class="model-sub">Zipformer · Apache-2.0 · CPU</div>
+                <div class="model-sub">Zipformer &middot; Apache-2.0 &middot; CPU</div>
               </td>
               <td><span class="pill blue">Ultra-light &le;300M</span></td>
               <td>Streaming</td>
               <td>English</td>
               <td>69 MB</td>
-              <td style="text-align:right;"><div class="btn sm">Set Active</div></td>
+              <td style="text-align:right;">
+                <div class="action-group">
+                  <div class="btn sm">Set Active</div>
+                  <div class="btn sm danger">Delete</div>
+                </div>
+              </td>
             </tr>
             <tr>
               <td>
+                <div class="model-name">Remote Speaker Diarization</div>
+                <div class="model-sub">pyannote + 3dspeaker &middot; MIT / Apache-2.0 &middot; CPU</div>
+              </td>
+              <td><span class="pill gray">Add-on &middot; 0M</span></td>
+              <td>Windowed</td>
+              <td>Any</td>
+              <td>39 MB</td>
+              <td style="text-align:right;">
+                <div class="action-group">
+                  <span class="pill green">Installed &middot; Auto-used</span>
+                  <div class="btn sm danger">Delete</div>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="card" style="padding:10px 12px;gap:6px;">
+        <div class="field-col" style="gap:1px;">
+          <div class="card-title">Available Models Catalog (Explicit User Download Only)</div>
+          <div class="hint">Not-yet-installed ASR profiles and optional add-on packs. Silero VAD v6.3 is managed automatically above.</div>
+        </div>
+
+        <table class="model-table">
+          <thead>
+            <tr>
+              <th>Profile</th>
+              <th>Tier / VRAM</th>
+              <th>Mode</th>
+              <th>Languages</th>
+              <th>Size</th>
+              <th style="text-align:right;">Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>
                 <div class="model-name">Fast Multilingual CJK+EN</div>
-                <div class="model-sub">SenseVoice · FunAudioLLM · CPU</div>
+                <div class="model-sub">SenseVoice &middot; FunAudioLLM &middot; CPU</div>
               </td>
               <td><span class="pill blue">Ultra-light &le;300M</span></td>
               <td>Chunked</td>
               <td>EN, ZH, JA, KO</td>
               <td>229 MB</td>
               <td style="text-align:right;">
-                <div style="display:inline-flex;align-items:center;gap:6px;">
+                <div class="action-group">
                   <div class="progress-wrap">
-                    <div class="model-sub" style="text-align:right;">42% · 96/229 MB</div>
+                    <div style="font-size:10.5px;color:var(--text-secondary);text-align:right;">42% &middot; 96/229 MB</div>
                     <div class="progress-bar"><div class="progress-fill"></div></div>
                   </div>
                   <div class="btn sm danger">Cancel</div>
@@ -155,7 +205,7 @@
             <tr>
               <td>
                 <div class="model-name">Fast English (Punctuated)</div>
-                <div class="model-sub">Moonshine Base · MIT · CPU</div>
+                <div class="model-sub">Moonshine Base &middot; MIT &middot; CPU</div>
               </td>
               <td><span class="pill blue">Ultra-light &le;300M</span></td>
               <td>Chunked</td>
@@ -166,7 +216,7 @@
             <tr>
               <td>
                 <div class="model-name">Multilingual 99-Lang Compact</div>
-                <div class="model-sub">Whisper Base int8 · MIT · CPU</div>
+                <div class="model-sub">Whisper Base int8 &middot; MIT &middot; CPU</div>
               </td>
               <td><span class="pill blue">Ultra-light &le;300M</span></td>
               <td>Chunked</td>
@@ -177,7 +227,7 @@
             <tr>
               <td>
                 <div class="model-name">EU + EN High-Precision</div>
-                <div class="model-sub">Parakeet-TDT 0.6B v3 · CC-BY-4.0</div>
+                <div class="model-sub">Parakeet-TDT 0.6B v3 &middot; CC-BY-4.0 &middot; CPU</div>
               </td>
               <td><span class="pill amber">Balanced &le;600M</span></td>
               <td>Chunked</td>
@@ -188,7 +238,7 @@
             <tr>
               <td>
                 <div class="model-name">Multilingual 99-Lang GPU</div>
-                <div class="model-sub">Whisper Base FP32 · MIT · Opt-in CUDA</div>
+                <div class="model-sub">Whisper Base FP32 &middot; MIT &middot; Opt-in CUDA</div>
               </td>
               <td><span class="pill purple">High-acc &le;2G</span></td>
               <td>Chunked</td>
@@ -196,31 +246,24 @@
               <td>398 MB</td>
               <td style="text-align:right;"><div class="btn sm primary">Download</div></td>
             </tr>
+            <tr>
+              <td>
+                <div class="model-name">2-Speaker Overlap Separation</div>
+                <div class="model-sub">Conv-TasNet &middot; CC-BY-SA-4.0 &middot; DML/CUDA/CPU</div>
+              </td>
+              <td><span class="pill gray">Add-on &le;400M</span></td>
+              <td>Overlap-gated</td>
+              <td>Any</td>
+              <td>19 MB</td>
+              <td style="text-align:right;"><div class="btn sm primary">Download</div></td>
+            </tr>
           </tbody>
         </table>
-      </div>
-
-      <div class="card" style="padding:10px 14px;gap:4px;">
-        <div class="card-title">Optional Remote Diarization &amp; Overlap Separation Packs</div>
-        <div class="addon-row">
-          <div>
-            <div class="model-name">Remote Speaker Diarization (pyannote + 3dspeaker · 39 MB · CPU)</div>
-            <div class="model-sub">MIT / Apache-2.0 · Labels Remote 1 / Remote 2 and detects overlap windows.</div>
-          </div>
-          <span class="pill green" style="white-space:nowrap;">Installed · Auto-used</span>
-        </div>
-        <div class="addon-row">
-          <div>
-            <div class="model-name">2-Speaker Overlap Separation (Conv-TasNet · 19 MB · DirectML/CUDA/CPU)</div>
-            <div class="model-sub">CC-BY-SA-4.0 (attribution included) · Triggered only during 2-speaker remote overlap.</div>
-          </div>
-          <div class="btn sm primary">Download</div>
-        </div>
       </div>
     </div>
 
     <div class="footer">
-      <div class="hint">Cache: %LOCALAPPDATA%\Audex\models · Set Active applies immediately · Zero automatic network calls.</div>
+      <div class="hint">Cache: %LOCALAPPDATA%\Audex\models &middot; Set Active applies immediately &middot; Auto-VAD for Auto-listen only</div>
       <div style="display:flex;gap:8px;">
         <div class="btn primary">Save</div>
         <div class="btn">Close</div>
