@@ -33,45 +33,48 @@
       border: 1px solid rgba(148,163,184,0.4);
     }
     .overlay-card {
-      width: 580px;
+      width: 420px;
+      max-height: 132px;
+      overflow: hidden;
       background: rgba(18, 20, 24, 0.88);
       border: 1px solid rgba(255, 255, 255, 0.14);
-      border-radius: 10px;
-      padding: 12px 15px;
-      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.32);
+      border-radius: 8px;
+      padding: 8px 11px;
+      box-shadow: 0 10px 26px rgba(0, 0, 0, 0.32);
       display: flex;
       flex-direction: column;
-      gap: 7px;
+      justify-content: flex-end;
+      gap: 4px;
       color: #ffffff;
     }
     .sub-line {
       display: flex;
       align-items: baseline;
-      gap: 8px;
-      font-size: 15.5px;
-      line-height: 1.38;
+      gap: 6px;
+      font-size: 12px;
+      line-height: 1.32;
     }
     .ts {
-      font-size: 11px;
+      font-size: 9.5px;
       color: #9ca3af;
       font-variant-numeric: tabular-nums;
       flex-shrink: 0;
     }
     .spk {
-      font-size: 11px;
+      font-size: 9.5px;
       font-weight: 700;
-      padding: 1px 7px;
-      border-radius: 4px;
+      padding: 1px 5px;
+      border-radius: 3.5px;
       flex-shrink: 0;
     }
     .spk.me { background: #1d4ed8; color: #eff6ff; }
     .spk.r1 { background: #b45309; color: #fffbeb; }
     .spk.r2 { background: #0f766e; color: #f0fdfa; }
     .ovl {
-      font-size: 10.5px;
+      font-size: 9px;
       font-weight: 600;
-      padding: 1px 5px;
-      border-radius: 4px;
+      padding: 1px 4px;
+      border-radius: 3.5px;
       background: rgba(255, 255, 255, 0.14);
       color: #e5e7eb;
       flex-shrink: 0;
@@ -83,8 +86,8 @@
     }
     .stream-dot {
       display: inline-block;
-      width: 6px;
-      height: 6px;
+      width: 5px;
+      height: 5px;
       border-radius: 50%;
       background: #38bdf8;
       margin-left: 4px;
@@ -106,38 +109,49 @@
       width: 18px;
       height: 18px;
       border-radius: 4px;
-      background: #d97706;
+      background: #0891b2;
       color: #fff;
       font-size: 10px;
       font-weight: 700;
       display: inline-flex;
       align-items: center;
       justify-content: center;
+      position: relative;
+    }
+    .tray-glyph .badge-dot {
+      position: absolute;
+      right: -2px;
+      bottom: -2px;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      border: 1.5px solid #fff;
+      background: #22d3ee;
     }
   </style>
 </head>
 <body>
   <div class="desktop-area">
-    <div class="bg-app-hint">Click-through · Always-on-top · Direct2D/DirectWrite · 18 pt (HiDPI + CJK)</div>
+    <div class="bg-app-hint">Compact bottom-anchored card · 420×≤132 DIP · 12 pt default (10–32 pt) · Grows upward</div>
     <div class="overlay-card">
       <div class="sub-line">
-        <span class="ts">14:32</span>
+        <span class="ts">[14:32]</span>
         <span class="spk me">Me</span>
         <span class="text-final">Let's confirm the Q4 release checklist before we wrap up.</span>
       </div>
       <div class="sub-line">
-        <span class="ts">14:32</span>
+        <span class="ts">[14:32]</span>
         <span class="spk r1">Remote 1</span>
         <span class="text-final">下周三发布前完成压力测试，DirectML 显存已稳定在 0 MB 空闲。</span>
       </div>
       <div class="sub-line">
-        <span class="ts">14:32</span>
+        <span class="ts">[14:32]</span>
         <span class="spk r2">Remote 2</span>
-        <span class="ovl">Overlap</span>
+        <span class="ovl">[Overlap]</span>
         <span class="text-final">I will verify the Windows installer upgrade path tonight.</span>
       </div>
       <div class="sub-line">
-        <span class="ts">14:32</span>
+        <span class="ts">[14:32]</span>
         <span class="spk me">Me</span>
         <span class="text-partial">Great, then I'll tag the release candidate right after…<span class="stream-dot"></span></span>
       </div>
@@ -146,7 +160,7 @@
 
   <div class="taskbar">
     <span>^</span>
-    <span class="tray-glyph">A</span>
+    <span class="tray-glyph">A<span class="badge-dot"></span></span>
     <span>ENG</span>
     <span>14:32 · 2026/12/25</span>
   </div>

@@ -351,6 +351,7 @@ body {
 }
 .status-dot.green { background: #107c10; }
 .status-dot.blue { background: #0078d4; }
+.status-dot.cyan { background: #0891b2; }
 .status-dot.amber { background: #d83b01; }
 .status-dot.red { background: #c42b1c; }
 .status-dot.gray { background: #767676; }
