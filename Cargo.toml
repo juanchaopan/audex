@@ -35,6 +35,9 @@ rustfft = "6.4.1"
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "platform-verifier", "socks-proxy", "gzip"] }
 
+# Build dependencies
+winresource = { version = "0.1.34", default-features = false }
+
 # Dev / test / benchmark dependencies
 rstest = "0.29.1"
 mockall = "0.15.0"

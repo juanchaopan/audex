@@ -87,7 +87,7 @@ No separate backend service, database server, cache, or message queue exists.
   - **Model acquisition**: Isolated `audex-inference::downloader` module using synchronous `ureq` with `rustls` (`ring` crypto provider, zero CMake/NASM build requirement on Windows), `rustls-platform-verifier` (Windows OS root certificate store verification, including corporate root CAs), `socks-proxy`, and Windows system/environment proxy discovery (`Win32_Networking_WinHttp` + `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY`), with streaming progress, cancellation, and SHA-256 verification into `%LOCALAPPDATA%\Audex\models\`, plus zero-network offline local directory import (including `Silero VAD v6.3`). Automatic background download is strictly limited to `Silero VAD v6.3` (1.2 MB, MIT) when `Auto-listen` is active and VAD is uninstalled; all ASR profiles and optional add-on packs require explicit user-initiated download. Audio capture and transcription paths never open network connections.
 - **Concurrency & Runtime Model**: Pure OS threads + `crossbeam-channel` bounded pipelines (no async runtime such as `tokio`). Dedicated threads isolate real-time WASAPI capture callbacks, CPU Silero VAD, parent↔worker stdio IPC, user-triggered model downloads, and the Win32 UI message loop.
 - **Build & Toolchain**: Cargo workspace with an exact pinned Rust toolchain in `rust-toolchain.toml` and committed `Cargo.lock`.
-- **Packaging**: Portable `.zip` archive and WiX Toolset `.msi` Windows installer bundling `audex.exe` plus `onnxruntime.dll` and `DirectML.dll` (`onnxruntime-directml 1.24.4`), built cleanly via CI and release workflows (large ASR model weights are never bundled).
+- **Packaging**: Portable `.zip` archive and interactive English WiX Toolset `.msi` Windows installer (`perMachine`, `C:\Program Files\Audex`) using official WiX extensions (`WixToolset.UI.wixext` and `WixToolset.Util.wixext`, pinned to the WiX version in `dotnet-tools.json`) for the Welcome -> Install Directory & optional Desktop shortcut -> Progress -> Completion (`Launch Audex` via non-elevated `WixShellExec`) wizard and graceful `<util:CloseApplication>` shutdown on install/upgrade/uninstall. `audex.exe` embeds the canonical multi-resolution `installer/assets/audex.ico` and Windows `VERSIONINFO` metadata at build time via `winresource`, sharing the same icon with Start Menu/Desktop shortcuts and `ARPPRODUCTICON`. Built cleanly via CI and release workflows bundling `audex.exe`, `onnxruntime.dll`, and `DirectML.dll` (`onnxruntime-directml 1.24.4`; large ASR/VAD model weights are never bundled).
 - **Task Runner**: `Task` (`Taskfile.yml`) at the repository root — single native Windows binary with built-in cross-platform shell interpreter, requiring no MSYS2/WSL on Windows and working identically on GitHub Actions.
 
 ## Libraries per Component
@@ -113,6 +113,7 @@ Generated with `cargo init` / Cargo workspace manifests. Direct runtime and test
 - `ureq` — Synchronous HTTPS client (`rustls-no-provider`, `platform-verifier`, `socks-proxy`, `gzip`) isolated in `audex-inference::downloader` for automatic `Silero VAD v6.3` setup in `Auto-listen` mode and explicit user-initiated ASR/add-on model downloads only — MIT OR Apache-2.0
 - `rustls` — Modern TLS 1.2/1.3 client with `ring` crypto provider paired with `ureq` and `rustls-platform-verifier` in `audex-inference::downloader` — Apache-2.0 OR ISC OR MIT
 - `jiff` — Local wall-clock date/time formatting for `<date> <time> <summary>.txt` filenames and `[HH:MM]` utterance timestamps — MIT OR Unlicense
+- `winresource` (build) — Build-time Windows `.ico` and `VERSIONINFO` (`FileVersion`, `ProductVersion`, product metadata) resource embedding for `audex.exe` in `audex-app` — MIT
 - `rstest` (dev) — Parameterized tests and fixtures — MIT OR Apache-2.0
 - `mockall` (dev) — Trait mock generation for unit tests — MIT OR Apache-2.0
 - `proptest` (dev) — Property-based testing for filename sanitization, state transitions, and parsers — MIT OR Apache-2.0
@@ -146,7 +147,7 @@ audex/
   CHANGELOG.md                   # Release history (updated by /release)
   .githooks/                     # Versioned Git hooks (core.hooksPath)
   scripts/                       # Self-contained CI and hook enforcement scripts
-  installer/                     # WiX Toolset .msi packaging definitions
+  installer/                     # WiX Toolset .msi packaging definitions and shared assets/audex.ico
   crates/
     audex-core/                  # Pure domain logic (#![deny(unsafe_code)]), zero Win32/ORT deps
       src/
@@ -304,4 +305,4 @@ No staging environment exists, so six timings are active. Public GitHub reposito
 - **Custom secrets**: None required (no CI AI reviewer API key, no cloud deployment credentials, no external test accounts). Built-in `GITHUB_TOKEN` with least-privilege job permissions handles PR risk labeling, `risk-gate`, CodeQL SARIF upload, and GitHub Releases asset publishing.
 - **External test accounts**: None.
 
-Last changed: #12 (2026-12-14)
+Last changed: #15 (2026-12-15)

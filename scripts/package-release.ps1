@@ -69,16 +69,84 @@ try {
         }
     }
 
+    $dotnetToolsPath = Join-Path $repoRoot 'dotnet-tools.json'
+    if (-not (Test-Path -LiteralPath $dotnetToolsPath)) {
+        throw 'dotnet-tools.json not found at repository root.'
+    }
+    $dotnetTools = [System.IO.File]::ReadAllText($dotnetToolsPath) | ConvertFrom-Json
+    $wixToolProp = if ($null -ne $dotnetTools -and $dotnetTools.PSObject.Properties['tools'] -and $null -ne $dotnetTools.tools) {
+        $dotnetTools.tools.PSObject.Properties['wix']
+    } else {
+        $null
+    }
+    $wixVersion = if ($null -ne $wixToolProp -and $null -ne $wixToolProp.Value -and $wixToolProp.Value.PSObject.Properties['version']) {
+        [string]$wixToolProp.Value.version
+    } else {
+        ''
+    }
+    $wixVersion = $wixVersion.Trim()
+    if ($wixVersion -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') {
+        throw "Missing or invalid pinned WiX version in dotnet-tools.json: '$wixVersion'"
+    }
+
     & dotnet tool restore
     if ($LASTEXITCODE -ne 0) {
         throw 'dotnet tool restore failed.'
+    }
+
+    $wixExtensionIds = @(
+        'WixToolset.UI.wixext',
+        'WixToolset.Util.wixext'
+    )
+    $wixExtWorkDir = Join-Path $repoRoot 'target\wix-extensions'
+    New-Item -ItemType Directory -Force -Path $wixExtWorkDir | Out-Null
+
+    $wixExtArgs = @()
+    Push-Location $wixExtWorkDir
+    try {
+        $installedExtensions = @(& dotnet wix --acceptEula wix7 extension list)
+        $listExitCode = $LASTEXITCODE
+        if ($listExitCode -ne 0 -and $listExitCode -ne 2) {
+            throw "Failed to list local WiX extensions (exit code $listExitCode)."
+        }
+
+        foreach ($extId in $wixExtensionIds) {
+            $extRef = "${extId}/${wixVersion}"
+            $isInstalled = $false
+            if ($listExitCode -eq 0) {
+                $pattern = '^\s*' + [Regex]::Escape($extId) + '\s+' + [Regex]::Escape($wixVersion) + '\s*$'
+                foreach ($line in $installedExtensions) {
+                    if ([string]$line -match $pattern) {
+                        $isInstalled = $true
+                        break
+                    }
+                }
+            }
+
+            if (-not $isInstalled) {
+                Write-Host "Installing WiX extension ${extRef} into build-local cache..."
+                & dotnet wix --acceptEula wix7 extension add $extRef
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Failed to install WiX extension '${extRef}' into build-local cache."
+                }
+            }
+
+            $extVersionDir = Join-Path $wixExtWorkDir (Join-Path '.wix\extensions' (Join-Path $extId $wixVersion))
+            $extDlls = @(Get-ChildItem -LiteralPath $extVersionDir -Filter "${extId}.dll" -File -Recurse -ErrorAction SilentlyContinue)
+            if ($extDlls.Count -ne 1) {
+                throw "Expected exactly one '${extId}.dll' under '$extVersionDir', found $($extDlls.Count)."
+            }
+            $wixExtArgs += @('-ext', $extDlls[0].FullName)
+        }
+    } finally {
+        Pop-Location
     }
 
     if (Test-Path -LiteralPath $msiPath) {
         Remove-Item -LiteralPath $msiPath -Force
     }
 
-    & dotnet wix --acceptEula wix7 build 'installer\audex.wxs' -arch x64 -d "Version=$msiVersion" -d 'BinPath=target\release\audex.exe' -d "OrtDllPath=$ortDllPath" -d "DirectMlDllPath=$directMlDllPath" -o $msiPath
+    & dotnet wix --acceptEula wix7 build 'installer\audex.wxs' @wixExtArgs -arch x64 -d "Version=$msiVersion" -d 'BinPath=target\release\audex.exe' -d "OrtDllPath=$ortDllPath" -d "DirectMlDllPath=$directMlDllPath" -o $msiPath
     if ($LASTEXITCODE -ne 0) {
         throw 'WiX MSI build failed.'
     }
@@ -87,6 +155,9 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "WiX MSI validation failed for '$msiPath'."
     }
+
+    $verifyMsiScript = Join-Path $PSScriptRoot 'verify-msi.ps1'
+    & $verifyMsiScript -MsiPath $msiPath -ExpectedVersion $msiVersion
 
     Write-Host "Packaged and validated artifacts for v${version} (MSI version ${msiVersion}):"
     Get-Item -LiteralPath $zipPath, $msiPath | ForEach-Object {

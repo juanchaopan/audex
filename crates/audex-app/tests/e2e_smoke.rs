@@ -17,6 +17,7 @@ use audex_inference::ipc::{
     IpcAudioChunk, WorkerInitConfig, WorkerRequest, WorkerResponse, read_worker_response,
     write_audio_chunk, write_request,
 };
+use audex_ui::PNG_MAGIC;
 
 fn resolve_audex_bin_path() -> Option<PathBuf> {
     let bin_path = std::env::var("AUDEX_BIN").ok()?;
@@ -348,4 +349,478 @@ fn rejects_conflicting_action_flags_and_invalid_dir_arguments() {
             "expected failure for args {args:?}, got success"
         );
     }
+}
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("audex-app manifest must reside under workspace/crates/audex-app")
+        .to_path_buf()
+}
+
+fn read_u16_le(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes(
+        bytes[offset..offset + 2]
+            .try_into()
+            .expect("u16 little-endian slice"),
+    )
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(
+        bytes[offset..offset + 4]
+            .try_into()
+            .expect("u32 little-endian slice"),
+    )
+}
+
+fn read_i32_le(bytes: &[u8], offset: usize) -> i32 {
+    i32::from_le_bytes(
+        bytes[offset..offset + 4]
+            .try_into()
+            .expect("i32 little-endian slice"),
+    )
+}
+
+fn read_u32_be(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_be_bytes(
+        bytes[offset..offset + 4]
+            .try_into()
+            .expect("u32 big-endian slice"),
+    )
+}
+
+#[test]
+fn installer_app_icon_has_all_required_resolutions_and_valid_frames() {
+    const EXPECTED_SIZES: [u32; 6] = [16, 24, 32, 48, 64, 256];
+    const ICONDIR_LEN: usize = 6;
+    const ICONDIRENTRY_LEN: usize = 16;
+    const BITMAPINFOHEADER_LEN: usize = 40;
+
+    let icon_path = workspace_root().join("installer/assets/audex.ico");
+    let bytes = fs::read(&icon_path)
+        .unwrap_or_else(|err| panic!("failed to read {}: {err}", icon_path.display()));
+    assert!(
+        bytes.len() >= ICONDIR_LEN,
+        "{} is too short for ICO header",
+        icon_path.display()
+    );
+
+    let reserved = read_u16_le(&bytes, 0);
+    let icon_type = read_u16_le(&bytes, 2);
+    let frame_count = usize::from(read_u16_le(&bytes, 4));
+    assert_eq!(reserved, 0, "ICO reserved field must be 0");
+    assert_eq!(icon_type, 1, "ICO type field must be 1 (icon)");
+    assert_eq!(
+        frame_count,
+        EXPECTED_SIZES.len(),
+        "ICO must contain exactly {} resolutions",
+        EXPECTED_SIZES.len()
+    );
+
+    let directory_end = ICONDIR_LEN + frame_count * ICONDIRENTRY_LEN;
+    assert!(
+        bytes.len() >= directory_end,
+        "{} is truncated before end of ICONDIRENTRY table",
+        icon_path.display()
+    );
+
+    let mut resolutions = Vec::with_capacity(frame_count);
+    for idx in 0..frame_count {
+        let entry = ICONDIR_LEN + idx * ICONDIRENTRY_LEN;
+        let width = if bytes[entry] == 0 {
+            256_u32
+        } else {
+            u32::from(bytes[entry])
+        };
+        let height = if bytes[entry + 1] == 0 {
+            256_u32
+        } else {
+            u32::from(bytes[entry + 1])
+        };
+        let planes = read_u16_le(&bytes, entry + 4);
+        let bit_count = read_u16_le(&bytes, entry + 6);
+        let payload_len = usize::try_from(read_u32_le(&bytes, entry + 8)).expect("payload len");
+        let payload_offset =
+            usize::try_from(read_u32_le(&bytes, entry + 12)).expect("payload offset");
+
+        assert_eq!(width, height, "icon frame {idx} must be square");
+        assert_eq!(planes, 1, "icon frame {width}px must declare 1 plane");
+        assert_eq!(bit_count, 32, "icon frame {width}px must be 32bpp");
+        assert!(payload_len > 0, "icon frame {width}px must be non-empty");
+        assert!(
+            payload_offset >= directory_end,
+            "icon frame {width}px offset {payload_offset} overlaps directory"
+        );
+        let payload_end = payload_offset
+            .checked_add(payload_len)
+            .expect("icon frame end overflow");
+        assert!(
+            payload_end <= bytes.len(),
+            "icon frame {width}px exceeds file length ({payload_end} > {})",
+            bytes.len()
+        );
+
+        let payload = &bytes[payload_offset..payload_end];
+        if width == 256 {
+            assert!(
+                payload.len() >= 24 && payload.starts_with(&PNG_MAGIC),
+                "256px icon frame must be PNG-compressed"
+            );
+            assert_eq!(&payload[12..16], b"IHDR", "256px PNG must begin with IHDR");
+            assert_eq!(read_u32_be(payload, 16), 256, "256px PNG width mismatch");
+            assert_eq!(read_u32_be(payload, 20), 256, "256px PNG height mismatch");
+        } else {
+            assert!(
+                payload.len() >= BITMAPINFOHEADER_LEN,
+                "{width}px DIB frame is truncated before BITMAPINFOHEADER"
+            );
+            let bi_size = read_u32_le(payload, 0);
+            let bi_width = read_i32_le(payload, 4);
+            let bi_height = read_i32_le(payload, 8);
+            let bi_planes = read_u16_le(payload, 12);
+            let bi_bit_count = read_u16_le(payload, 14);
+            let bi_compression = read_u32_le(payload, 16);
+            let dim_i32 = i32::try_from(width).expect("icon dim fits i32");
+            assert_eq!(bi_size, 40, "{width}px DIB biSize must be 40");
+            assert_eq!(bi_width, dim_i32, "{width}px DIB biWidth mismatch");
+            assert_eq!(
+                bi_height,
+                dim_i32 * 2,
+                "{width}px DIB biHeight must be width * 2 (XOR + AND mask)"
+            );
+            assert_eq!(bi_planes, 1, "{width}px DIB biPlanes must be 1");
+            assert_eq!(bi_bit_count, 32, "{width}px DIB biBitCount must be 32");
+            assert_eq!(
+                bi_compression, 0,
+                "{width}px DIB must be uncompressed BI_RGB"
+            );
+
+            let dim_usize = usize::try_from(width).expect("icon dim fits usize");
+            let xor_bytes = dim_usize * dim_usize * 4;
+            let and_stride = dim_usize.div_ceil(32) * 4;
+            let expected_min = BITMAPINFOHEADER_LEN + xor_bytes + and_stride * dim_usize;
+            assert!(
+                payload.len() >= expected_min,
+                "{width}px DIB payload too short: {} < {expected_min}",
+                payload.len()
+            );
+        }
+
+        resolutions.push(width);
+    }
+
+    assert_eq!(
+        resolutions, EXPECTED_SIZES,
+        "installer/assets/audex.ico must contain exactly the 6 required Windows resolutions"
+    );
+}
+
+#[cfg(windows)]
+mod win32_pe_resources {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+
+    use windows::Win32::Foundation::{FreeLibrary, HMODULE};
+    use windows::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
+    };
+    use windows::Win32::System::LibraryLoader::{
+        EnumResourceNamesW, FindResourceW, LOAD_LIBRARY_AS_DATAFILE, LoadLibraryExW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{RT_GROUP_ICON, RT_ICON};
+    use windows::core::{BOOL, PCWSTR};
+
+    struct LoadedDatafile(HMODULE);
+
+    impl Drop for LoadedDatafile {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was successfully returned by `LoadLibraryExW` and is freed once here.
+            let _ = unsafe { FreeLibrary(self.0) };
+        }
+    }
+
+    struct EnumCounter {
+        count: usize,
+        find_failures: usize,
+    }
+
+    unsafe extern "system" fn count_resource_names(
+        hmodule: HMODULE,
+        lptype: PCWSTR,
+        lpname: PCWSTR,
+        lparam: isize,
+    ) -> BOOL {
+        // SAFETY: `lparam` is a valid `&mut EnumCounter` pointer passed by `count_resources`
+        // for the synchronous duration of `EnumResourceNamesW`, and `hmodule`/`lptype`/`lpname`
+        // are provided directly by Windows during enumeration.
+        unsafe {
+            let counter = &mut *(lparam as *mut EnumCounter);
+            counter.count += 1;
+            let found = FindResourceW(Some(hmodule), lpname, lptype);
+            if found.is_invalid() {
+                counter.find_failures += 1;
+            }
+        }
+        BOOL(1)
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn path_to_wide_null(path: &Path) -> Vec<u16> {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn count_resources(hmodule: HMODULE, res_type: PCWSTR) -> usize {
+        let mut counter = EnumCounter {
+            count: 0,
+            find_failures: 0,
+        };
+        // SAFETY: `hmodule` is a live datafile module handle, `count_resource_names` matches
+        // `ENUMRESNAMEPROCW`, and `&raw mut counter` remains valid until `EnumResourceNamesW` returns.
+        let _ = unsafe {
+            EnumResourceNamesW(
+                Some(hmodule),
+                res_type,
+                Some(count_resource_names),
+                (&raw mut counter) as isize,
+            )
+        };
+        assert_eq!(
+            counter.find_failures, 0,
+            "FindResourceW failed for one or more enumerated PE resources"
+        );
+        counter.count
+    }
+
+    fn version_block_bytes(version_block: &[u32]) -> Vec<u8> {
+        version_block
+            .iter()
+            .flat_map(|word| word.to_ne_bytes())
+            .collect()
+    }
+
+    fn query_version_bytes(version_block: &[u32], sub_block: &str, elem_size: usize) -> Vec<u8> {
+        let wide_sub_block = to_wide_null(sub_block);
+        let mut value_ptr: *mut c_void = std::ptr::null_mut();
+        let mut value_len: u32 = 0;
+
+        // SAFETY: `version_block` holds the buffer populated by `GetFileVersionInfoW`,
+        // `wide_sub_block` is NUL-terminated UTF-16, and out-pointers are valid stack locations.
+        let ok = unsafe {
+            VerQueryValueW(
+                version_block.as_ptr().cast(),
+                PCWSTR(wide_sub_block.as_ptr()),
+                &raw mut value_ptr,
+                &raw mut value_len,
+            )
+        };
+        assert!(
+            ok.as_bool() && !value_ptr.is_null(),
+            "VerQueryValueW failed for VERSIONINFO sub-block '{sub_block}'"
+        );
+
+        let base_addr = version_block.as_ptr() as usize;
+        let value_addr = value_ptr as usize;
+        let byte_len = usize::try_from(value_len)
+            .expect("VerQueryValueW length fits usize")
+            .checked_mul(elem_size)
+            .expect("VerQueryValueW byte length overflow");
+        let total_bytes = std::mem::size_of_val(version_block);
+        let offset = value_addr
+            .checked_sub(base_addr)
+            .expect("VerQueryValueW pointer preceded version_block");
+        let end = offset
+            .checked_add(byte_len)
+            .expect("VerQueryValueW slice end overflow");
+        assert!(
+            end <= total_bytes,
+            "VerQueryValueW slice {offset}..{end} exceeded version_block ({total_bytes} bytes)"
+        );
+        let all_bytes = version_block_bytes(version_block);
+        all_bytes[offset..end].to_vec()
+    }
+
+    fn query_version_string(version_block: &[u32], lang_cp: &str, key: &str) -> String {
+        let sub_block = format!("\\StringFileInfo\\{lang_cp}\\{key}");
+        let bytes = query_version_bytes(version_block, &sub_block, std::mem::size_of::<u16>());
+        let (chunks, remainder) = bytes.as_chunks::<2>();
+        assert!(
+            !chunks.is_empty() && remainder.is_empty(),
+            "invalid StringFileInfo entry {lang_cp}\\{key} (byte length {})",
+            bytes.len()
+        );
+
+        let units: Vec<u16> = chunks
+            .iter()
+            .map(|&chunk| u16::from_ne_bytes(chunk))
+            .collect();
+        let trimmed = match units.iter().position(|&c| c == 0) {
+            Some(nul) => &units[..nul],
+            None => &units,
+        };
+        String::from_utf16(trimmed).expect("StringFileInfo value must be valid UTF-16")
+    }
+
+    fn read_version_block(wide_path: &[u16]) -> Vec<u32> {
+        let mut handle: u32 = 0;
+        // SAFETY: `wide_path` is a NUL-terminated UTF-16 path and `handle` is a valid out-pointer.
+        let size =
+            unsafe { GetFileVersionInfoSizeW(PCWSTR(wide_path.as_ptr()), Some(&raw mut handle)) };
+        assert!(
+            size > 0,
+            "GetFileVersionInfoSizeW returned 0; binary is missing VERSIONINFO resource"
+        );
+
+        let size_usize = usize::try_from(size).expect("version info size fits usize");
+        let mut buffer = vec![0_u32; size_usize.div_ceil(4)];
+        // SAFETY: `buffer` has at least `size` writable bytes and `wide_path` is NUL-terminated UTF-16.
+        unsafe {
+            GetFileVersionInfoW(
+                PCWSTR(wide_path.as_ptr()),
+                None,
+                size,
+                buffer.as_mut_ptr().cast(),
+            )
+        }
+        .expect("GetFileVersionInfoW failed");
+        buffer
+    }
+
+    fn read_u32_ne(bytes: &[u8], offset: usize) -> u32 {
+        let slice = bytes
+            .get(offset..offset + 4)
+            .expect("VS_FIXEDFILEINFO field within bounds");
+        u32::from_ne_bytes([slice[0], slice[1], slice[2], slice[3]])
+    }
+
+    fn verify_fixed_file_info(version_block: &[u32], pkg_version: &str) {
+        const VS_FFI_SIGNATURE: u32 = 0xFEEF_04BD;
+        const OFF_SIGNATURE: usize = std::mem::offset_of!(VS_FIXEDFILEINFO, dwSignature);
+        const OFF_FILE_VER_MS: usize = std::mem::offset_of!(VS_FIXEDFILEINFO, dwFileVersionMS);
+        const OFF_FILE_VER_LS: usize = std::mem::offset_of!(VS_FIXEDFILEINFO, dwFileVersionLS);
+        const OFF_PROD_VER_MS: usize = std::mem::offset_of!(VS_FIXEDFILEINFO, dwProductVersionMS);
+        const OFF_PROD_VER_LS: usize = std::mem::offset_of!(VS_FIXEDFILEINFO, dwProductVersionLS);
+
+        let bytes = query_version_bytes(version_block, "\\", 1);
+        assert!(
+            bytes.len() >= std::mem::size_of::<VS_FIXEDFILEINFO>(),
+            "VS_FIXEDFILEINFO size {} is smaller than expected",
+            bytes.len()
+        );
+
+        let signature = read_u32_ne(&bytes, OFF_SIGNATURE);
+        assert_eq!(
+            signature, VS_FFI_SIGNATURE,
+            "unexpected VS_FIXEDFILEINFO signature"
+        );
+
+        let parts: Vec<u32> = pkg_version
+            .split(['.', '-', '+'])
+            .take(3)
+            .map(|p| p.parse::<u32>().expect("numeric semver component"))
+            .collect();
+        assert_eq!(
+            parts.len(),
+            3,
+            "expected major.minor.patch in {pkg_version}"
+        );
+        let (major, minor, patch) = (parts[0], parts[1], parts[2]);
+
+        let file_version_high = read_u32_ne(&bytes, OFF_FILE_VER_MS);
+        let file_version_low = read_u32_ne(&bytes, OFF_FILE_VER_LS);
+        let product_version_high = read_u32_ne(&bytes, OFF_PROD_VER_MS);
+        let product_version_low = read_u32_ne(&bytes, OFF_PROD_VER_LS);
+
+        assert_eq!(file_version_high >> 16, major, "FileVersion major");
+        assert_eq!(file_version_high & 0xFFFF, minor, "FileVersion minor");
+        assert_eq!(file_version_low >> 16, patch, "FileVersion patch");
+        assert_eq!(product_version_high >> 16, major, "ProductVersion major");
+        assert_eq!(product_version_high & 0xFFFF, minor, "ProductVersion minor");
+        assert_eq!(product_version_low >> 16, patch, "ProductVersion patch");
+    }
+
+    fn read_translation_code(version_block: &[u32]) -> String {
+        let bytes = query_version_bytes(version_block, "\\VarFileInfo\\Translation", 1);
+        assert!(
+            bytes.len() >= 4,
+            "VERSIONINFO is missing VarFileInfo\\Translation"
+        );
+
+        let lang = u16::from_ne_bytes([bytes[0], bytes[1]]);
+        let codepage = u16::from_ne_bytes([bytes[2], bytes[3]]);
+        format!("{lang:04x}{codepage:04x}")
+    }
+
+    pub fn assert_binary_embeds_icon_and_version_metadata(bin_path: &Path) {
+        let wide_path = path_to_wide_null(bin_path);
+
+        // SAFETY: `wide_path` is a NUL-terminated UTF-16 path; `LOAD_LIBRARY_AS_DATAFILE` maps the PE
+        // read-only for resource inspection without executing DllMain or resolving imports.
+        let hmodule =
+            unsafe { LoadLibraryExW(PCWSTR(wide_path.as_ptr()), None, LOAD_LIBRARY_AS_DATAFILE) }
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "LoadLibraryExW(LOAD_LIBRARY_AS_DATAFILE) failed for {}: {err}",
+                        bin_path.display()
+                    )
+                });
+        let module = LoadedDatafile(hmodule);
+
+        let group_icon_count = count_resources(module.0, RT_GROUP_ICON);
+        assert!(
+            group_icon_count >= 1,
+            "expected at least 1 RT_GROUP_ICON resource in {}, found {group_icon_count}",
+            bin_path.display()
+        );
+
+        let icon_frame_count = count_resources(module.0, RT_ICON);
+        assert!(
+            icon_frame_count >= 6,
+            "expected at least 6 RT_ICON frames (16..256px) in {}, found {icon_frame_count}",
+            bin_path.display()
+        );
+        drop(module);
+
+        let version_block = read_version_block(&wide_path);
+        let expected_version = env!("CARGO_PKG_VERSION");
+        verify_fixed_file_info(&version_block, expected_version);
+
+        let lang_cp = read_translation_code(&version_block);
+        let expected_fields = [
+            ("ProductName", "Audex"),
+            (
+                "FileDescription",
+                "Real-time local Windows audio transcription",
+            ),
+            ("OriginalFilename", "audex.exe"),
+            ("InternalName", "audex"),
+            ("FileVersion", expected_version),
+            ("ProductVersion", expected_version),
+        ];
+        for (key, expected) in expected_fields {
+            let actual = query_version_string(&version_block, &lang_cp, key);
+            assert_eq!(
+                actual,
+                expected,
+                "VERSIONINFO StringFileInfo {key} mismatch in {}",
+                bin_path.display()
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn smoke_binary_embeds_icon_and_version_metadata() {
+    let bin_path =
+        resolve_audex_bin_path().unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_audex")));
+    win32_pe_resources::assert_binary_embeds_icon_and_version_metadata(&bin_path);
 }

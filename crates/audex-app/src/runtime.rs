@@ -4077,4 +4077,156 @@ mod tests {
             format_tray_tooltip_downloading_vad(import_harness.controller.coordinator.config())
         );
     }
+
+    #[test]
+    fn wm_close_cleanly_exits_desktop_ui_loop_and_releases_single_instance_mutex() {
+        use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumThreadWindows, GetClassNameW, PostMessageW, WM_CLOSE,
+        };
+        use windows::core::BOOL;
+
+        struct ThreadWindowSearch {
+            target_class: &'static str,
+            found: Option<HWND>,
+        }
+
+        unsafe extern "system" fn enum_thread_window_by_class(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let mut class_buf = [0_u16; 128];
+            // SAFETY: `hwnd` is a valid window enumerated by `EnumThreadWindows` and `class_buf`
+            // is a writable UTF-16 buffer.
+            let len = unsafe { GetClassNameW(hwnd, &mut class_buf) };
+            if len <= 0 {
+                return BOOL(1);
+            }
+            let len = usize::try_from(len).unwrap_or(0).min(class_buf.len());
+            let class_name = String::from_utf16_lossy(&class_buf[..len]);
+
+            // SAFETY: `lparam` points to `ThreadWindowSearch` on the caller's stack for the
+            // synchronous duration of `EnumThreadWindows`.
+            let search = unsafe { &mut *(lparam.0 as *mut ThreadWindowSearch) };
+            if class_name == search.target_class {
+                search.found = Some(hwnd);
+                return BOOL(0);
+            }
+            BOOL(1)
+        }
+
+        fn find_thread_window_by_class(thread_id: u32, target_class: &'static str) -> Option<HWND> {
+            let mut search = ThreadWindowSearch {
+                target_class,
+                found: None,
+            };
+            let lparam = LPARAM((&raw mut search) as isize);
+            // SAFETY: `enum_thread_window_by_class` runs synchronously inside `EnumThreadWindows`
+            // while `search` remains valid and uniquely referenced by this call.
+            let _ =
+                unsafe { EnumThreadWindows(thread_id, Some(enum_thread_window_by_class), lparam) };
+            search.found
+        }
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let mutex_name = format!(
+            "Local\\AudexWmCloseShutdownTest_{}_{}",
+            std::process::id(),
+            nonce
+        );
+
+        let instance_guard = match SingleInstanceGuard::acquire_named(&mutex_name)
+            .expect("acquire throwaway single-instance mutex")
+        {
+            SingleInstanceAcquisition::Primary(guard) => guard,
+            SingleInstanceAcquisition::AlreadyRunning => {
+                panic!("throwaway single-instance mutex unexpectedly already held");
+            }
+        };
+        assert!(matches!(
+            SingleInstanceGuard::acquire_named(&mutex_name).expect("duplicate check"),
+            SingleInstanceAcquisition::AlreadyRunning
+        ));
+
+        let temp_dir = tempfile::tempdir().expect("create throwaway output dir");
+        let (ui_handle, ui_loop_rx, ui_event_tx, ui_event_rx) = UiHandle::create_channels(16);
+        let ui_config = DesktopUiConfig {
+            initial_config: AppConfig::default(),
+            default_output_dir: temp_dir.path().to_path_buf(),
+            initial_tray_state: TrayState::Idle,
+            initial_tooltip: "Audex — WM_CLOSE Shutdown Test".to_owned(),
+        };
+
+        let (tid_tx, tid_rx) = bounded::<u32>(1);
+        let (done_tx, done_rx) = bounded::<std::result::Result<(), audex_ui::UiError>>(1);
+        let ui_thread = thread::Builder::new()
+            .name("audex-ui-wm-close-test".to_owned())
+            .spawn(move || {
+                // SAFETY: `GetCurrentThreadId` has no preconditions and returns the OS thread ID.
+                let thread_id = unsafe { GetCurrentThreadId() };
+                let _ = tid_tx.send(thread_id);
+                let result = run_desktop_ui_loop(ui_config, ui_loop_rx, ui_event_tx);
+                let _ = done_tx.send(result);
+            })
+            .expect("spawn desktop UI test thread");
+
+        let ui_thread_id = tid_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("receive UI thread ID");
+
+        let find_deadline = Instant::now() + Duration::from_secs(5);
+        let tray_hwnd = loop {
+            if let Some(hwnd) =
+                find_thread_window_by_class(ui_thread_id, "AudexTrayHostWindowClass")
+            {
+                break hwnd;
+            }
+            if let Ok(early_result) = done_rx.try_recv() {
+                panic!("desktop UI loop exited before creating tray window: {early_result:?}");
+            }
+            assert!(
+                Instant::now() < find_deadline,
+                "timed out waiting for AudexTrayHostWindowClass on test UI thread"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+
+        // Post `WM_CLOSE` exclusively to our test UI thread's tray host window (never touching any
+        // live Audex instance on the host machine).
+        // SAFETY: `tray_hwnd` belongs to our spawned `ui_thread` and `PostMessageW` is thread-safe.
+        unsafe { PostMessageW(Some(tray_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }
+            .expect("post WM_CLOSE to test tray host window");
+
+        let event_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = event_deadline.saturating_duration_since(Instant::now());
+            let event = ui_event_rx
+                .recv_timeout(remaining)
+                .expect("expected UiEvent::ExitRequested after WM_CLOSE");
+            if event == UiEvent::ExitRequested {
+                break;
+            }
+        }
+
+        // Mirror `RuntimeController::shutdown` by signaling `ui_handle.quit()`.
+        ui_handle.quit().expect("signal UI loop quit");
+
+        let loop_result = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("desktop UI loop must exit within 5 seconds after WM_CLOSE");
+        loop_result.expect("desktop UI loop should exit cleanly");
+        ui_thread.join().expect("join desktop UI test thread");
+
+        // Mirror `run_desktop_runtime` releasing the single-instance mutex after loop teardown.
+        drop(instance_guard);
+
+        let reacquired = SingleInstanceGuard::acquire_named(&mutex_name)
+            .expect("re-acquire single-instance mutex after shutdown");
+        assert!(
+            matches!(reacquired, SingleInstanceAcquisition::Primary(_)),
+            "single-instance mutex must be released immediately after WM_CLOSE shutdown"
+        );
+    }
 }

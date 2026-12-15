@@ -27,10 +27,14 @@ windows = { workspace = true, features = [
   "Win32_Security",
   "Win32_Storage_FileSystem",
   "Win32_System_Console",
+  "Win32_System_LibraryLoader",
   "Win32_System_Registry",
   "Win32_System_Threading",
   "Win32_UI_WindowsAndMessaging",
 ] }
+
+[build-dependencies]
+winresource.workspace = true
 
 [dev-dependencies]
 assert_cmd.workspace = true
