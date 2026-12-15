@@ -11,23 +11,26 @@ fn main() {
 
 #[cfg(target_os = "windows")]
 fn compile_windows_resources() {
+    const ICON_REL_PATH: &str = "../../installer/assets/audex.ico";
+
+    assert!(
+        Path::new(ICON_REL_PATH).is_file(),
+        "missing required application icon at {ICON_REL_PATH}; expected canonical multi-resolution ICO"
+    );
+
     let version = env!("CARGO_PKG_VERSION");
 
     let mut res = winresource::WindowsResource::new();
     res.set("ProductName", "Audex")
         .set(
             "FileDescription",
-            "Audex - Real-time local Windows audio transcription",
+            "Real-time local Windows audio transcription",
         )
         .set("OriginalFilename", "audex.exe")
         .set("InternalName", "audex")
         .set("FileVersion", version)
-        .set("ProductVersion", version);
-
-    let icon_rel_path = "../../installer/assets/audex.ico";
-    if Path::new(icon_rel_path).is_file() {
-        res.set_icon(icon_rel_path);
-    }
+        .set("ProductVersion", version)
+        .set_icon(ICON_REL_PATH);
 
     res.compile()
         .expect("failed to compile Windows resources for audex.exe");
