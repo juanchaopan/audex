@@ -22,9 +22,9 @@ pub const CONFIG_FILE_NAME: &str = "config.toml";
 pub const DEFAULT_TRANSCRIPTS_SUBDIR: &str = "Audex Transcripts";
 
 /// Default floating subtitle font size in points.
-pub const DEFAULT_SUBTITLE_FONT_SIZE: u16 = 18;
+pub const DEFAULT_SUBTITLE_FONT_SIZE: u16 = 12;
 /// Minimum allowed floating subtitle font size in points.
-pub const MIN_SUBTITLE_FONT_SIZE: u16 = 14;
+pub const MIN_SUBTITLE_FONT_SIZE: u16 = 10;
 /// Maximum allowed floating subtitle font size in points.
 pub const MAX_SUBTITLE_FONT_SIZE: u16 = 32;
 
@@ -119,7 +119,7 @@ pub struct AppConfig {
     pub active_model_profile: String,
     /// Preferred ONNX Runtime execution provider.
     pub execution_provider: ExecutionProvider,
-    /// Floating subtitle font size in points (`14..=32`).
+    /// Floating subtitle font size in points (`10..=32`, default `12`).
     pub subtitle_font_size: u16,
     /// Whether Audex launches automatically at Windows sign-in.
     pub launch_at_signin: bool,
@@ -176,7 +176,7 @@ pub enum ConfigError {
         found: ModelTier,
         expected: ModelTier,
     },
-    #[error("Subtitle font size must be between 14 and 32 pt.")]
+    #[error("Subtitle font size must be between 10 and 32 pt.")]
     InvalidSubtitleFontSize { found: u16 },
     #[error("Session silence timeout must be between 10 and 300 seconds.")]
     InvalidSessionSilenceTimeout { found: u32 },
@@ -417,7 +417,7 @@ mod tests {
         assert_eq!(cfg.model_tier, ModelTier::UltraLight);
         assert_eq!(cfg.active_model_profile, "streaming-bilingual-zh-en");
         assert_eq!(cfg.execution_provider, ExecutionProvider::Auto);
-        assert_eq!(cfg.subtitle_font_size, 18);
+        assert_eq!(cfg.subtitle_font_size, 12);
         assert!(!cfg.launch_at_signin);
         assert_eq!(cfg.session_silence_timeout_secs, 30);
         assert_eq!(cfg.worker_idle_timeout_secs, 60);
@@ -524,7 +524,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case(13)]
+    #[case(9)]
     #[case(33)]
     fn rejects_out_of_range_subtitle_font_size(#[case] font_size: u16) {
         let cfg = AppConfig {
@@ -535,8 +535,21 @@ mod tests {
         assert!(matches!(err, ConfigError::InvalidSubtitleFontSize { .. }));
         assert_eq!(
             err.to_string(),
-            "Subtitle font size must be between 14 and 32 pt."
+            "Subtitle font size must be between 10 and 32 pt."
         );
+    }
+
+    #[rstest]
+    #[case(10)]
+    #[case(12)]
+    #[case(18)]
+    #[case(32)]
+    fn accepts_valid_subtitle_font_sizes(#[case] font_size: u16) {
+        let cfg = AppConfig {
+            subtitle_font_size: font_size,
+            ..AppConfig::default()
+        };
+        assert!(cfg.validate().is_ok());
     }
 
     #[rstest]

@@ -7,10 +7,11 @@ use std::path::PathBuf;
 use audex_core::config::AppConfig;
 use audex_core::ports::{OverlayPresenter, SpeakerLabel, SubtitleLine, SubtitleSnapshot};
 use audex_ui::{
-    ALL_TRAY_STATES, OwnedIcon, PNG_MAGIC, SETTINGS_LOGICAL_CLIENT_HEIGHT,
-    SETTINGS_LOGICAL_CLIENT_WIDTH, UiError, UiEvent, WarpOverlayPresenter, Win32SettingsWindow,
-    compute_settings_outer_size, compute_settings_outer_size_for_work_area, create_tray_hicon,
-    decode_png_rgba, render_subtitle_snapshot_png, render_subtitle_surface_png,
+    ALL_TRAY_STATES, OVERLAY_BASE_MAX_HEIGHT_DIP, OVERLAY_BASE_WIDTH_DIP, OwnedIcon, PNG_MAGIC,
+    SETTINGS_LOGICAL_CLIENT_HEIGHT, SETTINGS_LOGICAL_CLIENT_WIDTH, UiError, UiEvent,
+    WarpOverlayPresenter, Win32SettingsWindow, compute_settings_outer_size,
+    compute_settings_outer_size_for_work_area, create_tray_hicon, decode_png_rgba,
+    render_subtitle_snapshot_fitted_png, render_subtitle_snapshot_png, render_subtitle_surface_png,
     render_tray_icon_rgba, render_tray_states_strip_png, scale_logical_px,
 };
 use crossbeam_channel::bounded;
@@ -28,6 +29,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const BANNER_TEXT: &str = "Audex \u{2014} Ready";
 const BANNER_WIDTH: u32 = 480;
 const BANNER_HEIGHT: u32 = 96;
+
+const OVERLAY_12PT_WIDTH: u32 = 420;
+const OVERLAY_12PT_HEIGHT: u32 = 132;
 
 const OVERLAY_18PT_WIDTH: u32 = 580;
 const OVERLAY_18PT_HEIGHT: u32 = 210;
@@ -162,6 +166,58 @@ fn skeleton_overlay_matches_pixel_baseline() {
 }
 
 #[test]
+fn subtitle_overlay_active_12pt_matches_baseline() {
+    let snapshot = active_sample_snapshot(12);
+    let actual_png =
+        render_subtitle_snapshot_png(&snapshot, OVERLAY_12PT_WIDTH, OVERLAY_12PT_HEIGHT, 96.0)
+            .expect("12pt WARP overlay render must succeed");
+
+    let (_, _, rgba) = assert_png_matches_baseline(
+        &actual_png,
+        "subtitle_overlay_active_12pt.png",
+        Some((OVERLAY_12PT_WIDTH, OVERLAY_12PT_HEIGHT)),
+    );
+    assert!(
+        rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 200),
+        "visible active 12pt subtitle overlay must contain opaque card and text pixels"
+    );
+
+    // Verify fitted compact render matches the bottom-anchored compact geometry at 96 DPI.
+    let fitted_png = render_subtitle_snapshot_fitted_png(&snapshot, 96.0)
+        .expect("12pt fitted WARP overlay render must succeed");
+    let (fitted_w, fitted_h, fitted_rgba) =
+        decode_png_rgba(&fitted_png).expect("decode fitted 12pt PNG");
+    assert_eq!(fitted_w, OVERLAY_12PT_WIDTH);
+    assert!(
+        fitted_h > 0 && fitted_h <= OVERLAY_12PT_HEIGHT,
+        "fitted 12pt height must stay within 420x132 ceiling, got {fitted_w}x{fitted_h}"
+    );
+    let row_bytes = (OVERLAY_12PT_WIDTH * 4) as usize;
+    let y_offset = (OVERLAY_12PT_HEIGHT - fitted_h) as usize;
+    assert_eq!(
+        &rgba[y_offset * row_bytes..],
+        fitted_rgba.as_slice(),
+        "420x132 bottom-anchored 12pt card pixels must match the fitted compact render"
+    );
+    if y_offset > 0 {
+        assert!(
+            rgba[..y_offset * row_bytes]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px[3] == 0),
+            "rows above a snug bottom-anchored card must be fully transparent"
+        );
+    }
+
+    let mut presenter = WarpOverlayPresenter::new(OVERLAY_12PT_WIDTH, OVERLAY_12PT_HEIGHT, 96.0);
+    presenter.present(&snapshot).expect("presenter render");
+    assert_eq!(presenter.last_snapshot(), Some(&snapshot));
+    let presented_rgba = decode_png_rgba(presenter.last_png().expect("png")).expect("decode");
+    assert_eq!(presented_rgba.2, rgba);
+}
+
+#[test]
 fn subtitle_overlay_active_18pt_matches_baseline() {
     let snapshot = active_sample_snapshot(18);
     let actual_png =
@@ -209,19 +265,139 @@ fn subtitle_overlay_active_24pt_hidpi_matches_baseline() {
 
 #[test]
 fn subtitle_overlay_idle_is_fully_transparent() {
-    let hidden = SubtitleSnapshot::hidden(18);
+    let hidden = SubtitleSnapshot::hidden(12);
     let actual_png =
-        render_subtitle_snapshot_png(&hidden, OVERLAY_18PT_WIDTH, OVERLAY_18PT_HEIGHT, 96.0)
+        render_subtitle_snapshot_png(&hidden, OVERLAY_12PT_WIDTH, OVERLAY_12PT_HEIGHT, 96.0)
             .expect("idle WARP overlay render must succeed");
 
     let (_, _, rgba) = assert_png_matches_baseline(
         &actual_png,
         "subtitle_overlay_idle.png",
-        Some((OVERLAY_18PT_WIDTH, OVERLAY_18PT_HEIGHT)),
+        Some((OVERLAY_12PT_WIDTH, OVERLAY_12PT_HEIGHT)),
     );
     assert!(
         rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 0),
         "idle hidden overlay must have exact zero alpha on every pixel"
+    );
+}
+
+#[test]
+fn subtitle_overlay_12pt_compact_fitted_and_overflow_keep_bottom_streaming_dot_visible() {
+    assert!(
+        (OVERLAY_BASE_WIDTH_DIP - f32::from(u16::try_from(OVERLAY_12PT_WIDTH).expect("fits u16")))
+            .abs()
+            < f32::EPSILON
+    );
+    assert!(
+        (OVERLAY_BASE_MAX_HEIGHT_DIP
+            - f32::from(u16::try_from(OVERLAY_12PT_HEIGHT).expect("fits u16")))
+        .abs()
+            < f32::EPSILON
+    );
+
+    // 1. A single short 12 pt utterance must hug snugly (<= 56 px tall) and stay strictly
+    // shorter than the 4-line active snapshot.
+    let single_line = SubtitleSnapshot {
+        visible: true,
+        font_size_pt: 12,
+        lines: vec![SubtitleLine {
+            timestamp_hhmm: "14:32".to_owned(),
+            speaker: SpeakerLabel::Me,
+            text: "Quick check on the release build.".to_owned(),
+            is_final: true,
+            overlap: false,
+        }],
+    };
+    let fitted_single_png = render_subtitle_snapshot_fitted_png(&single_line, 96.0)
+        .expect("render 1-line 12pt fitted overlay");
+    let (single_w, single_h, single_rgba) =
+        decode_png_rgba(&fitted_single_png).expect("decode 1-line fitted PNG");
+    let fitted_four_png = render_subtitle_snapshot_fitted_png(&active_sample_snapshot(12), 96.0)
+        .expect("render 4-line 12pt fitted overlay");
+    let (four_w, four_h, _) = decode_png_rgba(&fitted_four_png).expect("decode 4-line fitted PNG");
+
+    assert_eq!(single_w, OVERLAY_12PT_WIDTH);
+    assert_eq!(four_w, OVERLAY_12PT_WIDTH);
+    assert!(
+        single_h <= 56,
+        "1-line 12pt fitted overlay must stay <= 56 px tall at 96 DPI, got {single_h}"
+    );
+    assert!(
+        single_h < four_h,
+        "1-line fitted height ({single_h}) must be strictly smaller than 4-line height ({four_h})"
+    );
+    assert!(
+        single_rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 200),
+        "1-line fitted overlay must contain opaque card and text pixels"
+    );
+
+    // 2. An overflowing 12 pt snapshot rendered into 420x132 must evict oldest wrapped lines
+    // and keep the newest streaming partial + cyan dot (#38BDF8) clearly visible in the bottom band.
+    let overflow = SubtitleSnapshot {
+        visible: true,
+        font_size_pt: 12,
+        lines: vec![
+            SubtitleLine {
+                timestamp_hhmm: "14:30".to_owned(),
+                speaker: SpeakerLabel::Me,
+                text: "First long utterance wraps across multiple lines inside the compact 420 DIP overlay card to consume vertical space.".to_owned(),
+                is_final: true,
+                overlap: false,
+            },
+            SubtitleLine {
+                timestamp_hhmm: "14:31".to_owned(),
+                speaker: SpeakerLabel::RemoteSpeaker(1),
+                text: "Second long utterance wraps across additional lines so the four utterances exceed the 132 DIP ceiling cleanly.".to_owned(),
+                is_final: true,
+                overlap: false,
+            },
+            SubtitleLine {
+                timestamp_hhmm: "14:32".to_owned(),
+                speaker: SpeakerLabel::RemoteSpeaker(2),
+                text: "Third utterance confirms installer verification before the active streaming partial arrives.".to_owned(),
+                is_final: true,
+                overlap: true,
+            },
+            SubtitleLine {
+                timestamp_hhmm: "14:33".to_owned(),
+                speaker: SpeakerLabel::Me,
+                text: "Newest streaming partial stays cleanly visible at the bottom with its cyan indicator dot.".to_owned(),
+                is_final: false,
+                overlap: false,
+            },
+        ],
+    };
+    let overflow_png =
+        render_subtitle_snapshot_png(&overflow, OVERLAY_12PT_WIDTH, OVERLAY_12PT_HEIGHT, 96.0)
+            .expect("render 12pt overflow snapshot");
+    let (ov_w, ov_h, ov_rgba) = decode_png_rgba(&overflow_png).expect("decode overflow PNG");
+    assert_eq!((ov_w, ov_h), (OVERLAY_12PT_WIDTH, OVERLAY_12PT_HEIGHT));
+
+    let mut cyan_ys = Vec::new();
+    for y in 0..ov_h {
+        for x in 0..ov_w {
+            let off = ((y * ov_w + x) * 4) as usize;
+            let [r, g, b, a] = [
+                ov_rgba[off],
+                ov_rgba[off + 1],
+                ov_rgba[off + 2],
+                ov_rgba[off + 3],
+            ];
+            if a >= 200 && b >= 190 && g >= 140 && r <= 100 && b > g && g > r {
+                cyan_ys.push(y);
+            }
+        }
+    }
+    assert!(
+        cyan_ys.len() >= 8,
+        "12pt overflow render must show visible cyan streaming dot pixels, found {}",
+        cyan_ys.len()
+    );
+    let min_cyan_y = *cyan_ys.iter().min().expect("non-empty cyan_ys");
+    let max_cyan_y = *cyan_ys.iter().max().expect("non-empty cyan_ys");
+    assert!(
+        min_cyan_y >= ov_h / 2 && max_cyan_y < ov_h - 6,
+        "cyan streaming dot must sit cleanly in the bottom band inside padding (y={min_cyan_y}..={max_cyan_y}, h={ov_h})"
     );
 }
 

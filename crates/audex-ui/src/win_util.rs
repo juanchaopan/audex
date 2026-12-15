@@ -85,6 +85,13 @@ pub enum UiError {
         #[source]
         source: windows::core::Error,
     },
+    /// `ShellExecuteW` returned an `HINSTANCE` error code (`<= 32`).
+    #[error("{context}: {reason} (ShellExecuteW code {code})")]
+    ShellExecute {
+        context: &'static str,
+        code: usize,
+        reason: &'static str,
+    },
     /// Stream or decoded pixel buffer size could not be represented in memory.
     #[error("encoded PNG stream exceeded addressable buffer size")]
     StreamOverflow,

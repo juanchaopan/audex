@@ -8,6 +8,10 @@ use super::sanitize_summary_segment;
 /// Maximum character length of the generated `<summary>` filename segment.
 pub const MAX_SUMMARY_CHARS: usize = 48;
 
+/// Maximum length (in Unicode scalar values) of a contiguous CJK run preserved intact
+/// as a single phrase instead of being segmented into candidate spans.
+const MAX_INTACT_CJK_RUN_CHARS: usize = 6;
+
 /// Fallback summary used when no meaningful or Windows-safe keyphrases remain.
 pub const FALLBACK_SUMMARY: &str = "Transcript";
 
@@ -282,57 +286,162 @@ fn strip_speaker_prefix(line: &str) -> Cow<'_, str> {
     strip_overlap_tags(rest)
 }
 
-fn push_cjk_ngrams(run: &str, out: &mut Vec<String>) {
-    let chars: Vec<char> = run.chars().collect();
-    if chars.len() <= 2 {
-        if !CJK_STOPWORDS.contains(&run) {
-            out.push(run.to_owned());
-        }
-        return;
-    }
-    for window in chars.windows(2) {
-        let bigram: String = window.iter().collect();
-        if !CJK_STOPWORDS.contains(&bigram.as_str()) {
-            out.push(bigram);
-        }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CjkSpan {
+    run_id: usize,
+    start_char: usize,
+    end_char: usize,
+}
+
+impl CjkSpan {
+    #[inline]
+    const fn overlaps(self, other: Self) -> bool {
+        self.run_id == other.run_id
+            && self.start_char < other.end_char
+            && other.start_char < self.end_char
     }
 }
 
-fn tokenize_for_summary(text: &str) -> Vec<String> {
+struct Token {
+    text: String,
+    cjk_span: Option<CjkSpan>,
+}
+
+struct UnigramStats {
+    score: f64,
+    first_pos: usize,
+    cjk_spans: Vec<CjkSpan>,
+}
+
+struct Candidate {
+    phrase: String,
+    score: f64,
+    first_pos: usize,
+    cjk_spans: Vec<CjkSpan>,
+}
+
+fn mark_cjk_stopword_chars(chars: &[char]) -> Vec<bool> {
+    let mut masked = vec![false; chars.len()];
+    let mut i = 0;
+    while i < chars.len() {
+        let mut matched_len = 0;
+        for &stop in CJK_STOPWORDS {
+            let stop_len = stop.chars().count();
+            if i + stop_len <= chars.len()
+                && stop
+                    .chars()
+                    .zip(&chars[i..i + stop_len])
+                    .all(|(a, &b)| a == b)
+            {
+                matched_len = matched_len.max(stop_len);
+            }
+        }
+        if matched_len > 0 {
+            for flag in &mut masked[i..i + matched_len] {
+                *flag = true;
+            }
+            i += matched_len;
+        } else {
+            i += 1;
+        }
+    }
+    masked
+}
+
+fn push_cjk_tokens(run: &str, run_id: usize, out: &mut Vec<Token>) {
+    let chars: Vec<char> = run.chars().collect();
+    if chars.len() <= MAX_INTACT_CJK_RUN_CHARS {
+        if !CJK_STOPWORDS.contains(&run) {
+            out.push(Token {
+                text: run.to_owned(),
+                cjk_span: Some(CjkSpan {
+                    run_id,
+                    start_char: 0,
+                    end_char: chars.len(),
+                }),
+            });
+        }
+        return;
+    }
+
+    let masked = mark_cjk_stopword_chars(&chars);
+    let mut seg_start = 0;
+    while seg_start < chars.len() {
+        if masked[seg_start] {
+            seg_start += 1;
+            continue;
+        }
+        let mut seg_end = seg_start + 1;
+        while seg_end < chars.len() && !masked[seg_end] {
+            seg_end += 1;
+        }
+        let seg_len = seg_end - seg_start;
+        if seg_len >= 2 {
+            if seg_len <= MAX_INTACT_CJK_RUN_CHARS {
+                let phrase: String = chars[seg_start..seg_end].iter().collect();
+                out.push(Token {
+                    text: phrase,
+                    cjk_span: Some(CjkSpan {
+                        run_id,
+                        start_char: seg_start,
+                        end_char: seg_end,
+                    }),
+                });
+            } else {
+                for offset in seg_start..seg_end - 1 {
+                    let bigram: String = chars[offset..offset + 2].iter().collect();
+                    out.push(Token {
+                        text: bigram,
+                        cjk_span: Some(CjkSpan {
+                            run_id,
+                            start_char: offset,
+                            end_char: offset + 2,
+                        }),
+                    });
+                }
+            }
+        }
+        seg_start = seg_end;
+    }
+}
+
+fn tokenize_for_summary(text: &str) -> Vec<Token> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut cjk_run = String::new();
+    let mut next_run_id = 0_usize;
+
+    let flush_latin = |cur: &mut String, tokens: &mut Vec<Token>| {
+        if !cur.is_empty() {
+            tokens.push(Token {
+                text: cur.to_lowercase(),
+                cjk_span: None,
+            });
+            cur.clear();
+        }
+    };
+    let mut flush_cjk = |cjk_run: &mut String, tokens: &mut Vec<Token>| {
+        if !cjk_run.is_empty() {
+            push_cjk_tokens(cjk_run, next_run_id, tokens);
+            next_run_id += 1;
+            cjk_run.clear();
+        }
+    };
 
     for ch in text.chars() {
         if is_cjk(ch) {
-            if !cur.is_empty() {
-                tokens.push(cur.to_lowercase());
-                cur.clear();
-            }
+            flush_latin(&mut cur, &mut tokens);
             cjk_run.push(ch);
         } else if ch.is_alphanumeric() || ch == '-' {
-            if !cjk_run.is_empty() {
-                push_cjk_ngrams(&cjk_run, &mut tokens);
-                cjk_run.clear();
-            }
+            flush_cjk(&mut cjk_run, &mut tokens);
             cur.push(ch);
         } else {
-            if !cur.is_empty() {
-                tokens.push(cur.to_lowercase());
-                cur.clear();
-            }
-            if !cjk_run.is_empty() {
-                push_cjk_ngrams(&cjk_run, &mut tokens);
-                cjk_run.clear();
-            }
+            flush_latin(&mut cur, &mut tokens);
+            flush_cjk(&mut cjk_run, &mut tokens);
         }
     }
-    if !cur.is_empty() {
-        tokens.push(cur.to_lowercase());
-    }
-    if !cjk_run.is_empty() {
-        push_cjk_ngrams(&cjk_run, &mut tokens);
-    }
+    flush_latin(&mut cur, &mut tokens);
+    flush_cjk(&mut cjk_run, &mut tokens);
     tokens
 }
 
@@ -355,9 +464,162 @@ fn truncate_to_summary_limit(input: &str) -> String {
     bounded
 }
 
+fn score_candidates(tokens: &[Token]) -> Vec<Candidate> {
+    let total = f64::from(u32::try_from(tokens.len().max(1)).unwrap_or(u32::MAX));
+    let mut unigram_score: HashMap<String, UnigramStats> = HashMap::new();
+    let mut bigram_score: HashMap<String, (f64, usize)> = HashMap::new();
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        let trimmed = tok.text.trim_matches('-');
+        let is_cjk_tok = tok.cjk_span.is_some();
+        let char_len = trimmed.chars().count();
+        if (!is_cjk_tok && char_len < 3) || is_english_stopword(trimmed) {
+            continue;
+        }
+        let pos_ratio = f64::from(u32::try_from(idx).unwrap_or(u32::MAX)) / total;
+        let pos_weight = 1.0 + 0.35 * (1.0 - pos_ratio);
+        let len_weight = if is_cjk_tok {
+            1.4
+        } else {
+            let capped = f64::from(u32::try_from(char_len.min(12)).unwrap_or(12));
+            (capped / 5.0).clamp(0.8, 1.8)
+        };
+        let entry = unigram_score
+            .entry(trimmed.to_owned())
+            .or_insert_with(|| UnigramStats {
+                score: 0.0,
+                first_pos: idx,
+                cjk_spans: Vec::new(),
+            });
+        entry.score += pos_weight * len_weight;
+        if let Some(span) = tok.cjk_span {
+            entry.cjk_spans.push(span);
+        }
+    }
+
+    for idx in 0..tokens.len().saturating_sub(1) {
+        if tokens[idx].cjk_span.is_some() || tokens[idx + 1].cjk_span.is_some() {
+            continue;
+        }
+        let first = tokens[idx].text.trim_matches('-');
+        let second = tokens[idx + 1].text.trim_matches('-');
+        if first.is_empty()
+            || second.is_empty()
+            || is_english_stopword(first)
+            || is_english_stopword(second)
+            || first.chars().count() < 3
+            || second.chars().count() < 3
+            || first == second
+        {
+            continue;
+        }
+        let phrase = format!("{first} {second}");
+        let pos_ratio = f64::from(u32::try_from(idx).unwrap_or(u32::MAX)) / total;
+        let pos_weight = 1.0 + 0.3 * (1.0 - pos_ratio);
+        let entry = bigram_score.entry(phrase).or_insert((0.0, idx));
+        entry.0 += 2.2 * pos_weight;
+    }
+
+    let mut candidates: Vec<Candidate> =
+        Vec::with_capacity(bigram_score.len() + unigram_score.len());
+    for (phrase, &(score, first_pos)) in &bigram_score {
+        let mut parts = phrase.split(' ');
+        let boost_a = parts
+            .next()
+            .and_then(|p| unigram_score.get(p))
+            .map_or(0.0, |v| v.score * 0.25);
+        let boost_b = parts
+            .next()
+            .and_then(|p| unigram_score.get(p))
+            .map_or(0.0, |v| v.score * 0.25);
+        candidates.push(Candidate {
+            phrase: phrase.clone(),
+            score: score + boost_a + boost_b,
+            first_pos,
+            cjk_spans: Vec::new(),
+        });
+    }
+    for (word, stats) in unigram_score {
+        candidates.push(Candidate {
+            phrase: word,
+            score: stats.score,
+            first_pos: stats.first_pos,
+            cjk_spans: stats.cjk_spans,
+        });
+    }
+
+    candidates.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.first_pos.cmp(&b.first_pos))
+            .then_with(|| a.phrase.cmp(&b.phrase))
+    });
+    candidates
+}
+
+fn select_keyphrases(candidates: Vec<Candidate>) -> Vec<String> {
+    let mut chosen_words: Vec<String> = Vec::new();
+    let mut used_tokens: HashSet<String> = HashSet::new();
+    let mut chosen_cjk_phrases: Vec<String> = Vec::new();
+    let mut claimed_cjk_spans: Vec<CjkSpan> = Vec::new();
+    let mut current_chars = 0_usize;
+
+    for cand in candidates {
+        let parts: Vec<&str> = cand.phrase.split(' ').collect();
+        if parts.iter().any(|p| used_tokens.contains(*p)) {
+            continue;
+        }
+        if !cand.cjk_spans.is_empty() {
+            let overlaps_claimed = cand.cjk_spans.iter().any(|span| {
+                claimed_cjk_spans
+                    .iter()
+                    .any(|claimed| span.overlaps(*claimed))
+            });
+            if overlaps_claimed {
+                continue;
+            }
+            let overlaps_text = chosen_cjk_phrases.iter().any(|chosen| {
+                chosen.contains(cand.phrase.as_str()) || cand.phrase.contains(chosen.as_str())
+            });
+            if overlaps_text {
+                continue;
+            }
+        }
+        if chosen_words.len() + parts.len() > 5 {
+            continue;
+        }
+        let formatted: Vec<String> = parts.iter().map(|p| capitalize_word(p)).collect();
+        let added_chars: usize = formatted.iter().map(|w| w.chars().count()).sum::<usize>()
+            + formatted.len()
+            - usize::from(chosen_words.is_empty());
+
+        if !chosen_words.is_empty() && current_chars + added_chars > MAX_SUMMARY_CHARS {
+            continue;
+        }
+
+        if !cand.cjk_spans.is_empty() {
+            claimed_cjk_spans.extend(cand.cjk_spans);
+            chosen_cjk_phrases.push(cand.phrase.clone());
+        }
+        for (raw, cap) in parts.iter().zip(formatted) {
+            used_tokens.insert((*raw).to_owned());
+            chosen_words.push(cap);
+        }
+        current_chars += added_chars;
+
+        if chosen_words.len() >= 4 {
+            break;
+        }
+    }
+
+    chosen_words
+}
+
 /// Generates a concise, Windows-safe `<summary>` segment (up to [`MAX_SUMMARY_CHARS`] characters)
 /// directly from transcript text using a zero-VRAM pure-Rust extractive keyphrase scorer.
 ///
+/// Short CJK runs (`<= 6` characters) are preserved intact as whole phrases; longer CJK runs
+/// reject overlapping candidate spans so redundant shifted bigrams are never emitted together.
 /// Falls back to [`FALLBACK_SUMMARY`] (`"Transcript"`) when the input has no meaningful content
 /// or sanitizes to an empty or Windows-reserved device name.
 pub fn summarize_for_filename(text: &str) -> String {
@@ -376,109 +638,8 @@ pub fn summarize_for_filename(text: &str) -> String {
         return FALLBACK_SUMMARY.to_owned();
     }
 
-    let total = f64::from(u32::try_from(tokens.len().max(1)).unwrap_or(u32::MAX));
-    let mut unigram_score: HashMap<String, (f64, usize)> = HashMap::new();
-    let mut bigram_score: HashMap<String, (f64, usize)> = HashMap::new();
-
-    for (idx, tok) in tokens.iter().enumerate() {
-        let trimmed = tok.trim_matches('-');
-        let is_cjk_tok = trimmed.chars().any(is_cjk);
-        let char_len = trimmed.chars().count();
-        if (!is_cjk_tok && char_len < 3) || is_english_stopword(trimmed) {
-            continue;
-        }
-        let pos_ratio = f64::from(u32::try_from(idx).unwrap_or(u32::MAX)) / total;
-        let pos_weight = 1.0 + 0.35 * (1.0 - pos_ratio);
-        let len_weight = if is_cjk_tok {
-            1.4
-        } else {
-            let capped = f64::from(u32::try_from(char_len.min(12)).unwrap_or(12));
-            (capped / 5.0).clamp(0.8, 1.8)
-        };
-        let entry = unigram_score
-            .entry(trimmed.to_owned())
-            .or_insert((0.0, idx));
-        entry.0 += pos_weight * len_weight;
-    }
-
-    for idx in 0..tokens.len().saturating_sub(1) {
-        let first = tokens[idx].trim_matches('-');
-        let second = tokens[idx + 1].trim_matches('-');
-        if first.is_empty()
-            || second.is_empty()
-            || is_english_stopword(first)
-            || is_english_stopword(second)
-            || first.chars().any(is_cjk)
-            || second.chars().any(is_cjk)
-            || first.chars().count() < 3
-            || second.chars().count() < 3
-            || first == second
-        {
-            continue;
-        }
-        let phrase = format!("{first} {second}");
-        let pos_ratio = f64::from(u32::try_from(idx).unwrap_or(u32::MAX)) / total;
-        let pos_weight = 1.0 + 0.3 * (1.0 - pos_ratio);
-        let entry = bigram_score.entry(phrase).or_insert((0.0, idx));
-        entry.0 += 2.2 * pos_weight;
-    }
-
-    let mut candidates: Vec<(String, f64, usize)> =
-        Vec::with_capacity(bigram_score.len() + unigram_score.len());
-    for (phrase, &(score, first_pos)) in &bigram_score {
-        let mut parts = phrase.split(' ');
-        let boost_a = parts
-            .next()
-            .and_then(|p| unigram_score.get(p))
-            .map_or(0.0, |v| v.0 * 0.25);
-        let boost_b = parts
-            .next()
-            .and_then(|p| unigram_score.get(p))
-            .map_or(0.0, |v| v.0 * 0.25);
-        candidates.push((phrase.clone(), score + boost_a + boost_b, first_pos));
-    }
-    for (word, &(score, first_pos)) in &unigram_score {
-        candidates.push((word.clone(), score, first_pos));
-    }
-
-    candidates.sort_by(|a, b| {
-        b.1.total_cmp(&a.1)
-            .then_with(|| a.2.cmp(&b.2))
-            .then_with(|| a.0.cmp(&b.0))
-    });
-
-    let mut chosen_words: Vec<String> = Vec::new();
-    let mut used_tokens: HashSet<String> = HashSet::new();
-    let mut current_chars = 0_usize;
-
-    for (cand, _, _) in candidates {
-        let parts: Vec<&str> = cand.split(' ').collect();
-        if parts.iter().any(|p| used_tokens.contains(*p)) {
-            continue;
-        }
-        if chosen_words.len() + parts.len() > 5 {
-            continue;
-        }
-        let formatted: Vec<String> = parts.iter().map(|p| capitalize_word(p)).collect();
-        let added_chars: usize = formatted.iter().map(|w| w.chars().count()).sum::<usize>()
-            + formatted.len()
-            - usize::from(chosen_words.is_empty());
-
-        if !chosen_words.is_empty() && current_chars + added_chars > MAX_SUMMARY_CHARS {
-            continue;
-        }
-
-        for (raw, cap) in parts.iter().zip(formatted) {
-            used_tokens.insert((*raw).to_owned());
-            chosen_words.push(cap);
-        }
-        current_chars += added_chars;
-
-        if chosen_words.len() >= 4 {
-            break;
-        }
-    }
-
+    let candidates = score_candidates(&tokens);
+    let chosen_words = select_keyphrases(candidates);
     if chosen_words.is_empty() {
         return FALLBACK_SUMMARY.to_owned();
     }
@@ -597,6 +758,123 @@ mod tests {
         assert!(!uppercase_overlap.contains("Remote"));
         assert!(!uppercase_overlap.contains("Overlap"));
         assert!(uppercase_overlap.contains("Directml") || uppercase_overlap.contains("Memory"));
+    }
+
+    #[rstest]
+    #[case("尽量合并", "尽量合并")]
+    #[case("[14:32] Me: 尽量合并", "尽量合并")]
+    #[case("[09:15] Remote 1: 压力测试", "压力测试")]
+    #[case("音频采集", "音频采集")]
+    #[case("测试", "测试")]
+    #[case("六字短语测试", "六字短语测试")]
+    #[case("压力测试，音频采集", "压力测试 音频采集")]
+    #[case("我们", FALLBACK_SUMMARY)]
+    #[case("[10:00] Me: 可以", FALLBACK_SUMMARY)]
+    fn preserves_short_cjk_phrases_intact(#[case] input: &str, #[case] expected: &str) {
+        let summary = summarize_for_filename(input);
+        assert_eq!(summary, expected);
+        assert!(validate_filename(&summary).is_ok());
+    }
+
+    fn collect_cjk_runs(text: &str) -> Vec<Vec<char>> {
+        let mut runs = Vec::new();
+        let mut cur = Vec::new();
+        for line in text.lines() {
+            let stripped = strip_speaker_prefix(line);
+            for ch in stripped.chars() {
+                if is_cjk(ch) {
+                    cur.push(ch);
+                } else if !cur.is_empty() {
+                    runs.push(std::mem::take(&mut cur));
+                }
+            }
+            if !cur.is_empty() {
+                runs.push(std::mem::take(&mut cur));
+            }
+        }
+        runs
+    }
+
+    fn find_all_cjk_spans(runs: &[Vec<char>], phrase: &str) -> Vec<CjkSpan> {
+        let needle: Vec<char> = phrase.chars().collect();
+        let mut spans = Vec::new();
+        if needle.is_empty() {
+            return spans;
+        }
+        for (run_id, run) in runs.iter().enumerate() {
+            if run.len() < needle.len() {
+                continue;
+            }
+            for start_char in 0..=run.len() - needle.len() {
+                if run[start_char..start_char + needle.len()] == needle[..] {
+                    spans.push(CjkSpan {
+                        run_id,
+                        start_char,
+                        end_char: start_char + needle.len(),
+                    });
+                }
+            }
+        }
+        spans
+    }
+
+    #[rstest]
+    #[case("今天我们讨论一下移动端视频渲染性能优化和内存泄漏的问题")]
+    #[case("这是一个比较长的中文测试句子用于验证不会出现重叠词组")]
+    #[case(
+        "[10:00] Remote: 今天我们讨论一下移动端视频渲染性能优化和内存泄漏的问题。\n[10:01] Me: 我用 profiler 看了一下，Direct2D 纹理缓存没有及时释放，导致长时间会议后显存缓慢增长。\n[10:02] Remote: 好的，那这周先把显存释放和纹理回收机制修好，下周再测端到端延迟。"
+    )]
+    #[case("今天讨论音频采集性能，音频采集延迟很低")]
+    #[case("纹理缓存及时释放")]
+    fn longer_cjk_transcripts_never_emit_overlapping_spans(#[case] transcript: &str) {
+        let summary = summarize_for_filename(transcript);
+        assert!(
+            !summary.is_empty() && summary.chars().count() <= MAX_SUMMARY_CHARS,
+            "invalid summary length: '{summary}'"
+        );
+        assert!(validate_filename(&summary).is_ok());
+
+        let runs = collect_cjk_runs(transcript);
+        let cjk_tokens: Vec<&str> = summary
+            .split_whitespace()
+            .filter(|tok| tok.chars().any(is_cjk))
+            .collect();
+        assert!(
+            !cjk_tokens.is_empty(),
+            "expected at least one CJK token in '{summary}'"
+        );
+
+        for (i, tok_a) in cjk_tokens.iter().enumerate() {
+            let spans_a = find_all_cjk_spans(&runs, tok_a);
+            for tok_b in &cjk_tokens[i + 1..] {
+                assert!(
+                    !tok_a.contains(tok_b) && !tok_b.contains(tok_a),
+                    "overlapping CJK substrings '{tok_a}' and '{tok_b}' in '{summary}'"
+                );
+                let spans_b = find_all_cjk_spans(&runs, tok_b);
+                for sa in &spans_a {
+                    for sb in &spans_b {
+                        assert!(
+                            !sa.overlaps(*sb),
+                            "overlapping CJK source spans for '{tok_a}' ({sa:?}) and '{tok_b}' ({sb:?}) in '{summary}'"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_long_cjk_phrase_rejects_shifted_middle_bigram() {
+        let summary = summarize_for_filename("今天讨论音频采集性能，音频采集延迟很低");
+        assert!(
+            summary.contains("音频") && summary.contains("采集"),
+            "expected non-overlapping repeated terms in '{summary}'"
+        );
+        assert!(
+            !summary.contains("频采"),
+            "shifted overlapping bigram '频采' must not appear in '{summary}'"
+        );
     }
 
     proptest! {

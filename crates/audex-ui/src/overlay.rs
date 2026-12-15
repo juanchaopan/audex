@@ -3,17 +3,21 @@
 
 use std::sync::OnceLock;
 
-use audex_core::config::{MAX_SUBTITLE_FONT_SIZE, MIN_SUBTITLE_FONT_SIZE};
+use audex_core::config::{
+    DEFAULT_SUBTITLE_FONT_SIZE, MAX_SUBTITLE_FONT_SIZE, MIN_SUBTITLE_FONT_SIZE,
+};
 use audex_core::ports::{
     MAX_SUBTITLE_LINES, OverlayPresenter, PortError, SpeakerLabel, SubtitleLine, SubtitleRenderer,
     SubtitleSnapshot,
 };
 use windows::Foundation::Numerics::Vector2;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_ROUNDED_RECT, ID2D1Factory, ID2D1RenderTarget,
-    ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE,
+    D2D1_ELLIPSE, D2D1_ROUNDED_RECT, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL,
@@ -40,13 +44,34 @@ use crate::win_util::{
     create_dwrite_factory, create_software_render_target,
     create_software_render_target_with_factories, create_solid_brush,
     create_top_down_dib_section_raw, create_wic_factory, current_hinstance,
-    encode_wic_bitmap_as_png, primary_work_area, register_window_class_once, to_wide_null, win_err,
+    encode_wic_bitmap_as_png, primary_work_area, register_window_class_once, to_wide_null,
+    validate_dpi, win_err,
 };
 
 const OVERLAY_CLASS_NAME: &str = "AudexSubtitleOverlayClass";
-const OVERLAY_BASE_WIDTH_DIP: f32 = 580.0;
-const OVERLAY_BASE_HEIGHT_DIP: f32 = 220.0;
-const OVERLAY_SCREEN_MARGIN_DIP: f32 = 16.0;
+
+/// Default compact overlay width in DIP at the default `12` pt subtitle font size.
+pub const OVERLAY_BASE_WIDTH_DIP: f32 = 420.0;
+
+/// Default maximum overlay height in DIP at the default `12` pt subtitle font size.
+pub const OVERLAY_BASE_MAX_HEIGHT_DIP: f32 = 132.0;
+
+/// Margin in DIP separating the floating overlay card from the bottom-right work-area edges.
+pub const OVERLAY_SCREEN_MARGIN_DIP: f32 = 16.0;
+
+/// Unbounded DirectWrite layout height in DIP so wrapped line heights are never truncated early.
+const UNBOUNDED_LAYOUT_HEIGHT_DIP: f32 = 10_000.0;
+
+/// Returns the target `(width_dip, max_height_dip)` for the floating subtitle overlay at
+/// `font_size_pt` (clamped to `10..=32` pt), scaling proportionally across the entire range
+/// with an exact `420.0 x 132.0` DIP baseline at `12` pt.
+pub fn overlay_dimensions_dip(font_size_pt: u16) -> (f32, f32) {
+    let clamped_font_pt = font_size_pt.clamp(MIN_SUBTITLE_FONT_SIZE, MAX_SUBTITLE_FONT_SIZE);
+    let font_scale = f32::from(clamped_font_pt) / f32::from(DEFAULT_SUBTITLE_FONT_SIZE);
+    let width_dip = (OVERLAY_BASE_WIDTH_DIP * (1.0 + 0.37 * (font_scale - 1.0))).round();
+    let max_height_dip = (OVERLAY_BASE_MAX_HEIGHT_DIP * font_scale).round();
+    (width_dip, max_height_dip)
+}
 
 /// Helper constructing an sRGB `D2D1_COLOR_F` from 8-bit RGB channels and alpha `0.0..=1.0`.
 const fn rgba_u8(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
@@ -176,6 +201,52 @@ fn draw_subtitle_banner(
     Ok(())
 }
 
+struct OverlayTextFormats {
+    meta: IDWriteTextFormat,
+    pill: IDWriteTextFormat,
+    final_text: IDWriteTextFormat,
+    partial_text: IDWriteTextFormat,
+}
+
+impl OverlayTextFormats {
+    fn new(dwrite: &IDWriteFactory, font_dip: f32, meta_dip: f32) -> Result<Self, UiError> {
+        let meta = create_text_format(
+            dwrite,
+            meta_dip,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_WORD_WRAPPING_NO_WRAP,
+        )?;
+        let pill = create_text_format(
+            dwrite,
+            meta_dip,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_WORD_WRAPPING_NO_WRAP,
+        )?;
+        let final_text = create_text_format(
+            dwrite,
+            font_dip,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_WORD_WRAPPING_WRAP,
+        )?;
+        let partial_text = create_text_format(
+            dwrite,
+            font_dip,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_ITALIC,
+            DWRITE_WORD_WRAPPING_WRAP,
+        )?;
+        Ok(Self {
+            meta,
+            pill,
+            final_text,
+            partial_text,
+        })
+    }
+}
+
 struct OverlayResources {
     card_bg: ID2D1SolidColorBrush,
     card_border: ID2D1SolidColorBrush,
@@ -190,48 +261,10 @@ struct OverlayResources {
     final_text: ID2D1SolidColorBrush,
     partial_text: ID2D1SolidColorBrush,
     streaming_dot: ID2D1SolidColorBrush,
-    meta_format: IDWriteTextFormat,
-    pill_format: IDWriteTextFormat,
-    final_format: IDWriteTextFormat,
-    partial_format: IDWriteTextFormat,
 }
 
 impl OverlayResources {
-    fn new(
-        render_target: &ID2D1RenderTarget,
-        dwrite: &IDWriteFactory,
-        font_dip: f32,
-        meta_dip: f32,
-    ) -> Result<Self, UiError> {
-        let meta_format = create_text_format(
-            dwrite,
-            meta_dip,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_WORD_WRAPPING_NO_WRAP,
-        )?;
-        let pill_format = create_text_format(
-            dwrite,
-            meta_dip,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_WORD_WRAPPING_NO_WRAP,
-        )?;
-        let final_format = create_text_format(
-            dwrite,
-            font_dip,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_WORD_WRAPPING_WRAP,
-        )?;
-        let partial_format = create_text_format(
-            dwrite,
-            font_dip,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_ITALIC,
-            DWRITE_WORD_WRAPPING_WRAP,
-        )?;
-
+    fn new(render_target: &ID2D1RenderTarget) -> Result<Self, UiError> {
         Ok(Self {
             card_bg: create_solid_brush(render_target, rgba_u8(18, 20, 24, 0.88), "card_bg")?,
             card_border: create_solid_brush(
@@ -286,10 +319,6 @@ impl OverlayResources {
                 rgba_u8(56, 189, 248, 1.0),
                 "streaming_dot",
             )?,
-            meta_format,
-            pill_format,
-            final_format,
-            partial_format,
         })
     }
 
@@ -374,210 +403,118 @@ fn format_timestamp_label(raw: &str) -> String {
     }
 }
 
-struct PillSpec<'a> {
-    text: &'a str,
-    format: &'a IDWriteTextFormat,
-    bg_brush: &'a ID2D1SolidColorBrush,
-    border_brush: Option<&'a ID2D1SolidColorBrush>,
-    text_brush: &'a ID2D1SolidColorBrush,
-    origin_x: f32,
-    pill_y: f32,
-    pill_h: f32,
-    pad_x: f32,
-    max_width: f32,
+fn compute_font_dips(font_size_pt: u16) -> (f32, f32) {
+    let font_dip = f32::from(font_size_pt.clamp(MIN_SUBTITLE_FONT_SIZE, MAX_SUBTITLE_FONT_SIZE));
+    let meta_dip = (font_dip * 0.72).clamp(8.5, 18.0);
+    (font_dip, meta_dip)
 }
 
-fn draw_pill(
-    render_target: &ID2D1RenderTarget,
-    dwrite: &IDWriteFactory,
-    spec: &PillSpec<'_>,
-) -> Result<f32, UiError> {
-    let (layout, metrics, _) = create_layout(
-        dwrite,
-        spec.text,
-        spec.format,
-        spec.max_width.max(1.0),
-        spec.pill_h,
-    )?;
-    let pill_w = metrics.widthIncludingTrailingWhitespace + spec.pad_x * 2.0;
-    let rect = D2D1_ROUNDED_RECT {
-        rect: D2D_RECT_F {
-            left: spec.origin_x,
-            top: spec.pill_y,
-            right: spec.origin_x + pill_w,
-            bottom: spec.pill_y + spec.pill_h,
-        },
-        radiusX: 4.0,
-        radiusY: 4.0,
-    };
-    let text_origin = Vector2 {
-        x: spec.origin_x + spec.pad_x,
-        y: spec.pill_y + ((spec.pill_h - metrics.height) * 0.5).max(0.0),
-    };
-    // SAFETY: All brushes and text layout belong to the active target/factory.
-    unsafe {
-        render_target.FillRoundedRectangle(&raw const rect, spec.bg_brush);
-        if let Some(border) = spec.border_brush {
-            render_target.DrawRoundedRectangle(&raw const rect, border, 1.0, None);
-        }
-        render_target.DrawTextLayout(
-            text_origin,
-            &layout,
-            spec.text_brush,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-        );
-    }
-    Ok(pill_w)
-}
-
-struct LineLayoutParams {
-    content_left: f32,
-    content_right: f32,
-    content_bottom: f32,
-    font_dip: f32,
+#[derive(Debug, Clone, Copy)]
+struct OverlayMetrics {
     meta_dip: f32,
+    inset: f32,
+    corner_radius: f32,
+    pad_x: f32,
+    pad_y: f32,
+    line_gap: f32,
+    pill_h: f32,
+    pill_pad_x: f32,
+    pill_radius: f32,
+    overlap_pad_x: f32,
+    item_gap: f32,
+    first_line_h: f32,
+    dot_radius: f32,
+    dot_gap: f32,
 }
 
-fn draw_subtitle_line(
-    render_target: &ID2D1RenderTarget,
-    dwrite: &IDWriteFactory,
-    res: &OverlayResources,
-    line: &SubtitleLine,
-    y: f32,
-    params: &LineLayoutParams,
-) -> Result<f32, UiError> {
-    let available_h = (params.content_bottom - y).max(params.font_dip);
-    let pill_h = (params.meta_dip * 1.65).round();
-    let pill_pad_x = (params.meta_dip * 0.60).clamp(5.0, 10.0);
-    let first_line_h = (params.font_dip * 1.32).max(pill_h);
-    let pill_y = y + ((first_line_h - pill_h) * 0.5).max(0.0);
-    let mut cursor_x = params.content_left;
+impl OverlayMetrics {
+    fn for_surface(font_size_pt: u16, dip_w: f32, dip_h: f32) -> Self {
+        let (font_dip, meta_dip) = compute_font_dips(font_size_pt);
+        let inset = (font_dip * 0.25)
+            .clamp(3.0, 4.0)
+            .min(dip_w / 8.0)
+            .min(dip_h / 8.0);
+        let corner_radius = (font_dip * 0.67).clamp(8.0, 10.0);
+        let pad_x = (font_dip * 0.85).clamp(8.0, 14.0).min(dip_w / 10.0);
+        let card_max_h = (dip_h - inset * 2.0).max(1.0);
+        let pad_y = (font_dip * 0.65).clamp(6.0, 12.0).min(card_max_h * 0.25);
+        let line_gap = (font_dip * 0.32).clamp(3.0, 9.0);
+        let pill_h = (meta_dip * 1.60).round().max(12.0);
+        let pill_pad_x = (meta_dip * 0.55).clamp(4.0, 10.0);
+        let pill_radius = (meta_dip * 0.32).clamp(3.0, 4.5);
+        let overlap_pad_x = (meta_dip * 0.42).clamp(3.0, 8.0);
+        let item_gap = (meta_dip * 0.58).clamp(4.5, 8.5);
+        let first_line_h = (font_dip * 1.32).max(pill_h);
+        let dot_radius = (font_dip * 0.21).clamp(2.5, 5.5);
+        let dot_gap = (font_dip * 0.42).clamp(4.5, 8.0);
 
-    // 1. Muted gray `[HH:MM]` timestamp.
-    let ts_label = format_timestamp_label(&line.timestamp_hhmm);
-    let (ts_layout, ts_metrics, _) = create_layout(
-        dwrite,
-        &ts_label,
-        &res.meta_format,
-        (params.content_right - cursor_x).max(1.0),
-        pill_h,
-    )?;
-    let ts_origin = Vector2 {
-        x: cursor_x,
-        y: pill_y + ((pill_h - ts_metrics.height) * 0.5).max(0.0),
-    };
-    // SAFETY: `ts_layout` and `res.timestamp_text` are valid during BeginDraw..EndDraw.
-    unsafe {
-        render_target.DrawTextLayout(
-            ts_origin,
-            &ts_layout,
-            &res.timestamp_text,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-        );
-    }
-    cursor_x += ts_metrics
-        .widthIncludingTrailingWhitespace
-        .max(params.meta_dip * 3.4)
-        + 8.0;
-
-    // 2. Color-coded rounded speaker pill.
-    let speaker_text = line.speaker.to_string();
-    let speaker_w = draw_pill(
-        render_target,
-        dwrite,
-        &PillSpec {
-            text: &speaker_text,
-            format: &res.pill_format,
-            bg_brush: res.speaker_brush(line.speaker),
-            border_brush: None,
-            text_brush: &res.pill_text,
-            origin_x: cursor_x,
-            pill_y,
+        Self {
+            meta_dip,
+            inset,
+            corner_radius,
+            pad_x,
+            pad_y,
+            line_gap,
             pill_h,
-            pad_x: pill_pad_x,
-            max_width: (params.content_right - cursor_x).max(1.0),
-        },
-    )?;
-    cursor_x += speaker_w + 8.0;
-
-    // 3. Optional translucent `[Overlap]` badge.
-    if line.overlap {
-        let ov_pad = (params.meta_dip * 0.45).clamp(4.0, 8.0);
-        let ov_w = draw_pill(
-            render_target,
-            dwrite,
-            &PillSpec {
-                text: "[Overlap]",
-                format: &res.meta_format,
-                bg_brush: &res.overlap_bg,
-                border_brush: Some(&res.overlap_border),
-                text_brush: &res.overlap_text,
-                origin_x: cursor_x,
-                pill_y,
-                pill_h,
-                pad_x: ov_pad,
-                max_width: (params.content_right - cursor_x).max(1.0),
-            },
-        )?;
-        cursor_x += ov_w + 8.0;
-    }
-
-    // 4. Utterance text (white finalized vs muted italic partial + cyan streaming dot).
-    let dot_radius = (params.font_dip * 0.21).clamp(3.0, 5.5);
-    let dot_reserve = if line.is_final {
-        0.0
-    } else {
-        dot_radius * 2.0 + 10.0
-    };
-    let text_max_w = (params.content_right - cursor_x - dot_reserve).max(40.0);
-    let text_format = if line.is_final {
-        &res.final_format
-    } else {
-        &res.partial_format
-    };
-    let text_brush = if line.is_final {
-        &res.final_text
-    } else {
-        &res.partial_text
-    };
-    let (text_layout, text_metrics, utf16_len) =
-        create_layout(dwrite, &line.text, text_format, text_max_w, available_h)?;
-
-    let text_origin = Vector2 { x: cursor_x, y };
-    // SAFETY: `text_layout` and `text_brush` are valid for the active `render_target`.
-    unsafe {
-        render_target.DrawTextLayout(
-            text_origin,
-            &text_layout,
-            text_brush,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-        );
-    }
-
-    if !line.is_final {
-        draw_streaming_dot(
-            render_target,
-            &text_layout,
-            utf16_len,
-            text_origin,
-            params.content_right,
+            pill_pad_x,
+            pill_radius,
+            overlap_pad_x,
+            item_gap,
+            first_line_h,
             dot_radius,
-            &res.streaming_dot,
-        );
+            dot_gap,
+        }
     }
-
-    Ok(text_metrics.height.max(first_line_h))
 }
 
-fn draw_streaming_dot(
-    render_target: &ID2D1RenderTarget,
+struct MeasuredPill {
+    layout: IDWriteTextLayout,
+    x: f32,
+    w: f32,
+    text_h: f32,
+    pad_x: f32,
+}
+
+struct MeasuredLine {
+    speaker: SpeakerLabel,
+    is_final: bool,
+    ts_layout: IDWriteTextLayout,
+    ts_x: f32,
+    ts_h: f32,
+    speaker_pill: MeasuredPill,
+    overlap_pill: Option<MeasuredPill>,
+    text_layout: IDWriteTextLayout,
+    text_x: f32,
+    line_h: f32,
+    streaming_dot_offset: Option<(f32, f32)>,
+}
+
+fn measure_pill(
+    dwrite: &IDWriteFactory,
+    text: &str,
+    format: &IDWriteTextFormat,
+    origin_x: f32,
+    pad_x: f32,
+    pill_h: f32,
+    max_width: f32,
+) -> Result<MeasuredPill, UiError> {
+    let (layout, metrics, _) = create_layout(dwrite, text, format, max_width.max(1.0), pill_h)?;
+    let w = metrics.widthIncludingTrailingWhitespace + pad_x * 2.0;
+    Ok(MeasuredPill {
+        layout,
+        x: origin_x,
+        w,
+        text_h: metrics.height,
+        pad_x,
+    })
+}
+
+fn compute_streaming_dot_offset(
     layout: &IDWriteTextLayout,
     utf16_len: usize,
-    origin: Vector2,
-    content_right: f32,
-    radius: f32,
-    brush: &ID2D1SolidColorBrush,
-) {
+    dot_gap: f32,
+    dot_radius: f32,
+) -> (f32, f32) {
     let mut caret_x = 0.0_f32;
     let mut caret_y = 0.0_f32;
     let mut hit_metrics = DWRITE_HIT_TEST_METRICS::default();
@@ -595,37 +532,434 @@ fn draw_streaming_dot(
     }
     .is_ok();
 
-    let (cx, cy) = if hit_ok {
-        let dot_x = (origin.x + caret_x + 7.0 + radius).min(content_right - radius);
-        let dot_y = origin.y + caret_y + hit_metrics.height * 0.55;
-        (dot_x, dot_y)
+    if hit_ok {
+        (
+            caret_x + dot_gap + dot_radius,
+            caret_y + hit_metrics.height * 0.55,
+        )
     } else {
-        (origin.x + radius, origin.y + radius * 2.0)
-    };
-
-    let ellipse = D2D1_ELLIPSE {
-        point: Vector2 { x: cx, y: cy },
-        radiusX: radius,
-        radiusY: radius,
-    };
-    // SAFETY: `render_target` and `brush` are valid inside BeginDraw..EndDraw.
-    unsafe {
-        render_target.FillEllipse(&raw const ellipse, brush);
+        (dot_radius, dot_radius * 2.0)
     }
 }
 
-fn compute_font_dips(font_size_pt: u16) -> (f32, f32) {
-    let font_dip = f32::from(font_size_pt.clamp(MIN_SUBTITLE_FONT_SIZE, MAX_SUBTITLE_FONT_SIZE));
-    let meta_dip = (font_dip * 0.67).clamp(11.0, 18.0);
-    (font_dip, meta_dip)
+fn measure_subtitle_line(
+    dwrite: &IDWriteFactory,
+    formats: &OverlayTextFormats,
+    line: &SubtitleLine,
+    content_left: f32,
+    content_right: f32,
+    metrics: &OverlayMetrics,
+) -> Result<MeasuredLine, UiError> {
+    let mut cursor_x = content_left;
+
+    // 1. Muted gray `[HH:MM]` timestamp.
+    let ts_label = format_timestamp_label(&line.timestamp_hhmm);
+    let (ts_layout, ts_metrics, _) = create_layout(
+        dwrite,
+        &ts_label,
+        &formats.meta,
+        (content_right - cursor_x).max(1.0),
+        metrics.pill_h,
+    )?;
+    let ts_x = cursor_x;
+    cursor_x += ts_metrics
+        .widthIncludingTrailingWhitespace
+        .max(metrics.meta_dip * 3.1)
+        + metrics.item_gap;
+
+    // 2. Color-coded rounded speaker pill.
+    let speaker_text = line.speaker.to_string();
+    let speaker_pill = measure_pill(
+        dwrite,
+        &speaker_text,
+        &formats.pill,
+        cursor_x,
+        metrics.pill_pad_x,
+        metrics.pill_h,
+        (content_right - cursor_x).max(1.0),
+    )?;
+    cursor_x += speaker_pill.w + metrics.item_gap;
+
+    // 3. Optional translucent `[Overlap]` badge.
+    let overlap_pill = if line.overlap {
+        let pill = measure_pill(
+            dwrite,
+            "[Overlap]",
+            &formats.meta,
+            cursor_x,
+            metrics.overlap_pad_x,
+            metrics.pill_h,
+            (content_right - cursor_x).max(1.0),
+        )?;
+        cursor_x += pill.w + metrics.item_gap;
+        Some(pill)
+    } else {
+        None
+    };
+
+    // 4. Utterance text measured with unbounded height so wrapped heights are exact.
+    let dot_reserve = if line.is_final {
+        0.0
+    } else {
+        metrics.dot_radius * 2.0 + metrics.dot_gap + 2.0
+    };
+    let text_max_w = (content_right - cursor_x - dot_reserve).max(1.0);
+    let text_format = if line.is_final {
+        &formats.final_text
+    } else {
+        &formats.partial_text
+    };
+    let (text_layout, text_metrics, utf16_len) = create_layout(
+        dwrite,
+        &line.text,
+        text_format,
+        text_max_w,
+        UNBOUNDED_LAYOUT_HEIGHT_DIP,
+    )?;
+    let streaming_dot_offset = (!line.is_final).then(|| {
+        compute_streaming_dot_offset(&text_layout, utf16_len, metrics.dot_gap, metrics.dot_radius)
+    });
+
+    Ok(MeasuredLine {
+        speaker: line.speaker,
+        is_final: line.is_final,
+        ts_layout,
+        ts_x,
+        ts_h: ts_metrics.height,
+        speaker_pill,
+        overlap_pill,
+        text_layout,
+        text_x: cursor_x,
+        line_h: text_metrics.height.max(metrics.first_line_h),
+        streaming_dot_offset,
+    })
+}
+
+/// Selects the newest suffix of `measured` lines whose combined height fits inside
+/// `max_content_h`, always preserving the newest utterance. Returns `(start_idx, total_height)`.
+fn select_newest_fitting_suffix(
+    line_heights: &[f32],
+    max_content_h: f32,
+    line_gap: f32,
+) -> (usize, f32) {
+    let Some(&last_h) = line_heights.last() else {
+        return (0, 0.0);
+    };
+    let mut start_idx = line_heights.len() - 1;
+    let mut acc_h = last_h;
+    while start_idx > 0 {
+        let candidate_h = line_heights[start_idx - 1];
+        let next_total = acc_h + line_gap + candidate_h;
+        if next_total <= max_content_h {
+            start_idx -= 1;
+            acc_h = next_total;
+        } else {
+            break;
+        }
+    }
+    (start_idx, acc_h)
+}
+
+fn layout_visible_lines(
+    dwrite: &IDWriteFactory,
+    formats: &OverlayTextFormats,
+    lines: &[SubtitleLine],
+    content_left: f32,
+    content_right: f32,
+    max_content_h: f32,
+    metrics: &OverlayMetrics,
+) -> Result<(Vec<MeasuredLine>, f32), UiError> {
+    let candidates = visible_subtitle_lines(lines);
+    let mut measured = Vec::with_capacity(candidates.len());
+    for line in candidates {
+        measured.push(measure_subtitle_line(
+            dwrite,
+            formats,
+            line,
+            content_left,
+            content_right,
+            metrics,
+        )?);
+    }
+    let heights: Vec<f32> = measured.iter().map(|line| line.line_h).collect();
+    let (start_idx, selected_content_h) =
+        select_newest_fitting_suffix(&heights, max_content_h, metrics.line_gap);
+    if start_idx > 0 {
+        measured.drain(0..start_idx);
+    }
+    Ok((measured, selected_content_h))
+}
+
+struct LaidOutOverlay {
+    metrics: OverlayMetrics,
+    content_left: f32,
+    content_right: f32,
+    selected_lines: Vec<MeasuredLine>,
+    selected_content_h: f32,
+    snug_surface_h: f32,
+}
+
+fn layout_overlay_snapshot(
+    dwrite: &IDWriteFactory,
+    formats: &OverlayTextFormats,
+    snapshot: &SubtitleSnapshot,
+    max_width_dip: f32,
+    max_height_dip: f32,
+) -> Result<LaidOutOverlay, UiError> {
+    let metrics = OverlayMetrics::for_surface(snapshot.font_size_pt, max_width_dip, max_height_dip);
+    let card_left = metrics.inset;
+    let card_right = (max_width_dip - metrics.inset).max(card_left + 1.0);
+    let card_bottom = (max_height_dip - metrics.inset).max(metrics.inset + 1.0);
+    let card_max_h = (card_bottom - metrics.inset).max(1.0);
+    let content_left = (card_left + metrics.pad_x).min(card_right - 1.0);
+    let content_right = (card_right - metrics.pad_x).max(content_left + 1.0);
+    let max_content_h = (card_max_h - metrics.pad_y * 2.0).max(1.0);
+
+    let (selected_lines, selected_content_h) = layout_visible_lines(
+        dwrite,
+        formats,
+        &snapshot.lines,
+        content_left,
+        content_right,
+        max_content_h,
+        &metrics,
+    )?;
+    let visible_content_h = selected_content_h.min(max_content_h);
+    let snug_surface_h = (visible_content_h + metrics.pad_y * 2.0 + metrics.inset * 2.0)
+        .ceil()
+        .min(max_height_dip)
+        .max(1.0);
+
+    Ok(LaidOutOverlay {
+        metrics,
+        content_left,
+        content_right,
+        selected_lines,
+        selected_content_h,
+        snug_surface_h,
+    })
+}
+
+/// Measures the compact content-hugging `(width_dip, height_dip)` for `snapshot` bounded by
+/// `max_width_dip` and `max_height_dip`. Returns `(0.0, 0.0)` when the snapshot is hidden or empty.
+pub fn measure_overlay_surface_dip(
+    snapshot: &SubtitleSnapshot,
+    max_width_dip: f32,
+    max_height_dip: f32,
+) -> Result<(f32, f32), UiError> {
+    if !max_width_dip.is_finite()
+        || !max_height_dip.is_finite()
+        || max_width_dip <= 0.0
+        || max_height_dip <= 0.0
+    {
+        return Err(UiError::InvalidDimensions {
+            width: 0,
+            height: 0,
+        });
+    }
+    if !snapshot.visible || snapshot.lines.is_empty() {
+        return Ok((0.0, 0.0));
+    }
+
+    let _com = ComGuard::init_mta()?;
+    let dwrite = create_dwrite_factory()?;
+    let (font_dip, meta_dip) = compute_font_dips(snapshot.font_size_pt);
+    let formats = OverlayTextFormats::new(&dwrite, font_dip, meta_dip)?;
+    let laid_out =
+        layout_overlay_snapshot(&dwrite, &formats, snapshot, max_width_dip, max_height_dip)?;
+    Ok((max_width_dip, laid_out.snug_surface_h))
+}
+
+fn draw_measured_pill(
+    render_target: &ID2D1RenderTarget,
+    pill: &MeasuredPill,
+    pill_y: f32,
+    metrics: &OverlayMetrics,
+    bg_brush: &ID2D1SolidColorBrush,
+    border_brush: Option<&ID2D1SolidColorBrush>,
+    text_brush: &ID2D1SolidColorBrush,
+) {
+    let rect = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: pill.x,
+            top: pill_y,
+            right: pill.x + pill.w,
+            bottom: pill_y + metrics.pill_h,
+        },
+        radiusX: metrics.pill_radius,
+        radiusY: metrics.pill_radius,
+    };
+    let text_origin = Vector2 {
+        x: pill.x + pill.pad_x,
+        y: pill_y + ((metrics.pill_h - pill.text_h) * 0.5).max(0.0),
+    };
+    // SAFETY: All brushes and text layout belong to the active target/factory during BeginDraw..EndDraw.
+    unsafe {
+        render_target.FillRoundedRectangle(&raw const rect, bg_brush);
+        if let Some(border) = border_brush {
+            let stroke_rect = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: rect.rect.left + 0.5,
+                    top: rect.rect.top + 0.5,
+                    right: (rect.rect.right - 0.5).max(rect.rect.left + 0.5),
+                    bottom: (rect.rect.bottom - 0.5).max(rect.rect.top + 0.5),
+                },
+                radiusX: metrics.pill_radius,
+                radiusY: metrics.pill_radius,
+            };
+            render_target.DrawRoundedRectangle(&raw const stroke_rect, border, 1.0, None);
+        }
+        render_target.DrawTextLayout(
+            text_origin,
+            &pill.layout,
+            text_brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+        );
+    }
+}
+
+fn draw_measured_lines(
+    render_target: &ID2D1RenderTarget,
+    res: &OverlayResources,
+    lines: &[MeasuredLine],
+    content_clip_rect: D2D_RECT_F,
+    metrics: &OverlayMetrics,
+) {
+    let content_left = content_clip_rect.left;
+    let content_top = content_clip_rect.top;
+    let content_right = content_clip_rect.right;
+    let content_bottom = content_clip_rect.bottom;
+    let available_content_h = (content_bottom - content_top).max(1.0);
+
+    // SAFETY: `render_target` is inside `BeginDraw..EndDraw`; every statement below is infallible
+    // so `PushAxisAlignedClip` is unconditionally paired with `PopAxisAlignedClip`.
+    unsafe {
+        render_target.PushAxisAlignedClip(
+            &raw const content_clip_rect,
+            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        );
+    }
+
+    let mut y = content_top;
+    for line in lines {
+        if y >= content_bottom {
+            break;
+        }
+        let pill_y = y + ((metrics.first_line_h - metrics.pill_h) * 0.5).max(0.0);
+        let ts_origin = Vector2 {
+            x: line.ts_x,
+            y: pill_y + ((metrics.pill_h - line.ts_h) * 0.5).max(0.0),
+        };
+        // SAFETY: `line.ts_layout` and `res.timestamp_text` are valid during BeginDraw..EndDraw.
+        unsafe {
+            render_target.DrawTextLayout(
+                ts_origin,
+                &line.ts_layout,
+                &res.timestamp_text,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+        }
+
+        draw_measured_pill(
+            render_target,
+            &line.speaker_pill,
+            pill_y,
+            metrics,
+            res.speaker_brush(line.speaker),
+            None,
+            &res.pill_text,
+        );
+        if let Some(overlap_pill) = line.overlap_pill.as_ref() {
+            draw_measured_pill(
+                render_target,
+                overlap_pill,
+                pill_y,
+                metrics,
+                &res.overlap_bg,
+                Some(&res.overlap_border),
+                &res.overlap_text,
+            );
+        }
+
+        // If a single long utterance exceeds `available_content_h`, keep left-column metadata
+        // pinned at `content_top` and scroll the text column upward so the trailing wrapped lines
+        // and cyan streaming indicator dot remain fully visible above `content_bottom`.
+        let scroll_up = if lines.len() == 1 {
+            (line.line_h - available_content_h).max(0.0)
+        } else {
+            0.0
+        };
+        let text_origin = Vector2 {
+            x: line.text_x,
+            y: y - scroll_up,
+        };
+        let text_brush = if line.is_final {
+            &res.final_text
+        } else {
+            &res.partial_text
+        };
+        // SAFETY: `line.text_layout` and `text_brush` are valid inside BeginDraw..EndDraw and
+        // clipped cleanly by the active axis-aligned `content_clip_rect`.
+        unsafe {
+            render_target.DrawTextLayout(
+                text_origin,
+                &line.text_layout,
+                text_brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+        }
+
+        if let Some((offset_x, offset_y)) = line.streaming_dot_offset {
+            let min_x = content_left + metrics.dot_radius;
+            let max_x = (content_right - metrics.dot_radius).max(min_x);
+            let min_y = content_top + metrics.dot_radius;
+            let max_y = (content_bottom - metrics.dot_radius).max(min_y);
+            let ellipse = D2D1_ELLIPSE {
+                point: Vector2 {
+                    x: (text_origin.x + offset_x).clamp(min_x, max_x),
+                    y: (text_origin.y + offset_y).clamp(min_y, max_y),
+                },
+                radiusX: metrics.dot_radius,
+                radiusY: metrics.dot_radius,
+            };
+            // SAFETY: `render_target` and `res.streaming_dot` are valid inside BeginDraw..EndDraw.
+            unsafe {
+                render_target.FillEllipse(&raw const ellipse, &res.streaming_dot);
+            }
+        }
+
+        y += line.line_h + metrics.line_gap;
+    }
+
+    // SAFETY: Paired unconditionally with `PushAxisAlignedClip` above.
+    unsafe {
+        render_target.PopAxisAlignedClip();
+    }
+}
+
+fn clear_render_target_transparent(render_target: &ID2D1RenderTarget) -> Result<(), UiError> {
+    let clear_color = D2D1_COLOR_F {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.0,
+    };
+    // SAFETY: `render_target` is valid; clearing with alpha 0 yields a fully transparent surface.
+    unsafe {
+        render_target.BeginDraw();
+        render_target.Clear(Some(&raw const clear_color));
+        render_target
+            .EndDraw(None, None)
+            .map_err(win_err("ID2D1RenderTarget::EndDraw"))?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn draw_snapshot_onto_target(
+fn draw_laid_out_snapshot(
     render_target: &ID2D1RenderTarget,
-    dwrite: &IDWriteFactory,
-    res: &OverlayResources,
-    snapshot: &SubtitleSnapshot,
+    brushes: &OverlayResources,
+    laid_out: &LaidOutOverlay,
     width: u32,
     height: u32,
     dpi: f32,
@@ -637,78 +971,104 @@ fn draw_snapshot_onto_target(
         a: 0.0,
     };
 
-    if !snapshot.visible || snapshot.lines.is_empty() {
-        // SAFETY: `render_target` is valid; clearing with alpha 0 yields a fully transparent surface.
-        unsafe {
-            render_target.BeginDraw();
-            render_target.Clear(Some(&raw const clear_color));
-            render_target
-                .EndDraw(None, None)
-                .map_err(win_err("ID2D1RenderTarget::EndDraw"))?;
-        }
-        return Ok(());
-    }
-
     let dip_w = (width as f32) * 96.0 / dpi;
     let dip_h = (height as f32) * 96.0 / dpi;
-    let (font_dip, meta_dip) = compute_font_dips(snapshot.font_size_pt);
+    let metrics = &laid_out.metrics;
 
-    let inset = 4.0_f32.min(dip_w / 8.0).min(dip_h / 8.0);
+    let card_left = metrics.inset;
+    let card_right = (dip_w - metrics.inset).max(card_left + 1.0);
+    let card_bottom = (dip_h - metrics.inset).max(metrics.inset + 1.0);
+    let card_max_h = (card_bottom - metrics.inset).max(1.0);
+    let max_content_h = (card_max_h - metrics.pad_y * 2.0).max(1.0);
+
+    let visible_content_h = laid_out.selected_content_h.min(max_content_h);
+    let snug_card_h = (visible_content_h + metrics.pad_y * 2.0)
+        .ceil()
+        .min(card_max_h)
+        .max(1.0);
+    let card_top = (card_bottom - snug_card_h).max(metrics.inset);
+
     let card_rect = D2D1_ROUNDED_RECT {
         rect: D2D_RECT_F {
-            left: inset,
-            top: inset,
-            right: (dip_w - inset).max(inset + 1.0),
-            bottom: (dip_h - inset).max(inset + 1.0),
+            left: card_left,
+            top: card_top,
+            right: card_right,
+            bottom: card_bottom,
         },
-        radiusX: 10.0,
-        radiusY: 10.0,
+        radiusX: metrics.corner_radius,
+        radiusY: metrics.corner_radius,
+    };
+    let card_border_rect = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: card_left + 0.5,
+            top: card_top + 0.5,
+            right: (card_right - 0.5).max(card_left + 0.5),
+            bottom: (card_bottom - 0.5).max(card_top + 0.5),
+        },
+        radiusX: metrics.corner_radius,
+        radiusY: metrics.corner_radius,
     };
 
-    let pad_x = 14.0_f32.min(dip_w / 10.0);
-    let pad_y = 12.0_f32.min(dip_h / 10.0);
-    let params = LineLayoutParams {
-        content_left: card_rect.rect.left + pad_x,
-        content_right: (card_rect.rect.right - pad_x).max(card_rect.rect.left + pad_x + 40.0),
-        content_bottom: (card_rect.rect.bottom - pad_y).max(card_rect.rect.top + pad_y + font_dip),
-        font_dip,
-        meta_dip,
+    let content_top = (card_top + metrics.pad_y).min(card_bottom - 1.0);
+    let content_bottom = (card_bottom - metrics.pad_y).max(content_top + 1.0);
+    let content_clip_rect = D2D_RECT_F {
+        left: laid_out.content_left,
+        top: content_top,
+        right: laid_out.content_right,
+        bottom: content_bottom,
     };
-    let line_gap = (font_dip * 0.35).clamp(4.0, 10.0);
 
-    // SAFETY: `render_target` and all created brushes stay alive across BeginDraw..EndDraw.
+    // SAFETY: `render_target` and all created brushes/layouts stay alive across BeginDraw..EndDraw.
     unsafe {
         render_target.BeginDraw();
         render_target.Clear(Some(&raw const clear_color));
-        render_target.FillRoundedRectangle(&raw const card_rect, &res.card_bg);
-        render_target.DrawRoundedRectangle(&raw const card_rect, &res.card_border, 1.0, None);
+        render_target.FillRoundedRectangle(&raw const card_rect, &brushes.card_bg);
+        render_target.DrawRoundedRectangle(
+            &raw const card_border_rect,
+            &brushes.card_border,
+            1.0,
+            None,
+        );
     }
 
-    let mut y = card_rect.rect.top + pad_y;
-    let mut draw_result = Ok(());
-    for line in visible_subtitle_lines(&snapshot.lines) {
-        if y >= params.content_bottom {
-            break;
-        }
-        match draw_subtitle_line(render_target, dwrite, res, line, y, &params) {
-            Ok(consumed_h) => y += consumed_h + line_gap,
-            Err(err) => {
-                draw_result = Err(err);
-                break;
-            }
-        }
-    }
+    draw_measured_lines(
+        render_target,
+        brushes,
+        &laid_out.selected_lines,
+        content_clip_rect,
+        metrics,
+    );
 
-    // SAFETY: Always pair `BeginDraw` with `EndDraw` even if a line draw call returned an error.
-    let end_result = unsafe {
+    // SAFETY: Always pair `BeginDraw` with `EndDraw`.
+    unsafe {
         render_target
             .EndDraw(None, None)
-            .map_err(win_err("ID2D1RenderTarget::EndDraw"))
-    };
-    draw_result?;
-    end_result?;
+            .map_err(win_err("ID2D1RenderTarget::EndDraw"))?;
+    }
 
     Ok(())
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn draw_snapshot_onto_target(
+    render_target: &ID2D1RenderTarget,
+    dwrite: &IDWriteFactory,
+    brushes: &OverlayResources,
+    snapshot: &SubtitleSnapshot,
+    width: u32,
+    height: u32,
+    dpi: f32,
+) -> Result<(), UiError> {
+    if !snapshot.visible || snapshot.lines.is_empty() {
+        return clear_render_target_transparent(render_target);
+    }
+
+    let (font_dip, meta_dip) = compute_font_dips(snapshot.font_size_pt);
+    let formats = OverlayTextFormats::new(dwrite, font_dip, meta_dip)?;
+    let dip_w = (width as f32) * 96.0 / dpi;
+    let dip_h = (height as f32) * 96.0 / dpi;
+    let laid_out = layout_overlay_snapshot(dwrite, &formats, snapshot, dip_w, dip_h)?;
+    draw_laid_out_snapshot(render_target, brushes, &laid_out, width, height, dpi)
 }
 
 fn render_subtitle_snapshot_surface(
@@ -721,27 +1081,21 @@ fn render_subtitle_snapshot_surface(
         create_software_render_target(width, height, dpi)?;
 
     if !snapshot.visible || snapshot.lines.is_empty() {
-        let clear_color = D2D1_COLOR_F {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 0.0,
-        };
-        // SAFETY: `render_target` is valid; clearing with alpha 0 yields a fully transparent surface.
-        unsafe {
-            render_target.BeginDraw();
-            render_target.Clear(Some(&raw const clear_color));
-            render_target
-                .EndDraw(None, None)
-                .map_err(win_err("ID2D1RenderTarget::EndDraw"))?;
-        }
+        clear_render_target_transparent(&render_target)?;
         return Ok((wic_factory, wic_bitmap));
     }
 
     let dwrite = create_dwrite_factory()?;
-    let (font_dip, meta_dip) = compute_font_dips(snapshot.font_size_pt);
-    let res = OverlayResources::new(&render_target, &dwrite, font_dip, meta_dip)?;
-    draw_snapshot_onto_target(&render_target, &dwrite, &res, snapshot, width, height, dpi)?;
+    let brushes = OverlayResources::new(&render_target)?;
+    draw_snapshot_onto_target(
+        &render_target,
+        &dwrite,
+        &brushes,
+        snapshot,
+        width,
+        height,
+        dpi,
+    )?;
 
     Ok((wic_factory, wic_bitmap))
 }
@@ -758,6 +1112,48 @@ pub fn render_subtitle_snapshot_png(
     let _com = ComGuard::init_mta()?;
     let (wic_factory, wic_bitmap) = render_subtitle_snapshot_surface(snapshot, width, height, dpi)?;
     encode_wic_bitmap_as_png(&wic_factory, &wic_bitmap, width, height)
+}
+
+/// Renders a [`SubtitleSnapshot`] at its dynamically measured content-hugging dimensions for
+/// `snapshot.font_size_pt` and `dpi` via the Direct2D WARP software renderer and encodes it to PNG.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub fn render_subtitle_snapshot_fitted_png(
+    snapshot: &SubtitleSnapshot,
+    dpi: f32,
+) -> Result<Vec<u8>, UiError> {
+    validate_dpi(dpi)?;
+    let _com = ComGuard::init_mta()?;
+    let (max_width_dip, max_height_dip) = overlay_dimensions_dip(snapshot.font_size_pt);
+    let scale = dpi / 96.0;
+    let width_px = ((max_width_dip * scale).round() as u32).max(1);
+
+    if !snapshot.visible || snapshot.lines.is_empty() {
+        let height_px = ((max_height_dip * scale).ceil() as u32).max(1);
+        let (wic_factory, wic_bitmap, render_target) =
+            create_software_render_target(width_px, height_px, dpi)?;
+        clear_render_target_transparent(&render_target)?;
+        return encode_wic_bitmap_as_png(&wic_factory, &wic_bitmap, width_px, height_px);
+    }
+
+    let dwrite = create_dwrite_factory()?;
+    let (font_dip, meta_dip) = compute_font_dips(snapshot.font_size_pt);
+    let formats = OverlayTextFormats::new(&dwrite, font_dip, meta_dip)?;
+    let laid_out =
+        layout_overlay_snapshot(&dwrite, &formats, snapshot, max_width_dip, max_height_dip)?;
+    let height_px = ((laid_out.snug_surface_h * scale).ceil() as u32).max(1);
+
+    let (wic_factory, wic_bitmap, render_target) =
+        create_software_render_target(width_px, height_px, dpi)?;
+    let brushes = OverlayResources::new(&render_target)?;
+    draw_laid_out_snapshot(
+        &render_target,
+        &brushes,
+        &laid_out,
+        width_px,
+        height_px,
+        dpi,
+    )?;
+    encode_wic_bitmap_as_png(&wic_factory, &wic_bitmap, width_px, height_px)
 }
 
 /// Offscreen WARP software renderer implementing [`SubtitleRenderer`] for wiring & smoke tests.
@@ -842,7 +1238,6 @@ struct OverlaySurfaceKey {
     width: u32,
     height: u32,
     dpi_bits: u32,
-    font_size_pt: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -850,6 +1245,41 @@ struct OverlayPlacement {
     pos_x: i32,
     pos_y: i32,
     key: OverlaySurfaceKey,
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss
+)]
+fn compute_overlay_placement(
+    width_dip: f32,
+    height_dip: f32,
+    dpi: f32,
+    work_area: RECT,
+) -> OverlayPlacement {
+    let scale = dpi / 96.0;
+    let work_w = (work_area.right - work_area.left).max(1);
+    let work_h = (work_area.bottom - work_area.top).max(1);
+    let max_w = (work_w - 16).max(1);
+    let max_h = (work_h - 16).max(1);
+
+    let target_w = ((width_dip * scale).round() as i32).clamp(1, max_w);
+    let target_h = ((height_dip * scale).ceil() as i32).clamp(1, max_h);
+    let margin = (OVERLAY_SCREEN_MARGIN_DIP * scale).round() as i32;
+
+    let pos_x = (work_area.right - target_w - margin).max(work_area.left);
+    let pos_y = (work_area.bottom - target_h - margin).max(work_area.top);
+
+    OverlayPlacement {
+        pos_x,
+        pos_y,
+        key: OverlaySurfaceKey {
+            width: u32::try_from(target_w).unwrap_or(1),
+            height: u32::try_from(target_h).unwrap_or(1),
+            dpi_bits: dpi.to_bits(),
+        },
+    }
 }
 
 struct CachedOverlaySurface {
@@ -868,7 +1298,6 @@ impl CachedOverlaySurface {
     fn create(
         wic_factory: &IWICImagingFactory,
         d2d_factory: &ID2D1Factory,
-        dwrite_factory: &IDWriteFactory,
         key: OverlaySurfaceKey,
     ) -> Result<Self, UiError> {
         let dpi = f32::from_bits(key.dpi_bits);
@@ -879,8 +1308,7 @@ impl CachedOverlaySurface {
             key.height,
             dpi,
         )?;
-        let (font_dip, meta_dip) = compute_font_dips(key.font_size_pt);
-        let resources = OverlayResources::new(&render_target, dwrite_factory, font_dip, meta_dip)?;
+        let resources = OverlayResources::new(&render_target)?;
         let mem_dc = OwnedMemoryDc::create_screen_compatible()?;
         let (stride, _) = checked_rgba_layout(key.width, key.height)?;
         let (dib, dib_bits, dib_len) = create_top_down_dib_section_raw(
@@ -907,17 +1335,15 @@ impl CachedOverlaySurface {
     fn render_and_present(
         &mut self,
         hwnd: HWND,
-        dwrite: &IDWriteFactory,
-        snapshot: &SubtitleSnapshot,
+        laid_out: &LaidOutOverlay,
         pos_x: i32,
         pos_y: i32,
     ) -> Result<(), UiError> {
         let dpi = f32::from_bits(self.key.dpi_bits);
-        draw_snapshot_onto_target(
+        draw_laid_out_snapshot(
             &self.render_target,
-            dwrite,
             &self.resources,
-            snapshot,
+            laid_out,
             self.key.width,
             self.key.height,
             dpi,
@@ -978,6 +1404,26 @@ impl CachedOverlaySurface {
     }
 }
 
+fn ensure_measure_formats<'a>(
+    slot: &'a mut Option<(u16, OverlayTextFormats)>,
+    dwrite: &IDWriteFactory,
+    clamped_font_pt: u16,
+) -> Result<&'a OverlayTextFormats, UiError> {
+    let needs_rebuild = slot
+        .as_ref()
+        .is_none_or(|(cached_pt, _)| *cached_pt != clamped_font_pt);
+    if needs_rebuild {
+        let (font_dip, meta_dip) = compute_font_dips(clamped_font_pt);
+        let formats = OverlayTextFormats::new(dwrite, font_dip, meta_dip)?;
+        let (_, stored) = slot.insert((clamped_font_pt, formats));
+        return Ok(stored);
+    }
+    match slot.as_ref() {
+        Some((_, formats)) => Ok(formats),
+        None => unreachable!("measure formats slot populated above"),
+    }
+}
+
 /// Live Win32 always-on-top, click-through, non-focus-stealing bottom-right layered subtitle
 /// overlay window backed by Direct2D/DirectWrite + `UpdateLayeredWindow` with cached surfaces.
 pub struct Win32SubtitleOverlayWindow {
@@ -986,6 +1432,7 @@ pub struct Win32SubtitleOverlayWindow {
     wic_factory: IWICImagingFactory,
     d2d_factory: ID2D1Factory,
     dwrite_factory: IDWriteFactory,
+    measure_formats: Option<(u16, OverlayTextFormats)>,
     cached_surface: Option<CachedOverlaySurface>,
     last_snapshot: Option<SubtitleSnapshot>,
     last_placement: Option<OverlayPlacement>,
@@ -1045,6 +1492,7 @@ impl Win32SubtitleOverlayWindow {
             wic_factory,
             d2d_factory,
             dwrite_factory,
+            measure_formats: None,
             cached_surface: None,
             last_snapshot: None,
             last_placement: None,
@@ -1062,7 +1510,8 @@ impl Win32SubtitleOverlayWindow {
     }
 
     /// Renders `snapshot` to a cached premultiplied BGRA surface and updates the layered window
-    /// above the taskbar, or hides the window when `!snapshot.visible || snapshot.lines.is_empty()`.
+    /// anchored to the bottom-right above the taskbar, growing upward as lines arrive, or hides
+    /// the window when `!snapshot.visible || snapshot.lines.is_empty()`.
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_precision_loss,
@@ -1090,31 +1539,38 @@ impl Win32SubtitleOverlayWindow {
         let scale = dpi / 96.0;
 
         let work_area = primary_work_area()?;
-        let work_w = (work_area.right - work_area.left).max(320);
-        let work_h = (work_area.bottom - work_area.top).max(160);
         let clamped_font_pt = snapshot
             .font_size_pt
             .clamp(MIN_SUBTITLE_FONT_SIZE, MAX_SUBTITLE_FONT_SIZE);
-        let font_scale = (f32::from(clamped_font_pt) / 18.0).max(1.0);
-        let target_w = ((OVERLAY_BASE_WIDTH_DIP * font_scale.min(1.35) * scale).round() as i32)
-            .min(work_w - 16);
-        let target_h =
-            ((OVERLAY_BASE_HEIGHT_DIP * font_scale * 1.15 * scale).round() as i32).min(work_h - 16);
-        let margin = (OVERLAY_SCREEN_MARGIN_DIP * scale).round() as i32;
+        let (base_width_dip, base_max_height_dip) = overlay_dimensions_dip(clamped_font_pt);
 
-        let pos_x = (work_area.right - target_w - margin).max(work_area.left);
-        let pos_y = (work_area.bottom - target_h - margin).max(work_area.top);
+        let work_w = (work_area.right - work_area.left).max(1);
+        let work_h = (work_area.bottom - work_area.top).max(1);
+        let max_width_px = (work_w - 16).max(1);
+        let max_height_px = (work_h - 16).max(1);
+        let clamped_w_px = ((base_width_dip * scale).round() as i32).clamp(1, max_width_px);
+        let effective_width_dip = ((clamped_w_px as f32) / scale).max(1.0);
+        let effective_max_height_dip = base_max_height_dip
+            .min((max_height_px as f32) / scale)
+            .max(1.0);
 
-        let width_u32 = u32::try_from(target_w.max(1)).unwrap_or(1);
-        let height_u32 = u32::try_from(target_h.max(1)).unwrap_or(1);
-
-        let key = OverlaySurfaceKey {
-            width: width_u32,
-            height: height_u32,
-            dpi_bits: dpi.to_bits(),
-            font_size_pt: clamped_font_pt,
-        };
-        let placement = OverlayPlacement { pos_x, pos_y, key };
+        let formats = ensure_measure_formats(
+            &mut self.measure_formats,
+            &self.dwrite_factory,
+            clamped_font_pt,
+        )?;
+        let laid_out = layout_overlay_snapshot(
+            &self.dwrite_factory,
+            formats,
+            snapshot,
+            effective_width_dip,
+            effective_max_height_dip,
+        )?;
+        let placement =
+            compute_overlay_placement(effective_width_dip, laid_out.snug_surface_h, dpi, work_area);
+        let key = placement.key;
+        let pos_x = placement.pos_x;
+        let pos_y = placement.pos_y;
 
         if self.visible
             && self.last_placement == Some(placement)
@@ -1131,13 +1587,12 @@ impl Win32SubtitleOverlayWindow {
             self.cached_surface = Some(CachedOverlaySurface::create(
                 &self.wic_factory,
                 &self.d2d_factory,
-                &self.dwrite_factory,
                 key,
             )?);
         }
 
         if let Some(surface) = self.cached_surface.as_mut() {
-            surface.render_and_present(self.hwnd, &self.dwrite_factory, snapshot, pos_x, pos_y)?;
+            surface.render_and_present(self.hwnd, &laid_out, pos_x, pos_y)?;
         }
 
         if !self.visible {
@@ -1185,7 +1640,7 @@ unsafe extern "system" fn overlay_wnd_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::win_util::PNG_MAGIC;
+    use crate::win_util::{PNG_MAGIC, decode_png_rgba};
 
     fn sample_line(idx: usize, overlap: bool) -> SubtitleLine {
         SubtitleLine {
@@ -1195,6 +1650,29 @@ mod tests {
             is_final: true,
             overlap,
         }
+    }
+
+    fn is_streaming_cyan_pixel(rgba: &[u8]) -> bool {
+        let [red, green, blue, alpha] = [rgba[0], rgba[1], rgba[2], rgba[3]];
+        alpha >= 200 && blue >= 190 && green >= 140 && red <= 100 && blue > green && green > red
+    }
+
+    fn is_remote_primary_pill_pixel(rgba: &[u8]) -> bool {
+        let [red, green, blue, alpha] = [rgba[0], rgba[1], rgba[2], rgba[3]];
+        alpha >= 200 && red >= 150 && (60..=110).contains(&green) && blue <= 35
+    }
+
+    fn cyan_pixel_y_positions(width: u32, height: u32, rgba: &[u8]) -> Vec<u32> {
+        let mut ys = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                let idx = ((y * width + x) * 4) as usize;
+                if is_streaming_cyan_pixel(&rgba[idx..idx + 4]) {
+                    ys.push(y);
+                }
+            }
+        }
+        ys
     }
 
     #[test]
@@ -1229,5 +1707,354 @@ mod tests {
         let png = render_subtitle_snapshot_png(&snapshot, 48, 48, 96.0)
             .expect("narrow surface must clamp DirectWrite max_width and succeed");
         assert!(png.starts_with(&PNG_MAGIC));
+    }
+
+    #[test]
+    fn overlay_dimensions_scale_proportionally_across_10_to_32_pt() {
+        assert_eq!(
+            overlay_dimensions_dip(DEFAULT_SUBTITLE_FONT_SIZE),
+            (OVERLAY_BASE_WIDTH_DIP, OVERLAY_BASE_MAX_HEIGHT_DIP)
+        );
+        assert_eq!(overlay_dimensions_dip(12), (420.0, 132.0));
+
+        // Verify strict monotonic increase across every single integer font size 10..=32 pt.
+        let mut prev = overlay_dimensions_dip(MIN_SUBTITLE_FONT_SIZE);
+        for pt in (MIN_SUBTITLE_FONT_SIZE + 1)..=MAX_SUBTITLE_FONT_SIZE {
+            let cur = overlay_dimensions_dip(pt);
+            assert!(
+                cur.0 > prev.0,
+                "width must strictly increase at {pt} pt (prev={}, cur={})",
+                prev.0,
+                cur.0
+            );
+            assert!(
+                cur.1 > prev.1,
+                "max height must strictly increase at {pt} pt (prev={}, cur={})",
+                prev.1,
+                cur.1
+            );
+            prev = cur;
+        }
+
+        // Verify key checkpoints: 10 < 12 < 18 < 24 < 32 (including scaling down below 12 and 18).
+        let (w10, h10) = overlay_dimensions_dip(10);
+        let (w12, h12) = overlay_dimensions_dip(12);
+        let (w18, h18) = overlay_dimensions_dip(18);
+        let (w24, h24) = overlay_dimensions_dip(24);
+        let (w32, h32) = overlay_dimensions_dip(32);
+        assert!(w10 < w12 && w12 < w18 && w18 < w24 && w24 < w32);
+        assert!(h10 < h12 && h12 < h18 && h18 < h24 && h24 < h32);
+
+        // Out-of-range font sizes clamp to MIN/MAX bounds.
+        assert_eq!(overlay_dimensions_dip(6), overlay_dimensions_dip(10));
+        assert_eq!(overlay_dimensions_dip(48), overlay_dimensions_dip(32));
+
+        // Narrow work area clamping never underflows or exceeds `(work - 16).max(1)`.
+        let tiny_work = RECT {
+            left: 0,
+            top: 0,
+            right: 200,
+            bottom: 90,
+        };
+        let placement = compute_overlay_placement(w32, h32, 96.0, tiny_work);
+        assert_eq!(placement.key.width, 184);
+        assert_eq!(placement.key.height, 74);
+        assert!(placement.pos_x >= tiny_work.left);
+        assert!(placement.pos_y >= tiny_work.top);
+    }
+
+    #[test]
+    fn dynamic_content_hugging_height_grows_upward_from_bottom_right_anchor() {
+        let (width_dip, max_height_dip) = overlay_dimensions_dip(12);
+
+        // 0 lines / hidden -> zero dimensions.
+        let hidden = SubtitleSnapshot::hidden(12);
+        assert_eq!(
+            measure_overlay_surface_dip(&hidden, width_dip, max_height_dip)
+                .expect("measure hidden snapshot"),
+            (0.0, 0.0)
+        );
+        let empty_visible = SubtitleSnapshot {
+            visible: true,
+            font_size_pt: 12,
+            lines: Vec::new(),
+        };
+        assert_eq!(
+            measure_overlay_surface_dip(&empty_visible, width_dip, max_height_dip)
+                .expect("measure empty visible snapshot"),
+            (0.0, 0.0)
+        );
+
+        let snap_1 = SubtitleSnapshot {
+            visible: true,
+            font_size_pt: 12,
+            lines: vec![sample_line(1, false)],
+        };
+        let snap_2 = SubtitleSnapshot {
+            visible: true,
+            font_size_pt: 12,
+            lines: vec![sample_line(1, false), sample_line(2, false)],
+        };
+        let snap_4 = SubtitleSnapshot {
+            visible: true,
+            font_size_pt: 12,
+            lines: vec![
+                sample_line(1, false),
+                sample_line(2, false),
+                sample_line(3, false),
+                sample_line(4, false),
+            ],
+        };
+
+        let (_, h1) = measure_overlay_surface_dip(&snap_1, width_dip, max_height_dip)
+            .expect("measure 1-line snapshot");
+        let (_, h2) = measure_overlay_surface_dip(&snap_2, width_dip, max_height_dip)
+            .expect("measure 2-line snapshot");
+        let (_, h4) = measure_overlay_surface_dip(&snap_4, width_dip, max_height_dip)
+            .expect("measure 4-line snapshot");
+
+        assert!(
+            (30.0..=44.0).contains(&h1),
+            "1 short line at 12 pt should hug snugly around 34-40 DIP, got {h1}"
+        );
+        assert!(h1 < h2, "2 lines ({h2}) must be taller than 1 line ({h1})");
+        assert!(h2 < h4, "4 lines ({h4}) must be taller than 2 lines ({h2})");
+        assert!(
+            h4 <= max_height_dip,
+            "4 lines ({h4}) must not exceed max_height_dip ({max_height_dip})"
+        );
+
+        // Verify bottom-right pinning as lines grow 1 -> 2 -> 4: `pos_y + height` stays constant
+        // at `work_area.bottom - margin` while `pos_y` moves upward.
+        let work_area = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let margin = 16;
+        let expected_bottom = work_area.bottom - margin;
+        let expected_right = work_area.right - margin;
+
+        let p1 = compute_overlay_placement(width_dip, h1, 96.0, work_area);
+        let p2 = compute_overlay_placement(width_dip, h2, 96.0, work_area);
+        let p4 = compute_overlay_placement(width_dip, h4, 96.0, work_area);
+
+        for (label, p) in [("1-line", p1), ("2-line", p2), ("4-line", p4)] {
+            let h_i32 = i32::try_from(p.key.height).expect("height fits i32");
+            let w_i32 = i32::try_from(p.key.width).expect("width fits i32");
+            assert_eq!(
+                p.pos_y + h_i32,
+                expected_bottom,
+                "{label} bottom edge must stay pinned at work_area.bottom - margin"
+            );
+            assert_eq!(
+                p.pos_x + w_i32,
+                expected_right,
+                "{label} right edge must stay pinned at work_area.right - margin"
+            );
+        }
+        assert!(
+            p1.pos_y > p2.pos_y && p2.pos_y > p4.pos_y,
+            "overlay top edge must move upward as lines grow: p1={}, p2={}, p4={}",
+            p1.pos_y,
+            p2.pos_y,
+            p4.pos_y
+        );
+
+        // On a fixed-size tall canvas, a 1-line snapshot must hug the bottom with transparent
+        // pixels above the card.
+        let png = render_subtitle_snapshot_png(&snap_1, 420, 132, 96.0)
+            .expect("render 1-line snapshot onto tall canvas");
+        let (w, h, rgba) = decode_png_rgba(&png).expect("decode fixed-canvas PNG");
+        let top_half_opaque = (0..(h / 2))
+            .flat_map(|y| (0..w).map(move |x| (x, y)))
+            .any(|(x, y)| rgba[((y * w + x) * 4 + 3) as usize] > 0);
+        assert!(
+            !top_half_opaque,
+            "top half of tall fixed canvas must remain transparent when 1 short line hugs bottom"
+        );
+        let bottom_band_opaque = ((h - 24)..(h - 4))
+            .flat_map(|y| (10..(w - 10)).map(move |x| (x, y)))
+            .any(|(x, y)| rgba[((y * w + x) * 4 + 3) as usize] > 180);
+        assert!(
+            bottom_band_opaque,
+            "bottom region of tall fixed canvas must contain the anchored dark card"
+        );
+    }
+
+    #[test]
+    fn multi_utterance_vertical_overflow_evicts_oldest_and_keeps_newest_streaming_dot_visible() {
+        let snapshot = SubtitleSnapshot {
+            visible: true,
+            font_size_pt: 12,
+            lines: vec![
+                SubtitleLine {
+                    timestamp_hhmm: "14:30".to_owned(),
+                    speaker: SpeakerLabel::Me,
+                    text: "First utterance wraps across several visual lines inside the compact 420 DIP overlay card to consume vertical budget quickly.".to_owned(),
+                    is_final: true,
+                    overlap: false,
+                },
+                SubtitleLine {
+                    timestamp_hhmm: "14:31".to_owned(),
+                    speaker: SpeakerLabel::RemoteSpeaker(1),
+                    text: "Second utterance also wraps across multiple lines so that all four utterances together definitely exceed the 132 DIP ceiling.".to_owned(),
+                    is_final: true,
+                    overlap: false,
+                },
+                SubtitleLine {
+                    timestamp_hhmm: "14:32".to_owned(),
+                    speaker: SpeakerLabel::RemoteSpeaker(2),
+                    text: "Third utterance continues the conversation with more wrapped content before the active partial arrives.".to_owned(),
+                    is_final: true,
+                    overlap: true,
+                },
+                SubtitleLine {
+                    timestamp_hhmm: "14:33".to_owned(),
+                    speaker: SpeakerLabel::Me,
+                    text: "Newest streaming partial must remain completely visible at the bottom with its cyan indicator dot.".to_owned(),
+                    is_final: false,
+                    overlap: false,
+                },
+            ],
+        };
+
+        // Verify suffix selection evicts oldest utterances rather than clipping the newest one.
+        let (width_dip, max_height_dip) = overlay_dimensions_dip(12);
+        let _com = ComGuard::init_mta().expect("init COM");
+        let dwrite = create_dwrite_factory().expect("create dwrite");
+        let (font_dip, meta_dip) = compute_font_dips(12);
+        let formats = OverlayTextFormats::new(&dwrite, font_dip, meta_dip).expect("formats");
+        let metrics = OverlayMetrics::for_surface(12, width_dip, max_height_dip);
+        let content_left = metrics.inset + metrics.pad_x;
+        let content_right = width_dip - metrics.inset - metrics.pad_x;
+        let max_content_h = max_height_dip - metrics.inset * 2.0 - metrics.pad_y * 2.0;
+
+        let (selected, selected_h) = layout_visible_lines(
+            &dwrite,
+            &formats,
+            &snapshot.lines,
+            content_left,
+            content_right,
+            max_content_h,
+            &metrics,
+        )
+        .expect("layout visible lines");
+        assert!(
+            selected.len() < snapshot.lines.len(),
+            "oldest wrapped utterances must be evicted when total height exceeds max_content_h"
+        );
+        assert!(
+            !selected.last().expect("newest line retained").is_final,
+            "newest streaming partial must always be retained at the bottom"
+        );
+        assert!(selected_h <= max_content_h);
+
+        // Render via Direct2D WARP and verify cyan streaming dot (#38BDF8) appears in lower half.
+        let png = render_subtitle_snapshot_fitted_png(&snapshot, 96.0)
+            .expect("render multi-utterance overflow PNG");
+        let (w, h, rgba) = decode_png_rgba(&png).expect("decode overflow PNG");
+        assert_eq!(w, 420);
+        assert!(h <= 132);
+        let cyan_ys = cyan_pixel_y_positions(w, h, &rgba);
+        assert!(
+            cyan_ys.len() >= 8,
+            "expected visible cyan streaming dot pixels in multi-utterance overflow, found {}",
+            cyan_ys.len()
+        );
+        let max_cyan_y = *cyan_ys.iter().max().expect("non-empty cyan_ys");
+        assert!(
+            max_cyan_y >= h / 2,
+            "streaming dot must be visible in lower half of card (max_cyan_y={max_cyan_y}, h={h})"
+        );
+    }
+
+    #[test]
+    fn single_huge_streaming_partial_crops_top_keeps_bottom_dot_and_never_leaks_outside_card() {
+        let huge_text = (0..18)
+            .map(|i| {
+                format!(
+                    "segment {i} with enough words to force deep wrapping across many visual lines"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let snapshot = SubtitleSnapshot {
+            visible: true,
+            font_size_pt: 12,
+            lines: vec![SubtitleLine {
+                timestamp_hhmm: "14:35".to_owned(),
+                speaker: SpeakerLabel::RemoteSpeaker(1),
+                text: huge_text,
+                is_final: false,
+                overlap: false,
+            }],
+        };
+
+        let (width_dip, max_height_dip) = overlay_dimensions_dip(12);
+        let (measured_w, measured_h) =
+            measure_overlay_surface_dip(&snapshot, width_dip, max_height_dip)
+                .expect("measure huge single partial");
+        assert_eq!(measured_w, width_dip);
+        assert_eq!(
+            measured_h, max_height_dip,
+            "single overflowing line must cap at max_height_dip"
+        );
+
+        let png = render_subtitle_snapshot_fitted_png(&snapshot, 96.0)
+            .expect("render single huge partial without error");
+        let (w, h, rgba) = decode_png_rgba(&png).expect("decode huge partial PNG");
+        assert_eq!((w, h), (420, 132));
+
+        // Cyan streaming dot (#38BDF8) must be clearly visible near the bottom of the card.
+        let cyan_ys = cyan_pixel_y_positions(w, h, &rgba);
+        assert!(
+            cyan_ys.len() >= 8,
+            "expected clearly visible cyan streaming dot pixels at bottom of scrolled partial, found {}",
+            cyan_ys.len()
+        );
+        let min_cyan_y = *cyan_ys.iter().min().expect("non-empty cyan_ys");
+        let max_cyan_y = *cyan_ys.iter().max().expect("non-empty cyan_ys");
+        assert!(
+            min_cyan_y >= (h * 2) / 3,
+            "scrolled streaming dot should sit in bottom third of card (min_cyan_y={min_cyan_y}, h={h})"
+        );
+        assert!(
+            max_cyan_y < h - 8,
+            "scrolled streaming dot must remain inside bottom card padding (max_cyan_y={max_cyan_y}, h={h})"
+        );
+
+        // Speaker pill (Remote 1 amber `#B45309`) remains pinned near the top of the card while
+        // the text column scrolls upward.
+        let top_third_speaker_pill_pixels = (0..(h / 3))
+            .flat_map(|y| (0..(w / 2)).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let idx = ((y * w + x) * 4) as usize;
+                is_remote_primary_pill_pixel(&rgba[idx..idx + 4])
+            })
+            .count();
+        assert!(
+            top_third_speaker_pill_pixels >= 40,
+            "speaker pill must remain pinned in top third while long partial scrolls (found {top_third_speaker_pill_pixels} pixels)"
+        );
+
+        // Verify zero pixels leak outside the card rect (`inset = 3` DIP at 12 pt, 96 DPI).
+        let outer_margin = 3_u32;
+        for y in 0..h {
+            for x in 0..w {
+                let outside_card = x < outer_margin
+                    || x >= w - outer_margin
+                    || y < outer_margin
+                    || y >= h - outer_margin;
+                if outside_card {
+                    let alpha = rgba[((y * w + x) * 4 + 3) as usize];
+                    assert_eq!(
+                        alpha, 0,
+                        "pixel ({x}, {y}) outside card rect leaked alpha={alpha}"
+                    );
+                }
+            }
+        }
     }
 }

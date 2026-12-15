@@ -38,15 +38,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 pub use overlay::{
+    OVERLAY_BASE_MAX_HEIGHT_DIP, OVERLAY_BASE_WIDTH_DIP, OVERLAY_SCREEN_MARGIN_DIP,
     WarpOverlayPresenter, WarpSubtitleRenderer, Win32SubtitleOverlayWindow,
+    measure_overlay_surface_dip, overlay_dimensions_dip, render_subtitle_snapshot_fitted_png,
     render_subtitle_snapshot_png, render_subtitle_surface_png,
 };
 pub use settings::{
-    AudioLevelsSnapshot, CatalogRowView, DownloadButtonState, ModelInstallStatus,
-    ModelsSelectionView, SETTINGS_LOGICAL_CLIENT_HEIGHT, SETTINGS_LOGICAL_CLIENT_WIDTH,
-    SettingsFormState, SettingsTab, SettingsValidation, VadRowView, Win32SettingsWindow,
-    compute_settings_outer_size, compute_settings_outer_size_for_work_area, dbfs_to_meter_percent,
-    open_folder_in_explorer, pick_folder_dialog, progress_percent, scale_logical_px,
+    AudioLevelsSnapshot, CatalogRowView, DownloadButtonState, ExplorerRevealTarget,
+    ModelInstallStatus, ModelsSelectionView, SETTINGS_LOGICAL_CLIENT_HEIGHT,
+    SETTINGS_LOGICAL_CLIENT_WIDTH, SettingsFormState, SettingsTab, SettingsValidation, VadRowView,
+    Win32SettingsWindow, build_explorer_select_args, compute_settings_outer_size,
+    compute_settings_outer_size_for_work_area, dbfs_to_meter_percent, open_folder_in_explorer,
+    pick_folder_dialog, progress_percent, resolve_explorer_reveal_target,
+    reveal_transcript_in_explorer_maximized, scale_logical_px,
 };
 pub use tray::{
     ALL_TRAY_STATES, Win32TrayHost, create_tray_hicon, create_tray_hicon_sized,
@@ -113,6 +117,9 @@ pub enum UiEvent {
     /// User clicked `Open Output Folder` in the tray menu (`None`) or `Open Folder` in Settings
     /// (`Some(path)` with the currently valid browsed directory or resolved default).
     OpenOutputFolder(Option<PathBuf>),
+    /// User clicked a `Transcript Saved` tray notification to reveal the saved local `.txt` file
+    /// in Windows File Explorer.
+    OpenTranscriptFile(PathBuf),
     /// User clicked `Open Settings...` or double-clicked the system tray icon.
     OpenSettings,
     /// User clicked `Start Listening` in the tray menu.
@@ -637,11 +644,11 @@ mod tests {
             .set_state(TrayState::Monitoring, "Audex — Monitoring")
             .expect("set tray state");
         handle
-            .notify(&TrayNotification {
-                level: NotificationLevel::Info,
-                title: "Transcript saved".to_owned(),
-                body: "202612251432 Sync.txt".to_owned(),
-            })
+            .notify(&TrayNotification::new(
+                NotificationLevel::Info,
+                "Transcript saved",
+                "202612251432 Sync.txt",
+            ))
             .expect("notify");
 
         assert_eq!(loop_rx.take_latest_overlay(), Some(snap));
@@ -688,11 +695,11 @@ mod tests {
         // Fill discrete command queue completely to capacity 8 and verify `quit()` still succeeds.
         for i in 0..8 {
             handle
-                .show_notification(TrayNotification {
-                    level: NotificationLevel::Info,
-                    title: format!("Note {i}"),
-                    body: "body".to_owned(),
-                })
+                .show_notification(TrayNotification::new(
+                    NotificationLevel::Info,
+                    format!("Note {i}"),
+                    "body",
+                ))
                 .expect("discrete command fits in queue");
         }
         handle

@@ -1,11 +1,12 @@
 //! Native Win32 3-tab Settings dialog (`General`, `Models`, `Audio & Subtitles`) and
 //! pure-Rust, unit-testable [`SettingsFormState`] + [`SettingsValidation`].
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::c_void;
+use std::ffi::{OsStr, OsString, c_void};
 use std::fs;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -20,6 +21,7 @@ use audex_core::config::{
     MIN_SUBTITLE_FONT_SIZE, MIN_WORKER_IDLE_TIMEOUT_SECS,
 };
 use audex_core::ports::TrayState;
+use audex_core::storage::is_windows_reserved_name;
 use crossbeam_channel::Sender;
 use tracing::warn;
 use windows::Win32::Foundation::{
@@ -33,6 +35,7 @@ use windows::Win32::Graphics::Gdi::{
     SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
+use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows::Win32::UI::Controls::{
     ICC_BAR_CLASSES, ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES,
     INITCOMMONCONTROLSEX, InitCommonControlsEx, NMHDR, PBM_SETPOS, PBM_SETRANGE, PROGRESS_CLASSW,
@@ -54,20 +57,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HMENU, HWND_BOTTOM, ICON_BIG, ICON_SMALL, IDC_ARROW, IDCANCEL, IsIconic, IsWindowVisible,
     LB_ADDSTRING, LB_GETCURSEL, LB_GETTOPINDEX, LB_RESETCONTENT, LB_SETCURSEL,
     LB_SETHORIZONTALEXTENT, LB_SETTOPINDEX, LBN_SELCHANGE, LBS_NOTIFY, LoadCursorW, MINMAXINFO,
-    SM_CXICON, SM_CXSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_METRICS_INDEX, SendMessageW, SetForegroundWindow,
-    SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_GETMINMAXINFO, WM_HSCROLL, WM_NCDESTROY, WM_NOTIFY,
-    WM_SETFONT, WM_SETICON, WM_SETREDRAW, WM_USER, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_GROUP, WS_HSCROLL, WS_MINIMIZEBOX,
-    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    SHOW_WINDOW_CMD, SM_CXICON, SM_CXSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_METRICS_INDEX,
+    SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_GETMINMAXINFO, WM_HSCROLL,
+    WM_NCDESTROY, WM_NOTIFY, WM_SETFONT, WM_SETICON, WM_SETREDRAW, WM_USER, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_GROUP, WS_HSCROLL,
+    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
 use crate::UiEvent;
 use crate::tray::create_tray_hicon_sized;
 use crate::win_util::{
-    OwnedBrush, OwnedFont, OwnedIcon, PendingWindowGuard, UiError, attach_window_context,
+    ComGuard, OwnedBrush, OwnedFont, OwnedIcon, PendingWindowGuard, UiError, attach_window_context,
     clone_window_context, current_hinstance, detach_userdata_and_destroy, get_window_text,
     primary_work_area, reclaim_window_context, register_window_class_once, set_window_text,
     to_wide_null, win_err,
@@ -457,7 +460,7 @@ impl SettingsFormState {
 
         if !(MIN_SUBTITLE_FONT_SIZE..=MAX_SUBTITLE_FONT_SIZE).contains(&self.subtitle_font_size) {
             out.subtitle_font_size_error =
-                Some("Subtitle font size must be between 14 and 32 pt.".to_owned());
+                Some("Subtitle font size must be between 10 and 32 pt.".to_owned());
         }
 
         let silence_ok = self
@@ -919,113 +922,182 @@ pub fn pick_folder_dialog(owner: HWND, title: &str) -> Result<Option<PathBuf>, U
     Ok(Some(PathBuf::from(path_string)))
 }
 
-fn has_embedded_nul(path: &Path) -> bool {
-    path.as_os_str().encode_wide().any(|unit| unit == 0)
-}
-
-fn has_disallowed_shell_prefix(path: &Path) -> bool {
-    let has_disallowed_prefix = path.components().any(|component| {
-        matches!(
-            component,
-            Component::Prefix(prefix)
-                if matches!(
-                    prefix.kind(),
-                    Prefix::UNC(_, _)
-                        | Prefix::VerbatimUNC(_, _)
-                        | Prefix::DeviceNS(_)
-                        | Prefix::Verbatim(_)
-                        | Prefix::VerbatimDisk(_)
-                )
-        )
-    });
-    if has_disallowed_prefix {
+fn has_forbidden_shell_chars(path: &Path) -> bool {
+    if path
+        .as_os_str()
+        .encode_wide()
+        .any(|unit| unit < 0x20 || unit == 0x7f || unit == u16::from(b'"'))
+    {
         return true;
     }
     path.to_str()
-        .is_some_and(|raw| raw.trim().is_empty() || raw.starts_with(r"\\") || raw.starts_with("//"))
+        .is_some_and(|raw| raw.chars().any(char::is_control))
 }
 
-fn validate_local_explorer_folder(path: &Path) -> Result<PathBuf, UiError> {
-    if path.as_os_str().is_empty() {
-        return Err(UiError::InvalidPath("folder path is empty".to_owned()));
+/// Strips a Windows verbatim local-drive prefix (`\\?\<Drive>:\...`) while leaving UNC
+/// (`\\?\UNC\...`), volume-GUID (`\\?\Volume{...}\...`), device (`\\.\...`), and non-verbatim
+/// paths untouched so downstream validation still rejects unsafe prefixes.
+fn strip_verbatim_disk_prefix(path: &Path) -> Cow<'_, Path> {
+    let is_verbatim_disk = matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimDisk(_))
+    );
+    if !is_verbatim_disk {
+        return Cow::Borrowed(path);
     }
-    if has_embedded_nul(path) {
-        return Err(UiError::InvalidPath(
-            "folder path cannot contain embedded NUL characters".to_owned(),
-        ));
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.len() >= 7
+        && wide[0] == u16::from(b'\\')
+        && wide[1] == u16::from(b'\\')
+        && wide[2] == u16::from(b'?')
+        && wide[3] == u16::from(b'\\')
+        && u8::try_from(wide[4]).is_ok_and(|drive| drive.is_ascii_alphabetic())
+        && wide[5] == u16::from(b':')
+        && wide[6] == u16::from(b'\\')
+    {
+        return Cow::Owned(PathBuf::from(OsString::from_wide(&wide[4..])));
     }
-    if has_disallowed_shell_prefix(path) {
-        return Err(UiError::InvalidPath(
-            "folder path must be a local path without UNC or device prefixes".to_owned(),
-        ));
+    Cow::Borrowed(path)
+}
+
+fn validate_raw_local_shell_path(path: &Path, label: &str) -> Result<(), UiError> {
+    if path.as_os_str().is_empty() || path.to_str().is_some_and(|raw| raw.trim().is_empty()) {
+        return Err(UiError::InvalidPath(format!("{label} path is empty")));
+    }
+    if has_forbidden_shell_chars(path) {
+        return Err(UiError::InvalidPath(format!(
+            "{label} path cannot contain quotes, NUL, or control characters"
+        )));
+    }
+    if path
+        .to_str()
+        .is_some_and(|raw| raw.starts_with(r"\\") || raw.starts_with("//"))
+    {
+        return Err(UiError::InvalidPath(format!(
+            "{label} path must be a local path without UNC or device prefixes"
+        )));
+    }
+    if !path.is_absolute() {
+        return Err(UiError::InvalidPath(format!(
+            "{label} path must be an absolute local path"
+        )));
     }
 
+    let mut has_disk_prefix = false;
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                return Err(UiError::InvalidPath(format!(
+                    "{label} path cannot contain parent-directory traversal ('..')"
+                )));
+            }
+            Component::Prefix(prefix) => {
+                if matches!(prefix.kind(), Prefix::Disk(_)) {
+                    has_disk_prefix = true;
+                } else {
+                    return Err(UiError::InvalidPath(format!(
+                        "{label} path must reside on a local drive without UNC or device prefixes"
+                    )));
+                }
+            }
+            Component::Normal(seg) => {
+                if seg.to_str().is_some_and(is_windows_reserved_name) {
+                    return Err(UiError::InvalidPath(format!(
+                        "{label} path contains a Windows reserved device name"
+                    )));
+                }
+            }
+            Component::RootDir | Component::CurDir => {}
+        }
+    }
+    if !has_disk_prefix {
+        return Err(UiError::InvalidPath(format!(
+            "{label} path must include a local drive letter"
+        )));
+    }
+    Ok(())
+}
+
+fn normalize_canonical_local_shell_path(canonical: &Path, label: &str) -> Result<PathBuf, UiError> {
+    // Strip a validated `\\?\<Drive>:\` verbatim disk prefix so Windows Explorer handles the path
+    // cleanly; UNC, device, and volume-GUID prefixes stay intact and are rejected below.
+    let explorer_path = strip_verbatim_disk_prefix(canonical).into_owned();
+    validate_raw_local_shell_path(&explorer_path, label)?;
+    Ok(explorer_path)
+}
+
+fn canonicalize_local_shell_path(path: &Path, label: &str) -> Result<PathBuf, UiError> {
     let canonical = fs::canonicalize(path).map_err(|err| {
         UiError::InvalidPath(format!(
-            "could not resolve folder '{}': {err}",
+            "could not resolve {label} '{}': {err}",
             path.display()
         ))
     })?;
-    if has_embedded_nul(&canonical) {
-        return Err(UiError::InvalidPath(
-            "resolved folder path contains NUL characters".to_owned(),
-        ));
-    }
+    normalize_canonical_local_shell_path(&canonical, label)
+}
 
-    let mut has_local_disk = false;
-    for component in canonical.components() {
-        if let Component::Prefix(prefix) = component {
-            match prefix.kind() {
-                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => has_local_disk = true,
-                Prefix::UNC(_, _)
-                | Prefix::VerbatimUNC(_, _)
-                | Prefix::DeviceNS(_)
-                | Prefix::Verbatim(_) => {
-                    return Err(UiError::InvalidPath(
-                        "resolved folder cannot target a UNC share or device path".to_owned(),
-                    ));
-                }
-            }
-        }
-    }
-    if !has_local_disk {
-        return Err(UiError::InvalidPath(
-            "resolved folder must reside on a local drive".to_owned(),
-        ));
-    }
+fn validate_local_explorer_folder(path: &Path) -> Result<PathBuf, UiError> {
+    validate_raw_local_shell_path(path, "folder")?;
+    let explorer_path = canonicalize_local_shell_path(path, "folder")?;
 
-    let metadata = fs::metadata(&canonical).map_err(|err| {
+    let metadata = fs::metadata(&explorer_path).map_err(|err| {
         UiError::InvalidPath(format!(
             "could not inspect folder '{}': {err}",
-            canonical.display()
+            explorer_path.display()
         ))
     })?;
     if !metadata.is_dir() {
         return Err(UiError::InvalidPath(format!(
             "'{}' is not a directory",
-            canonical.display()
+            explorer_path.display()
         )));
     }
-
-    // Strip the `\\?\` verbatim disk prefix so Windows Explorer opens the folder cleanly.
-    let explorer_path = canonical
-        .to_str()
-        .and_then(|s| s.strip_prefix(r"\\?\"))
-        .map_or_else(|| canonical.clone(), PathBuf::from);
     Ok(explorer_path)
 }
 
-/// Validates and opens a local directory in Windows Explorer via `ShellExecuteW` using the
-/// explicit `"explore"` verb (rejecting NUL bytes, UNC/device paths, and non-directories).
-pub fn open_folder_in_explorer(path: &Path) -> Result<(), UiError> {
-    let safe_dir = validate_local_explorer_folder(path)?;
-    let target: Vec<u16> = safe_dir
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    // SAFETY: Verb `w!("explore")` and `target` are null-terminated UTF-16 strings referencing a
-    // verified local directory; `ShellExecuteW` returns an `HINSTANCE` value `> 32` on success.
+fn os_str_to_wide_null(s: &OsStr) -> Vec<u16> {
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+const fn describe_shell_execute_error(code: usize) -> &'static str {
+    match code {
+        0 => "out of memory or resources",
+        2 => "file not found",
+        3 => "path not found",
+        5 => "access denied",
+        8 => "out of memory",
+        26 => "sharing violation",
+        27 => "incomplete or invalid file association",
+        28 => "DDE transaction timed out",
+        29 => "DDE transaction failed",
+        30 => "DDE busy",
+        31 => "no application associated with file",
+        32 => "required DLL not found",
+        _ => "shell execution failed",
+    }
+}
+
+fn check_shell_execute_result(result: HINSTANCE, context: &'static str) -> Result<(), UiError> {
+    let code = result.0 as usize;
+    if code <= 32 {
+        return Err(UiError::ShellExecute {
+            context,
+            code,
+            reason: describe_shell_execute_error(code),
+        });
+    }
+    Ok(())
+}
+
+fn shell_execute_explorer_folder(
+    safe_dir: &Path,
+    show_cmd: SHOW_WINDOW_CMD,
+) -> Result<(), UiError> {
+    let _com = ComGuard::init_sta()?;
+    let target = os_str_to_wide_null(safe_dir.as_os_str());
+    // SAFETY: STA COM is initialized on this thread; verb `w!("explore")` and `target` are
+    // null-terminated UTF-16 strings referencing a verified local directory; `ShellExecuteW`
+    // returns an `HINSTANCE` value `> 32` on success.
     let result = unsafe {
         ShellExecuteW(
             None,
@@ -1033,16 +1105,184 @@ pub fn open_folder_in_explorer(path: &Path) -> Result<(), UiError> {
             PCWSTR(target.as_ptr()),
             PCWSTR::null(),
             PCWSTR::null(),
-            SW_SHOWNORMAL,
+            show_cmd,
         )
     };
-    if (result.0 as usize) <= 32 {
+    check_shell_execute_result(result, "ShellExecuteW(explore)")
+}
+
+/// Validated local File Explorer target resolved from a saved transcript path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExplorerRevealTarget {
+    /// Select an existing local transcript file in Windows File Explorer (`/select,"<file>"`).
+    SelectFile(PathBuf),
+    /// Open the existing parent directory maximized when the transcript file was moved or deleted.
+    OpenParentFolder(PathBuf),
+}
+
+/// Validates a saved transcript path and resolves whether Windows File Explorer should select the
+/// existing file or fall back to opening its existing parent directory.
+pub fn resolve_explorer_reveal_target(path: &Path) -> Result<ExplorerRevealTarget, UiError> {
+    let normalized = strip_verbatim_disk_prefix(path);
+    validate_raw_local_shell_path(&normalized, "transcript")?;
+
+    // Resolve the target file directly; if it does not exist (including a narrow TOCTOU deletion
+    // race), fall through cleanly to the parent-folder fallback while still failing closed on
+    // permission, UNC/symlink-escape, or other validation errors.
+    match fs::canonicalize(normalized.as_ref()) {
+        Ok(canonical) => {
+            let clean_file = normalize_canonical_local_shell_path(&canonical, "transcript")?;
+            match fs::metadata(&clean_file) {
+                Ok(metadata) if metadata.is_file() => {
+                    return Ok(ExplorerRevealTarget::SelectFile(clean_file));
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(UiError::InvalidPath(format!(
+                        "could not inspect transcript '{}': {err}",
+                        clean_file.display()
+                    )));
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(UiError::InvalidPath(format!(
+                "could not resolve transcript '{}': {err}",
+                normalized.display()
+            )));
+        }
+    }
+
+    if let Some(parent) = normalized.parent()
+        && !parent.as_os_str().is_empty()
+        && parent.is_dir()
+    {
+        let clean_dir = validate_local_explorer_folder(parent)?;
+        return Ok(ExplorerRevealTarget::OpenParentFolder(clean_dir));
+    }
+
+    Err(UiError::InvalidPath(format!(
+        "transcript '{}' and its parent folder do not exist",
+        normalized.display()
+    )))
+}
+
+/// Builds the `/select,"<file>"` argument string passed to `explorer.exe`, rejecting quotes,
+/// NUL bytes, and control characters.
+pub fn build_explorer_select_args(file: &Path) -> Result<String, UiError> {
+    if file.as_os_str().is_empty() {
+        return Err(UiError::InvalidPath("transcript path is empty".to_owned()));
+    }
+    if has_forbidden_shell_chars(file) {
+        return Err(UiError::InvalidPath(
+            "transcript path cannot contain quotes, NUL, or control characters".to_owned(),
+        ));
+    }
+    let raw = file
+        .to_str()
+        .ok_or_else(|| UiError::InvalidPath("transcript path is not valid UTF-8".to_owned()))?;
+    if raw.trim().is_empty() {
+        return Err(UiError::InvalidPath("transcript path is blank".to_owned()));
+    }
+    Ok(format!("/select,\"{raw}\""))
+}
+
+fn system_windows_directory() -> Result<PathBuf, UiError> {
+    // SAFETY: Passing `None` queries the required UTF-16 buffer length (including null terminator)
+    // for the shared Windows directory.
+    let required = unsafe { GetSystemWindowsDirectoryW(None) };
+    if required == 0 {
         return Err(UiError::Windows {
-            context: "ShellExecuteW(explore)",
+            context: "GetSystemWindowsDirectoryW",
             source: windows::core::Error::from_thread(),
         });
     }
-    Ok(())
+
+    let mut capacity = usize::try_from(required).map_err(|_| UiError::StreamOverflow)?;
+    for _ in 0..3 {
+        let mut buf = vec![0_u16; capacity];
+        // SAFETY: `buf` is a writable UTF-16 slice of length `capacity`; Windows writes at most
+        // `buf.len()` code units and returns either the copied count (excluding NUL) on success
+        // or the required buffer length (including NUL) if `buf` was too small.
+        let written = unsafe { GetSystemWindowsDirectoryW(Some(&mut buf)) };
+        if written == 0 {
+            return Err(UiError::Windows {
+                context: "GetSystemWindowsDirectoryW",
+                source: windows::core::Error::from_thread(),
+            });
+        }
+        let written_usize = usize::try_from(written).map_err(|_| UiError::StreamOverflow)?;
+        if written_usize < buf.len() {
+            return Ok(PathBuf::from(OsString::from_wide(&buf[..written_usize])));
+        }
+        capacity = written_usize;
+    }
+
+    Err(UiError::InvalidPath(
+        "could not determine system Windows directory".to_owned(),
+    ))
+}
+
+fn resolve_explorer_executable() -> Result<PathBuf, UiError> {
+    let windows_dir = system_windows_directory()?;
+    let candidate = windows_dir.join("explorer.exe");
+    validate_raw_local_shell_path(&candidate, "explorer")?;
+    let canonical = canonicalize_local_shell_path(&candidate, "explorer")?;
+    let metadata = fs::metadata(&canonical).map_err(|err| {
+        UiError::InvalidPath(format!(
+            "could not inspect explorer executable '{}': {err}",
+            canonical.display()
+        ))
+    })?;
+    if !metadata.is_file() {
+        return Err(UiError::InvalidPath(format!(
+            "explorer executable '{}' is not a file",
+            canonical.display()
+        )));
+    }
+    Ok(canonical)
+}
+
+/// Validates and opens a local directory in Windows Explorer via `ShellExecuteW` using the
+/// explicit `"explore"` verb (rejecting NUL bytes, UNC/device paths, and non-directories).
+pub fn open_folder_in_explorer(path: &Path) -> Result<(), UiError> {
+    let safe_dir = validate_local_explorer_folder(path)?;
+    shell_execute_explorer_folder(&safe_dir, SW_SHOWNORMAL)
+}
+
+/// Validates `path` and launches Windows File Explorer maximized (`SW_SHOWMAXIMIZED`) selecting
+/// the saved local transcript `.txt` file, falling back to opening its parent directory maximized
+/// if the file was moved or deleted.
+pub fn reveal_transcript_in_explorer_maximized(path: &Path) -> Result<(), UiError> {
+    match resolve_explorer_reveal_target(path)? {
+        ExplorerRevealTarget::SelectFile(file) => {
+            let args = build_explorer_select_args(&file)?;
+            let explorer_exe = resolve_explorer_executable()?;
+            let _com = ComGuard::init_sta()?;
+            let explorer_wide = os_str_to_wide_null(explorer_exe.as_os_str());
+            let args_wide = to_wide_null(&args);
+            // SAFETY: STA COM is initialized on this thread; verb `w!("open")`, `explorer_wide`,
+            // and `args_wide` are null-terminated UTF-16 strings referencing the canonicalized
+            // system `explorer.exe` and a validated `/select` argument; `ShellExecuteW` returns an
+            // `HINSTANCE` value `> 32` on success.
+            let result = unsafe {
+                ShellExecuteW(
+                    None,
+                    w!("open"),
+                    PCWSTR(explorer_wide.as_ptr()),
+                    PCWSTR(args_wide.as_ptr()),
+                    PCWSTR::null(),
+                    SW_SHOWMAXIMIZED,
+                )
+            };
+            check_shell_execute_result(result, "ShellExecuteW(explorer /select)")
+        }
+        ExplorerRevealTarget::OpenParentFolder(dir) => {
+            shell_execute_explorer_folder(&dir, SW_SHOWMAXIMIZED)
+        }
+    }
 }
 
 /// Normalizes a Win32 DPI value, falling back to `96` when `0` and clamping to `48..=480`.
@@ -2453,8 +2693,8 @@ fn build_audio_tab(f: &mut ControlFactory) -> Result<AudioTabHandles, UiError> {
     )?;
 
     let lbl_overlay = f.label(
-        "Floating Subtitle Overlay — Font Size (14-32 pt, HiDPI + CJK fallback):",
-        [36, 298, 540, 20],
+        "Floating Subtitle Overlay — Font Size (10–32 pt, default: 12 pt, HiDPI + CJK fallback):",
+        [36, 298, 668, 20],
         0,
     )?;
     let font_slider = f.child(
@@ -2467,7 +2707,7 @@ fn build_audio_tab(f: &mut ControlFactory) -> Result<AudioTabHandles, UiError> {
     )?;
     let font_range = (isize::from(MAX_SUBTITLE_FONT_SIZE.cast_signed()) << 16)
         | isize::from(MIN_SUBTITLE_FONT_SIZE.cast_signed());
-    // SAFETY: `font_slider` is a valid `TRACKBAR_CLASSW` control; range is `14..=32`.
+    // SAFETY: `font_slider` is a valid `TRACKBAR_CLASSW` control; range is `10..=32`.
     unsafe {
         SendMessageW(
             font_slider,
@@ -2476,7 +2716,7 @@ fn build_audio_tab(f: &mut ControlFactory) -> Result<AudioTabHandles, UiError> {
             Some(LPARAM(font_range)),
         );
     }
-    let font_value_label = f.label("18 pt", [612, 330, 90, 22], IDC_FONT_VALUE_LABEL)?;
+    let font_value_label = f.label("12 pt", [612, 330, 90, 22], IDC_FONT_VALUE_LABEL)?;
 
     Ok(AudioTabHandles {
         all: vec![
@@ -3609,7 +3849,7 @@ mod tests {
     #[test]
     fn out_of_range_font_timeouts_and_unknown_profile_disable_save() {
         let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
-        form.subtitle_font_size = 12;
+        form.subtitle_font_size = 9;
         form.session_silence_timeout_text = "5".to_owned();
         form.worker_idle_timeout_text = "900".to_owned();
         form.active_model_profile = "not-a-profile".to_owned();
@@ -3618,7 +3858,7 @@ mod tests {
         assert!(!v.can_save());
         assert_eq!(
             v.subtitle_font_size_error.as_deref(),
-            Some("Subtitle font size must be between 14 and 32 pt.")
+            Some("Subtitle font size must be between 10 and 32 pt.")
         );
         assert_eq!(
             v.session_silence_timeout_error.as_deref(),
@@ -3633,6 +3873,36 @@ mod tests {
             Some("Unknown model profile 'not-a-profile'.")
         );
         assert_eq!(v.all_errors().len(), 4);
+    }
+
+    #[test]
+    fn subtitle_font_size_validation_accepts_10_through_32_and_rejects_9_and_33() {
+        for valid_pt in [10_u16, 12, 18, 32] {
+            let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
+            form.subtitle_font_size = valid_pt;
+            let v = form.validate();
+            assert!(
+                v.subtitle_font_size_error.is_none(),
+                "expected {valid_pt} pt to be accepted"
+            );
+            assert!(v.can_save(), "expected Save enabled for {valid_pt} pt");
+            let saved = form
+                .to_app_config()
+                .expect("valid font size must produce AppConfig");
+            assert_eq!(saved.subtitle_font_size, valid_pt);
+        }
+
+        for invalid_pt in [9_u16, 33] {
+            let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
+            form.subtitle_font_size = invalid_pt;
+            let v = form.validate();
+            assert!(!v.can_save(), "expected Save disabled for {invalid_pt} pt");
+            assert_eq!(
+                v.subtitle_font_size_error.as_deref(),
+                Some("Subtitle font size must be between 10 and 32 pt.")
+            );
+            assert!(form.to_app_config().is_err());
+        }
     }
 
     #[test]
@@ -3733,6 +4003,205 @@ mod tests {
         let file_res = open_folder_in_explorer(&temp_file);
         let _ = fs::remove_file(&temp_file);
         assert!(matches!(file_res, Err(UiError::InvalidPath(_))));
+    }
+
+    #[test]
+    fn resolve_explorer_reveal_target_selects_existing_file_and_builds_select_args() {
+        let base_dir =
+            std::env::temp_dir().join(format!("audex-ui-reveal-file-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base_dir);
+        fs::create_dir_all(&base_dir).expect("create temp transcript dir");
+        let transcript = base_dir.join("202612151930 Release Sync.txt");
+        fs::write(&transcript, b"[19:30] Me: Hello").expect("write transcript");
+
+        let target = resolve_explorer_reveal_target(&transcript).expect("resolve existing file");
+        let clean_expected = fs::canonicalize(&transcript)
+            .expect("canonicalize transcript")
+            .to_str()
+            .and_then(|s| s.strip_prefix(r"\\?\"))
+            .map(PathBuf::from)
+            .expect("stripped local path");
+        assert_eq!(
+            target,
+            ExplorerRevealTarget::SelectFile(clean_expected.clone())
+        );
+
+        let args = build_explorer_select_args(&clean_expected).expect("build /select args");
+        assert_eq!(args, format!("/select,\"{}\"", clean_expected.display()));
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn resolve_explorer_reveal_target_falls_back_to_parent_dir_when_file_deleted() {
+        let base_dir =
+            std::env::temp_dir().join(format!("audex-ui-reveal-parent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base_dir);
+        fs::create_dir_all(&base_dir).expect("create temp parent dir");
+        let moved_transcript = base_dir.join("202612151930 Moved.txt");
+
+        let target =
+            resolve_explorer_reveal_target(&moved_transcript).expect("fallback to parent dir");
+        let clean_parent = fs::canonicalize(&base_dir)
+            .expect("canonicalize parent")
+            .to_str()
+            .and_then(|s| s.strip_prefix(r"\\?\"))
+            .map(PathBuf::from)
+            .expect("stripped local parent");
+        assert_eq!(target, ExplorerRevealTarget::OpenParentFolder(clean_parent));
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn resolve_explorer_reveal_target_and_select_args_reject_missing_and_unsafe_paths() {
+        let missing_dir =
+            std::env::temp_dir().join(format!("audex-ui-reveal-missing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&missing_dir);
+        assert!(matches!(
+            resolve_explorer_reveal_target(&missing_dir.join("gone.txt")),
+            Err(UiError::InvalidPath(_))
+        ));
+
+        let invalid_paths = [
+            "",
+            r"\\fileserver\share\transcript.txt",
+            r"\\?\UNC\fileserver\share\transcript.txt",
+            r"\\.\PhysicalDrive0",
+            r"C:\Users\tester\..\Windows\win.ini",
+            "relative\\transcript.txt",
+            "C:\\Users\\tester\\bad\0file.txt",
+            "C:\\Users\\tester\\bad\nfile.txt",
+            r#"C:\Users\tester\quote"inject.txt"#,
+            r"C:\Users\tester\CON.txt",
+        ];
+        for raw in invalid_paths {
+            assert!(
+                matches!(
+                    resolve_explorer_reveal_target(Path::new(raw)),
+                    Err(UiError::InvalidPath(_))
+                ),
+                "expected InvalidPath for {raw:?}"
+            );
+        }
+
+        assert!(matches!(
+            build_explorer_select_args(Path::new(r#"C:\Users\tester\foo"bar.txt"#)),
+            Err(UiError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            build_explorer_select_args(Path::new("C:\\Users\\tester\\foo\0bar.txt")),
+            Err(UiError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            build_explorer_select_args(Path::new("C:\\Users\\tester\\foo\rbar.txt")),
+            Err(UiError::InvalidPath(_))
+        ));
+    }
+
+    #[test]
+    fn resolve_explorer_reveal_target_accepts_canonical_verbatim_disk_paths_and_rejects_non_disk_verbatim()
+     {
+        let base_dir =
+            std::env::temp_dir().join(format!("audex-ui-reveal-verbatim-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base_dir);
+        fs::create_dir_all(&base_dir).expect("create temp transcript dir");
+        let transcript = base_dir.join("202612151930 Verbatim.txt");
+        fs::write(&transcript, b"[19:30] Me: Canonical path test").expect("write transcript");
+
+        // Real `fs::canonicalize` produces a `\\?\<Drive>:\...` verbatim disk path on Windows.
+        let canonical_file = fs::canonicalize(&transcript).expect("canonicalize transcript");
+        let canonical_str = canonical_file
+            .to_str()
+            .expect("canonical path is valid UTF-8");
+        assert!(
+            canonical_str.starts_with(r"\\?\"),
+            "expected Windows canonical path with \\\\?\\ prefix, got '{canonical_str}'"
+        );
+        let clean_expected = PathBuf::from(
+            canonical_str
+                .strip_prefix(r"\\?\")
+                .expect("strip verbatim prefix"),
+        );
+
+        let selected = resolve_explorer_reveal_target(&canonical_file)
+            .expect("resolve verbatim disk path for existing file");
+        assert_eq!(selected, ExplorerRevealTarget::SelectFile(clean_expected));
+
+        // Deleted canonicalized file whose parent exists must fall back to a clean parent folder.
+        let canonical_missing = fs::canonicalize(&base_dir)
+            .expect("canonicalize base dir")
+            .join("missing.txt");
+        let clean_parent = PathBuf::from(
+            fs::canonicalize(&base_dir)
+                .expect("canonicalize base dir")
+                .to_str()
+                .and_then(|s| s.strip_prefix(r"\\?\"))
+                .expect("strip verbatim prefix"),
+        );
+        let parent_target = resolve_explorer_reveal_target(&canonical_missing)
+            .expect("resolve deleted verbatim disk path to parent folder");
+        assert_eq!(
+            parent_target,
+            ExplorerRevealTarget::OpenParentFolder(clean_parent)
+        );
+
+        // Non-disk verbatim paths (UNC and volume-GUID) and traversal must remain strictly rejected.
+        for bad_verbatim in [
+            r"\\?\UNC\server\share\file.txt",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\file.txt",
+            r"\\?\C:\Users\tester\..\escape.txt",
+            r"\\?\C:\Users\tester\CON.txt",
+        ] {
+            assert!(
+                matches!(
+                    resolve_explorer_reveal_target(Path::new(bad_verbatim)),
+                    Err(UiError::InvalidPath(_))
+                ),
+                "expected InvalidPath for {bad_verbatim:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn resolve_explorer_executable_returns_existing_canonical_local_path() {
+        let exe = resolve_explorer_executable().expect("resolve system explorer.exe");
+        assert!(exe.is_file(), "resolved explorer.exe must exist on disk");
+        let exe_str = exe.to_str().expect("UTF-8 path");
+        assert!(
+            !exe_str.starts_with(r"\\?\"),
+            "resolved explorer.exe path must not contain verbatim prefix: '{exe_str}'"
+        );
+        assert!(
+            exe.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("explorer.exe")),
+            "expected explorer.exe filename, got '{}'",
+            exe.display()
+        );
+    }
+
+    #[test]
+    fn check_shell_execute_result_reports_error_code_and_accepts_gt_32() {
+        assert!(check_shell_execute_result(HINSTANCE(33 as *mut c_void), "test").is_ok());
+
+        for (code, expected_substr) in [
+            (2_usize, "file not found"),
+            (3, "path not found"),
+            (5, "access denied"),
+            (31, "no application associated"),
+            (32, "required DLL not found"),
+        ] {
+            let err = check_shell_execute_result(HINSTANCE(code as *mut c_void), "ShellExecuteW")
+                .expect_err("code <= 32 must fail");
+            let msg = err.to_string();
+            assert!(
+                msg.contains(expected_substr) && msg.contains(&format!("code {code}")),
+                "unexpected ShellExecuteW error message for code {code}: '{msg}'"
+            );
+        }
     }
 
     #[test]

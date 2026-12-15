@@ -81,7 +81,7 @@ fn default_v1_to_v2_migration_creates_valid_config_and_is_idempotent() {
     assert_eq!(config.model_tier, ModelTier::Balanced);
     assert_eq!(config.active_model_profile, "parakeet-tdt-0.6b-v3-int8");
     assert_eq!(config.execution_provider, ExecutionProvider::Auto);
-    assert_eq!(config.subtitle_font_size, 18);
+    assert_eq!(config.subtitle_font_size, 12);
     assert!(!config.launch_at_signin);
     assert_eq!(config.session_silence_timeout_secs, 30);
     assert_eq!(config.worker_idle_timeout_secs, 60);
@@ -146,7 +146,7 @@ fn upgrades_preexisting_raw_v1_config_preserving_user_preferences(
     assert_eq!(cfg.model_tier, expected_tier);
     assert_eq!(cfg.active_model_profile, expected_profile);
     assert_eq!(cfg.execution_provider, ExecutionProvider::Auto);
-    assert_eq!(cfg.subtitle_font_size, 18);
+    assert_eq!(cfg.subtitle_font_size, 12);
     assert!(!cfg.launch_at_signin);
     assert_eq!(cfg.session_silence_timeout_secs, 30);
     assert_eq!(cfg.worker_idle_timeout_secs, 60);
@@ -157,6 +157,39 @@ fn upgrades_preexisting_raw_v1_config_preserving_user_preferences(
     let rerun = runner.migrate_up(dir.path()).expect("idempotent rerun");
     assert_eq!(rerun.current_version, 2);
     assert_eq!(rerun.newly_applied, Vec::<u32>::new());
+}
+
+#[test]
+fn persisted_v2_config_with_18pt_font_migrates_idempotently_and_preserves_font_size() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let runner = MigrationRunner::default();
+
+    // Initialize V2 migration metadata first.
+    let initial = runner.migrate_up(dir.path()).expect("initial migrate_up");
+    assert_eq!(initial.current_version, 2);
+    assert_eq!(initial.newly_applied, vec![1, 2]);
+
+    // Simulate an already-persisted V2 config.toml written with the previous 18 pt default.
+    let existing_v2 = AppConfig {
+        subtitle_font_size: 18,
+        ..AppConfig::default()
+    };
+    let config_path = dir.path().join(CONFIG_FILE_NAME);
+    existing_v2
+        .save_to_file(&config_path)
+        .expect("write persisted v2 config");
+
+    // Re-running startup migrations must succeed idempotently with zero schema bump
+    // and leave the saved 18 pt preference completely untouched.
+    let rerun = runner
+        .migrate_up(dir.path())
+        .expect("idempotent v2 migrate_up");
+    assert_eq!(rerun.current_version, 2);
+    assert_eq!(rerun.newly_applied, Vec::<u32>::new());
+
+    let loaded = AppConfig::load_from_file(&config_path).expect("load persisted v2 config");
+    assert_eq!(loaded.subtitle_font_size, 18);
+    assert_eq!(loaded, existing_v2);
 }
 
 #[test]
