@@ -27,7 +27,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNFACE, CreateFontW, CreateSolidBrush, FONT_CHARSET, FONT_CLIP_PRECISION,
-    FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_NORMAL, GetSysColorBrush, HBRUSH, HDC, InvalidateRect,
+    FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_NORMAL, GetMonitorInfoW, GetSysColorBrush, HBRUSH, HDC,
+    InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow,
     OPAQUE, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
     SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
@@ -49,14 +50,15 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON,
     BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST,
-    CreateWindowExW, DefWindowProcW, EN_CHANGE, ES_AUTOHSCROLL, GetWindowRect, HMENU, HWND_BOTTOM,
-    ICON_BIG, ICON_SMALL, IDC_ARROW, IDCANCEL, IsIconic, IsWindowVisible, LB_ADDSTRING,
-    LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, LB_SETHORIZONTALEXTENT, LBN_SELCHANGE, LBS_NOTIFY,
-    LoadCursorW, MINMAXINFO, SM_CXICON, SM_CXSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_METRICS_INDEX, SendMessageW,
-    SetForegroundWindow, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
-    WM_COMMAND, WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_GETMINMAXINFO, WM_HSCROLL, WM_NCDESTROY,
-    WM_NOTIFY, WM_SETFONT, WM_SETICON, WM_SETREDRAW, WM_USER, WS_BORDER, WS_CAPTION, WS_CHILD,
+    CreateWindowExW, DefWindowProcW, EN_CHANGE, ES_AUTOHSCROLL, GetClientRect, GetWindowRect,
+    HMENU, HWND_BOTTOM, ICON_BIG, ICON_SMALL, IDC_ARROW, IDCANCEL, IsIconic, IsWindowVisible,
+    LB_ADDSTRING, LB_GETCURSEL, LB_GETTOPINDEX, LB_RESETCONTENT, LB_SETCURSEL,
+    LB_SETHORIZONTALEXTENT, LB_SETTOPINDEX, LBN_SELCHANGE, LBS_NOTIFY, LoadCursorW, MINMAXINFO,
+    SM_CXICON, SM_CXSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_METRICS_INDEX, SendMessageW, SetForegroundWindow,
+    SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLORSTATIC, WM_DPICHANGED, WM_GETMINMAXINFO, WM_HSCROLL, WM_NCDESTROY, WM_NOTIFY,
+    WM_SETFONT, WM_SETICON, WM_SETREDRAW, WM_USER, WS_BORDER, WS_CAPTION, WS_CHILD,
     WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_GROUP, WS_HSCROLL, WS_MINIMIZEBOX,
     WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
@@ -74,9 +76,15 @@ use crate::win_util::{
 const SETTINGS_CLASS_NAME: &str = "AudexSettingsWindowClass";
 /// Logical (96-DPI) client-area width of the Audex Settings window in pixels.
 pub const SETTINGS_LOGICAL_CLIENT_WIDTH: i32 = 744;
-/// Logical (96-DPI) client-area height of the Audex Settings window in pixels, providing
-/// generous bottom margin (`20` logical px) below the `Save` and `Close` buttons.
-pub const SETTINGS_LOGICAL_CLIENT_HEIGHT: i32 = 706;
+/// Logical (96-DPI) client-area height of the Audex Settings window in pixels, fitting cleanly
+/// inside `1920x1080 @ 150%` (`144 DPI`) and `2560x1440 @ 200%` (`192 DPI`) Windows taskbar
+/// work areas while preserving an `18` logical px bottom margin below `Save` and `Close`.
+pub const SETTINGS_LOGICAL_CLIENT_HEIGHT: i32 = 600;
+const INSTALLED_LIST_LOGICAL_HEIGHT: i32 = 96;
+const AVAILABLE_LIST_LOGICAL_HEIGHT: i32 = 118;
+const MIN_MODEL_LIST_LOGICAL_HEIGHT: i32 = 32;
+const ATTRIBUTIONS_LOGICAL_HEIGHT: i32 = 62;
+const MIN_ATTRIBUTIONS_LOGICAL_HEIGHT: i32 = 20;
 const DEFAULT_DPI: u32 = 96;
 const MIN_SETTINGS_DPI: u32 = 48;
 const MAX_SETTINGS_DPI: u32 = 480;
@@ -541,6 +549,14 @@ impl SettingsFormState {
             .collect()
     }
 
+    /// Returns `true` when `Silero VAD v6.3` is currently in an error state.
+    pub fn is_vad_error(&self) -> bool {
+        matches!(
+            self.model_statuses.get(SILERO_VAD_PROFILE_ID),
+            Some(ModelInstallStatus::Error(_))
+        )
+    }
+
     /// Builds the compact top `Auto-Listen VAD` row view for `Silero VAD v6.3`.
     pub fn vad_row_view(&self) -> VadRowView {
         let status = self
@@ -564,7 +580,7 @@ impl SettingsFormState {
             status,
             ModelInstallStatus::NotInstalled | ModelInstallStatus::Error(_)
         );
-        let is_error = matches!(status, ModelInstallStatus::Error(_));
+        let is_error = self.is_vad_error();
         let full_text = format!(
             "Auto-Listen VAD \u{00b7} Silero VAD v6.3 (MIT \u{00b7} 1.2 MB \u{00b7} CPU) \u{2014} {status_label}"
         );
@@ -576,27 +592,32 @@ impl SettingsFormState {
         }
     }
 
+    fn non_vad_model_rows(&self, installed: bool) -> Vec<CatalogRowView> {
+        default_catalog()
+            .iter()
+            .filter(|spec| {
+                spec.kind != ModelKind::Vad
+                    && spec.id != SILERO_VAD_PROFILE_ID
+                    && matches!(
+                        self.model_statuses.get(spec.id),
+                        Some(ModelInstallStatus::Installed)
+                    ) == installed
+            })
+            .map(|spec| self.build_catalog_row(spec))
+            .collect()
+    }
+
     /// Returns all installed non-VAD catalog entries (ASR profiles and optional add-on packs)
     /// for the **Installed Models** list. `Silero VAD v6.3` is strictly excluded.
     pub fn installed_model_rows(&self) -> Vec<CatalogRowView> {
-        default_catalog()
-            .iter()
-            .filter(|spec| spec.kind != ModelKind::Vad && spec.id != SILERO_VAD_PROFILE_ID)
-            .map(|spec| self.build_catalog_row(spec))
-            .filter(|row| matches!(row.status, ModelInstallStatus::Installed))
-            .collect()
+        self.non_vad_model_rows(true)
     }
 
     /// Returns all not-yet-installed non-VAD catalog entries (ASR profiles and optional add-on
     /// packs in `NotInstalled`, `Downloading`, or `Error` state) for the **Available Models
     /// Catalog** list. `Silero VAD v6.3` is strictly excluded.
     pub fn available_model_rows(&self) -> Vec<CatalogRowView> {
-        default_catalog()
-            .iter()
-            .filter(|spec| spec.kind != ModelKind::Vad && spec.id != SILERO_VAD_PROFILE_ID)
-            .map(|spec| self.build_catalog_row(spec))
-            .filter(|row| !matches!(row.status, ModelInstallStatus::Installed))
-            .collect()
+        self.non_vad_model_rows(false)
     }
 
     /// Resolves the currently selected row in **Installed Models** by stable profile ID, falling
@@ -646,14 +667,7 @@ impl SettingsFormState {
     /// non-active ASR profile eligible for `Set Active`.
     pub fn selected_activatable_asr_profile(&self) -> Option<&'static str> {
         let row = self.selected_installed_row()?;
-        if row.kind == ModelKind::Asr
-            && !row.is_active
-            && matches!(row.status, ModelInstallStatus::Installed)
-        {
-            Some(row.id)
-        } else {
-            None
-        }
+        is_activatable_asr(&row).then_some(row.id)
     }
 
     /// Computes compact VAD row state, action button enablement, Download/Retry label, and
@@ -691,15 +705,15 @@ impl SettingsFormState {
         });
 
         let any_active_dl = selected_available_dl.or_else(|| {
-            self.catalog_rows()
-                .into_iter()
-                .find_map(|r| match r.status {
-                    ModelInstallStatus::Downloading {
+            default_catalog()
+                .iter()
+                .find_map(|spec| match self.model_statuses.get(spec.id) {
+                    Some(ModelInstallStatus::Downloading {
                         bytes_downloaded,
                         total_bytes,
-                    } => Some((
-                        r.display_name,
-                        progress_percent(bytes_downloaded, total_bytes),
+                    }) => Some((
+                        spec.display_name,
+                        progress_percent(*bytes_downloaded, *total_bytes),
                     )),
                     _ => None,
                 })
@@ -722,7 +736,7 @@ impl SettingsFormState {
 
         ModelsSelectionView {
             vad_row,
-            can_set_active: self.selected_activatable_asr_profile().is_some(),
+            can_set_active: selected_installed.as_ref().is_some_and(is_activatable_asr),
             can_delete: selected_installed.is_some(),
             download_button,
             can_cancel: is_selected_available_downloading,
@@ -798,6 +812,12 @@ impl SettingsFormState {
             self.default_output_dir.clone()
         }
     }
+}
+
+const fn is_activatable_asr(row: &CatalogRowView) -> bool {
+    matches!(row.kind, ModelKind::Asr)
+        && !row.is_active
+        && matches!(row.status, ModelInstallStatus::Installed)
 }
 
 fn resolve_selection_index(rows: &[CatalogRowView], selected_id: Option<&str>) -> Option<usize> {
@@ -1086,6 +1106,254 @@ pub fn compute_settings_outer_size(dpi: u32) -> Result<(i32, i32), UiError> {
     compute_outer_size_for_client_and_nc_dpi(dpi, dpi)
 }
 
+fn compute_outer_size_for_client_and_nc_dpi_in_work_area(
+    content_dpi: u32,
+    nc_dpi: u32,
+    work_area: Option<RECT>,
+) -> Result<(i32, i32), UiError> {
+    let (mut outer_w, mut outer_h) = compute_outer_size_for_client_and_nc_dpi(content_dpi, nc_dpi)?;
+    if let Some(wa) = work_area {
+        let avail_w = wa.right - wa.left;
+        let avail_h = wa.bottom - wa.top;
+        if avail_w > 0 {
+            outer_w = outer_w.min(avail_w);
+        }
+        if avail_h > 0 {
+            outer_h = outer_h.min(avail_h);
+        }
+    }
+    Ok((outer_w, outer_h))
+}
+
+/// Computes the outer Win32 window `(width, height)` for the Audex Settings window at `dpi`,
+/// clamping to `work_area` when provided so the window never overflows a monitor's taskbar work
+/// area (for example, `1920x1080` at `175%` or `200%` scaling).
+pub fn compute_settings_outer_size_for_work_area(
+    dpi: u32,
+    work_area: Option<RECT>,
+) -> Result<(i32, i32), UiError> {
+    compute_outer_size_for_client_and_nc_dpi_in_work_area(dpi, dpi, work_area)
+}
+
+fn clamp_origin_to_work_area(
+    x: i32,
+    y: i32,
+    outer_w: i32,
+    outer_h: i32,
+    work_area: RECT,
+) -> (i32, i32) {
+    let max_x = (work_area.right - outer_w).max(work_area.left);
+    let max_y = (work_area.bottom - outer_h).max(work_area.top);
+    (
+        x.clamp(work_area.left, max_x),
+        y.clamp(work_area.top, max_y),
+    )
+}
+
+fn monitor_work_area_from_handle(
+    hmonitor: windows::Win32::Graphics::Gdi::HMONITOR,
+) -> Option<RECT> {
+    if hmonitor.is_invalid() {
+        return None;
+    }
+    let mut info = MONITORINFO {
+        cbSize: u32::try_from(size_of::<MONITORINFO>()).unwrap_or(40),
+        ..MONITORINFO::default()
+    };
+    // SAFETY: `hmonitor` is a valid monitor handle and `info.cbSize` is initialized.
+    if unsafe { GetMonitorInfoW(hmonitor, &raw mut info) }.as_bool() {
+        Some(info.rcWork)
+    } else {
+        None
+    }
+}
+
+fn monitor_work_area_for_window(hwnd: HWND) -> Option<RECT> {
+    // SAFETY: `hwnd` is a valid top-level Win32 window handle on this UI thread.
+    let hmonitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    monitor_work_area_from_handle(hmonitor).or_else(|| primary_work_area().ok())
+}
+
+fn monitor_work_area_for_rect(rect: &RECT) -> Option<RECT> {
+    // SAFETY: `rect` is a valid `RECT` in virtual screen coordinates.
+    let hmonitor = unsafe { MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST) };
+    monitor_work_area_from_handle(hmonitor).or_else(|| primary_work_area().ok())
+}
+
+fn actual_client_size(hwnd: HWND, fallback_dpi: u32) -> (i32, i32) {
+    let mut client = RECT::default();
+    // SAFETY: `hwnd` is a valid top-level Win32 window handle and `client` is writable.
+    if unsafe { GetClientRect(hwnd, &raw mut client) }.is_ok() {
+        let w = client.right - client.left;
+        let h = client.bottom - client.top;
+        if w > 0 && h > 0 {
+            return (w, h);
+        }
+    }
+    (
+        scale_logical_px(SETTINGS_LOGICAL_CLIENT_WIDTH, fallback_dpi),
+        scale_logical_px(SETTINGS_LOGICAL_CLIENT_HEIGHT, fallback_dpi),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlLayoutRole {
+    /// Fixed logical bounds (General tab, Audio tab, and header rows of Models tab).
+    Static,
+    /// Outer tab control frame whose size tracks the actual client area above the footer.
+    TabFrame,
+    /// First adaptive Models listbox (`installed_model_list`).
+    InstalledList,
+    /// Controls positioned between `installed_model_list` and `available_model_list`.
+    BetweenLists,
+    /// Second adaptive Models listbox (`available_model_list`).
+    AvailableList,
+    /// Controls positioned below `available_model_list` inside the Models tab.
+    BelowAvailableList,
+    /// License attributions static text at the bottom of the Models tab.
+    ModelsAttributions,
+    /// Footer status label pinned to the bottom-left of the actual client area.
+    FooterStatus,
+    /// Footer action button (`Save` / `Close`) pinned to the bottom-right of the actual client area.
+    FooterButton,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ControlPlacement {
+    hwnd: HWND,
+    logical_bounds: [i32; 4],
+    role: ControlLayoutRole,
+}
+
+fn layout_control_rect(
+    logical_bounds: [i32; 4],
+    role: ControlLayoutRole,
+    actual_client_w: i32,
+    actual_client_h: i32,
+    dpi: u32,
+) -> [i32; 4] {
+    let sx = scale_logical_px(logical_bounds[0], dpi);
+    let sy = scale_logical_px(logical_bounds[1], dpi);
+    let sw = scale_logical_px(logical_bounds[2], dpi);
+    let sh = scale_logical_px(logical_bounds[3], dpi);
+
+    let ideal_w = scale_logical_px(SETTINGS_LOGICAL_CLIENT_WIDTH, dpi);
+    let ideal_h = scale_logical_px(SETTINGS_LOGICAL_CLIENT_HEIGHT, dpi);
+    let delta_w = (ideal_w - actual_client_w).max(0);
+    let delta_h = (ideal_h - actual_client_h).max(0);
+
+    if delta_w == 0 && delta_h == 0 {
+        return [sx, sy, sw, sh];
+    }
+
+    let inst_ideal_h = scale_logical_px(INSTALLED_LIST_LOGICAL_HEIGHT, dpi);
+    let avail_ideal_h = scale_logical_px(AVAILABLE_LIST_LOGICAL_HEIGHT, dpi);
+    let min_list_h = scale_logical_px(MIN_MODEL_LIST_LOGICAL_HEIGHT, dpi);
+    let inst_max_shrink = (inst_ideal_h - min_list_h).max(0);
+    let avail_max_shrink = (avail_ideal_h - min_list_h).max(0);
+    let total_list_slack = inst_max_shrink + avail_max_shrink;
+    let list_shrink = delta_h.min(total_list_slack);
+    let inst_shrink = if total_list_slack > 0 {
+        let weighted = (i64::from(list_shrink) * i64::from(inst_max_shrink)
+            + i64::from(total_list_slack) / 2)
+            / i64::from(total_list_slack);
+        i32::try_from(weighted).unwrap_or(0).min(inst_max_shrink)
+    } else {
+        0
+    };
+    let avail_shrink = (list_shrink - inst_shrink).min(avail_max_shrink);
+    let inst_shrink = (list_shrink - avail_shrink).min(inst_max_shrink);
+    let remaining_h = (delta_h - inst_shrink - avail_shrink).max(0);
+    let attr_ideal_h = scale_logical_px(ATTRIBUTIONS_LOGICAL_HEIGHT, dpi);
+    let min_attr_h = scale_logical_px(MIN_ATTRIBUTIONS_LOGICAL_HEIGHT, dpi);
+    let attr_shrink = remaining_h.min((attr_ideal_h - min_attr_h).max(0));
+
+    match role {
+        ControlLayoutRole::Static => [sx, sy, sw, sh],
+        ControlLayoutRole::TabFrame => [sx, sy, (sw - delta_w).max(1), (sh - delta_h).max(1)],
+        ControlLayoutRole::InstalledList => {
+            [sx, sy, (sw - delta_w).max(1), (sh - inst_shrink).max(1)]
+        }
+        ControlLayoutRole::BetweenLists => [sx, sy - inst_shrink, sw, sh],
+        ControlLayoutRole::AvailableList => [
+            sx,
+            sy - inst_shrink,
+            (sw - delta_w).max(1),
+            (sh - avail_shrink).max(1),
+        ],
+        ControlLayoutRole::BelowAvailableList => [sx, sy - inst_shrink - avail_shrink, sw, sh],
+        ControlLayoutRole::ModelsAttributions => [
+            sx,
+            sy - inst_shrink - avail_shrink,
+            (sw - delta_w).max(1),
+            (sh - attr_shrink).max(1),
+        ],
+        ControlLayoutRole::FooterStatus => [sx, sy - delta_h, (sw - delta_w).max(1), sh],
+        ControlLayoutRole::FooterButton => [(sx - delta_w).max(0), sy - delta_h, sw, sh],
+    }
+}
+
+fn relayout_controls(
+    controls: &SettingsControls,
+    actual_client_w: i32,
+    actual_client_h: i32,
+    dpi: u32,
+) {
+    for placement in &controls.placements {
+        let [x, y, w, h] = layout_control_rect(
+            placement.logical_bounds,
+            placement.role,
+            actual_client_w,
+            actual_client_h,
+            dpi,
+        );
+        // SAFETY: `placement.hwnd` is a valid child HWND owned by `Win32SettingsWindow`;
+        // no `RefCell` borrow is held.
+        let _ = unsafe {
+            SetWindowPos(
+                placement.hwnd,
+                None,
+                x,
+                y,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+    }
+}
+
+fn create_settings_icons_for_dpi(dpi: u32) -> Result<(OwnedIcon, OwnedIcon), UiError> {
+    let big = OwnedIcon::from_raw(create_tray_hicon_sized(
+        TrayState::Monitoring,
+        system_icon_size_for_dpi(SM_CXICON, dpi, 32),
+    )?);
+    let small = OwnedIcon::from_raw(create_tray_hicon_sized(
+        TrayState::Monitoring,
+        system_icon_size_for_dpi(SM_CXSMICON, dpi, 16),
+    )?);
+    Ok((big, small))
+}
+
+fn apply_window_icons(hwnd: HWND, big: &OwnedIcon, small: &OwnedIcon) {
+    // SAFETY: `hwnd` is a valid top-level Settings window on this UI thread, and callers retain
+    // ownership of `big` and `small` in `SettingsWindowContext` for the lifetime of `hwnd`.
+    unsafe {
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_BIG as usize)),
+            Some(LPARAM(big.handle().0 as isize)),
+        );
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_SMALL as usize)),
+            Some(LPARAM(small.handle().0 as isize)),
+        );
+    }
+}
+
 fn scaled_model_list_horizontal_extent(dpi: u32) -> usize {
     usize::try_from(scale_logical_px(
         MODEL_LIST_HORIZONTAL_EXTENT_LOGICAL_PX,
@@ -1132,7 +1400,7 @@ fn force_repaint_settings(hwnd: HWND) {
 
 struct SettingsControls {
     tab: HWND,
-    placements: Vec<(HWND, [i32; 4])>,
+    placements: Vec<ControlPlacement>,
     general_controls: Vec<HWND>,
     models_controls: Vec<HWND>,
     audio_controls: Vec<HWND>,
@@ -1182,7 +1450,6 @@ struct SettingsWindowContext {
     outer_size: (i32, i32),
     suppress_change_events: bool,
     is_valid: bool,
-    vad_is_error: bool,
 }
 
 /// RAII guard that sets `suppress_change_events = true` without holding a `RefCell` borrow across
@@ -1228,8 +1495,10 @@ impl Win32SettingsWindow {
         let hinstance = current_hinstance()?;
         register_settings_class(hinstance)?;
 
-        let (init_w, init_h) = compute_settings_outer_size(DEFAULT_DPI)?;
-        let (init_x, init_y) = centered_window_origin(init_w, init_h);
+        let init_work_area = primary_work_area().ok();
+        let (init_w, init_h) =
+            compute_settings_outer_size_for_work_area(DEFAULT_DPI, init_work_area)?;
+        let (init_x, init_y) = centered_window_origin_in_work_area(init_w, init_h, init_work_area);
         let class_wide = to_wide_null(SETTINGS_CLASS_NAME);
         let title_wide = to_wide_null("Audex Settings");
 
@@ -1255,30 +1524,22 @@ impl Win32SettingsWindow {
         let mut guard = PendingWindowGuard::new(hwnd);
 
         let dpi = window_dpi(hwnd);
-        let (outer_w, outer_h) = compute_settings_outer_size(dpi)?;
-        let (x, y) = centered_window_origin(outer_w, outer_h);
+        let work_area = monitor_work_area_for_window(hwnd);
+        let (outer_w, outer_h) = compute_settings_outer_size_for_work_area(dpi, work_area)?;
+        let (x, y) = centered_window_origin_in_work_area(outer_w, outer_h, work_area);
 
         let font = create_ui_font_for_dpi(dpi);
-        let icon_big = OwnedIcon::from_raw(create_tray_hicon_sized(
-            TrayState::Monitoring,
-            system_icon_size_for_dpi(SM_CXICON, dpi, 32),
-        )?);
-        let icon_small = OwnedIcon::from_raw(create_tray_hicon_sized(
-            TrayState::Monitoring,
-            system_icon_size_for_dpi(SM_CXSMICON, dpi, 16),
-        )?);
-        let icon_big_handle = icon_big.handle();
-        let icon_small_handle = icon_small.handle();
+        let (icon_big, icon_small) = create_settings_icons_for_dpi(dpi)?;
         // Soft red background `#fee2e2` (`COLORREF` is `0x00BBGGRR`).
         // SAFETY: `CreateSolidBrush` creates a GDI brush owned by `OwnedBrush`.
         let error_bg_brush = OwnedBrush(unsafe { CreateSolidBrush(COLORREF(0x00E2_E2FE)) });
 
         let state = SettingsFormState::from_config(initial_config, default_output_dir);
         let is_valid = state.can_save();
-        let vad_is_error = state.vad_row_view().is_error;
         let controls = Rc::new(build_settings_controls(
             hwnd, hinstance, font.0, dpi, &state,
         )?);
+        apply_window_icons(hwnd, &icon_big, &icon_small);
         enforce_tab_z_order(controls.tab);
 
         let context = Rc::new(RefCell::new(SettingsWindowContext {
@@ -1292,17 +1553,15 @@ impl Win32SettingsWindow {
             outer_size: (outer_w, outer_h),
             suppress_change_events: false,
             is_valid,
-            vad_is_error,
         }));
 
         let hwnd = guard.disarm();
         attach_window_context(hwnd, &context);
 
         // SAFETY: `hwnd` is a valid top-level window on the UI thread with `SettingsWindowContext`
-        // attached (so `WM_GETMINMAXINFO` allows exact DPI-scaled dimensions), and both `HICON`
-        // handles are owned by `SettingsWindowContext` for the entire lifetime of `hwnd`.
-        unsafe {
-            let _ = SetWindowPos(
+        // attached (so `WM_GETMINMAXINFO` allows the computed target dimensions).
+        let _ = unsafe {
+            SetWindowPos(
                 hwnd,
                 None,
                 x,
@@ -1310,20 +1569,11 @@ impl Win32SettingsWindow {
                 outer_w,
                 outer_h,
                 SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-            SendMessageW(
-                hwnd,
-                WM_SETICON,
-                Some(WPARAM(ICON_BIG as usize)),
-                Some(LPARAM(icon_big_handle.0 as isize)),
-            );
-            SendMessageW(
-                hwnd,
-                WM_SETICON,
-                Some(WPARAM(ICON_SMALL as usize)),
-                Some(LPARAM(icon_small_handle.0 as isize)),
-            );
-        }
+            )
+        };
+        let (actual_client_w, actual_client_h) = actual_client_size(hwnd, dpi);
+        relayout_controls(&controls, actual_client_w, actual_client_h, dpi);
+        enforce_tab_z_order(controls.tab);
 
         sync_controls_from_state(&context);
         let active_tab = context.borrow().state.active_tab;
@@ -1413,25 +1663,37 @@ impl Win32SettingsWindow {
     }
 
     /// Updates streaming download progress for one profile in the `Models` tab, avoiding redundant
-    /// list-box rebuilds when the displayed integer percentage has not changed.
+    /// list-box rebuilds when the displayed integer percentage has not changed or when updating
+    /// `Silero VAD v6.3` (which renders outside both model lists).
     pub fn update_download_progress(
         &mut self,
         profile_id: &str,
         bytes_downloaded: u64,
         total_bytes: u64,
     ) {
-        let changed = {
+        let (changed, was_installed) = {
             let mut ctx = self.context.borrow_mut();
+            let was_installed = matches!(
+                ctx.state.model_statuses.get(profile_id),
+                Some(ModelInstallStatus::Installed)
+            );
             let changed =
                 ctx.state
                     .set_download_progress(profile_id, bytes_downloaded, total_bytes);
-            if changed {
+            if changed && profile_id != SILERO_VAD_PROFILE_ID && was_installed {
                 ctx.state.reconcile_model_selections();
             }
-            changed
+            (changed, was_installed)
         };
-        if changed {
+        if !changed {
+            return;
+        }
+        if profile_id == SILERO_VAD_PROFILE_ID {
+            refresh_models_selection_ui(&self.context);
+        } else if was_installed {
             refresh_models_list_and_selection(&self.context);
+        } else {
+            refresh_model_lists(&self.context, false, true);
         }
     }
 }
@@ -1490,23 +1752,19 @@ fn create_ui_font_for_dpi(dpi: u32) -> OwnedFont {
     OwnedFont(font)
 }
 
-fn centered_window_origin(width: i32, height: i32) -> (i32, i32) {
-    let Ok(rect) = primary_work_area() else {
+fn centered_window_origin_in_work_area(
+    width: i32,
+    height: i32,
+    work_area: Option<RECT>,
+) -> (i32, i32) {
+    let Some(rect) = work_area.or_else(|| primary_work_area().ok()) else {
         return (120, 80);
     };
     let avail_w = rect.right - rect.left;
     let avail_h = rect.bottom - rect.top;
-    let x = if width >= avail_w {
-        rect.left
-    } else {
-        rect.left + (avail_w - width) / 2
-    };
-    let y = if height >= avail_h {
-        rect.top
-    } else {
-        rect.top + (avail_h - height) / 2
-    };
-    (x, y)
+    let centered_x = rect.left + (avail_w - width) / 2;
+    let centered_y = rect.top + (avail_h - height) / 2;
+    clamp_origin_to_work_area(centered_x, centered_y, width, height, rect)
 }
 
 struct ChildSpec<'a> {
@@ -1566,11 +1824,12 @@ struct ControlFactory {
     hinstance: HINSTANCE,
     font: windows::Win32::Graphics::Gdi::HFONT,
     dpi: u32,
-    placements: Vec<(HWND, [i32; 4])>,
+    placements: Vec<ControlPlacement>,
 }
 
 impl ControlFactory {
-    fn child(
+    #[allow(clippy::too_many_arguments)]
+    fn child_with_role(
         &mut self,
         class: PCWSTR,
         text: &str,
@@ -1578,6 +1837,7 @@ impl ControlFactory {
         ex_style: WINDOW_EX_STYLE,
         logical_bounds: [i32; 4],
         id: isize,
+        role: ControlLayoutRole,
     ) -> Result<HWND, UiError> {
         let child = create_child(
             self.parent,
@@ -1595,18 +1855,53 @@ impl ControlFactory {
                 id,
             },
         )?;
-        self.placements.push((child, logical_bounds));
+        self.placements.push(ControlPlacement {
+            hwnd: child,
+            logical_bounds,
+            role,
+        });
         Ok(child)
     }
 
+    fn child(
+        &mut self,
+        class: PCWSTR,
+        text: &str,
+        style: WINDOW_STYLE,
+        ex_style: WINDOW_EX_STYLE,
+        logical_bounds: [i32; 4],
+        id: isize,
+    ) -> Result<HWND, UiError> {
+        self.child_with_role(
+            class,
+            text,
+            style,
+            ex_style,
+            logical_bounds,
+            id,
+            ControlLayoutRole::Static,
+        )
+    }
+
     fn label(&mut self, text: &str, bounds: [i32; 4], id: isize) -> Result<HWND, UiError> {
-        self.child(
+        self.label_with_role(text, bounds, id, ControlLayoutRole::Static)
+    }
+
+    fn label_with_role(
+        &mut self,
+        text: &str,
+        bounds: [i32; 4],
+        id: isize,
+        role: ControlLayoutRole,
+    ) -> Result<HWND, UiError> {
+        self.child_with_role(
             w!("STATIC"),
             text,
             WINDOW_STYLE(0),
             WINDOW_EX_STYLE(0),
             bounds,
             id,
+            role,
         )
     }
 
@@ -1617,13 +1912,41 @@ impl ControlFactory {
         id: isize,
         style: u32,
     ) -> Result<HWND, UiError> {
-        self.child(
+        self.button_with_role(text, bounds, id, style, ControlLayoutRole::Static)
+    }
+
+    fn button_with_role(
+        &mut self,
+        text: &str,
+        bounds: [i32; 4],
+        id: isize,
+        style: u32,
+        role: ControlLayoutRole,
+    ) -> Result<HWND, UiError> {
+        self.child_with_role(
             w!("BUTTON"),
             text,
             WS_TABSTOP | WINDOW_STYLE(style),
             WINDOW_EX_STYLE(0),
             bounds,
             id,
+            role,
+        )
+    }
+
+    fn push_button(
+        &mut self,
+        text: &str,
+        bounds: [i32; 4],
+        id: isize,
+        role: ControlLayoutRole,
+    ) -> Result<HWND, UiError> {
+        self.button_with_role(
+            text,
+            bounds,
+            id,
+            u32::try_from(BS_PUSHBUTTON).unwrap_or(0),
+            role,
         )
     }
 
@@ -1645,13 +1968,23 @@ impl ControlFactory {
     }
 
     fn progress(&mut self, bounds: [i32; 4], id: isize) -> Result<HWND, UiError> {
-        let bar = self.child(
+        self.progress_with_role(bounds, id, ControlLayoutRole::Static)
+    }
+
+    fn progress_with_role(
+        &mut self,
+        bounds: [i32; 4],
+        id: isize,
+        role: ControlLayoutRole,
+    ) -> Result<HWND, UiError> {
+        let bar = self.child_with_role(
             PROGRESS_CLASSW,
             "",
             WINDOW_STYLE(0),
             WINDOW_EX_STYLE(0),
             bounds,
             id,
+            role,
         )?;
         // SAFETY: `bar` is a valid `PROGRESS_CLASSW` control configured for `0..=100`.
         unsafe {
@@ -1693,13 +2026,14 @@ fn build_settings_controls(
         dpi,
         placements: Vec::new(),
     };
-    let tab = f.child(
+    let tab = f.child_with_role(
         WC_TABCONTROLW,
         "",
         WS_TABSTOP,
         WINDOW_EX_STYLE(0),
-        [16, 12, 712, 628],
+        [16, 12, 712, 528],
         IDC_TAB_CONTROL,
+        ControlLayoutRole::TabFrame,
     )?;
     insert_tab_item(tab, 0, "General");
     insert_tab_item(tab, 1, "Models");
@@ -1709,18 +2043,25 @@ fn build_settings_controls(
     let models = build_models_tab(&mut f, state)?;
     let audio = build_audio_tab(&mut f)?;
 
-    let footer_status = f.label("Settings valid", [18, 658, 504, 24], IDC_FOOTER_STATUS)?;
-    let save_btn = f.button(
+    let footer_status = f.label_with_role(
+        "Settings valid",
+        [18, 556, 512, 22],
+        IDC_FOOTER_STATUS,
+        ControlLayoutRole::FooterStatus,
+    )?;
+    let save_btn = f.button_with_role(
         "Save",
-        [540, 654, 90, 32],
+        [540, 552, 90, 30],
         IDC_SAVE_BTN,
         u32::try_from(BS_DEFPUSHBUTTON).unwrap_or(1),
+        ControlLayoutRole::FooterButton,
     )?;
-    let close_btn = f.button(
+    let close_btn = f.button_with_role(
         "Close",
-        [638, 654, 90, 32],
+        [638, 552, 90, 30],
         IDC_CLOSE_BTN,
         u32::try_from(BS_PUSHBUTTON).unwrap_or(0),
+        ControlLayoutRole::FooterButton,
     )?;
 
     Ok(SettingsControls {
@@ -1784,51 +2125,51 @@ fn build_general_tab(f: &mut ControlFactory) -> Result<GeneralTabHandles, UiErro
 
     let lbl_out = f.label(
         "Transcript Output Folder (plain-text YYYYMMDDHHMM <summary>.txt; zero raw audio saved):",
-        [36, 56, 668, 22],
+        [36, 48, 668, 20],
         0,
     )?;
-    let output_dir_edit = f.edit("", auto_hscroll, [36, 82, 468, 28], IDC_OUTPUT_DIR_EDIT)?;
-    let browse_btn = f.button("Browse...", [514, 82, 86, 28], IDC_BROWSE_BTN, push)?;
-    let open_folder_btn = f.button("Open Folder", [608, 82, 96, 28], IDC_OPEN_FOLDER_BTN, push)?;
+    let output_dir_edit = f.edit("", auto_hscroll, [36, 72, 468, 26], IDC_OUTPUT_DIR_EDIT)?;
+    let browse_btn = f.button("Browse...", [514, 72, 86, 26], IDC_BROWSE_BTN, push)?;
+    let open_folder_btn = f.button("Open Folder", [608, 72, 96, 26], IDC_OPEN_FOLDER_BTN, push)?;
     // Intentionally excluded from `GeneralTabHandles::all` so `switch_visible_tab` never shows an
     // empty pink banner; visibility is controlled exclusively by `refresh_validation_ui`.
-    let error_banner = f.label("", [36, 118, 668, 36], IDC_ERROR_BANNER)?;
+    let error_banner = f.label("", [36, 104, 668, 34], IDC_ERROR_BANNER)?;
     // SAFETY: Start hidden until an actual validation or folder-picker error is present.
     let _ = unsafe { ShowWindow(error_banner, SW_HIDE) };
 
-    let lbl_mode = f.label("Listening Mode", [36, 168, 300, 22], 0)?;
+    let lbl_mode = f.label("Listening Mode", [36, 148, 300, 20], 0)?;
     let mode_auto = f.button(
         "Auto-listen (Voice-activated — CPU Silero VAD, 0 MB idle VRAM)",
-        [36, 196, 640, 24],
+        [36, 172, 640, 22],
         IDC_MODE_AUTO,
         radio | WS_GROUP.0,
     )?;
     let mode_always_on = f.button(
         "Always-on (Keep transcription worker active while listening is enabled)",
-        [36, 226, 640, 24],
+        [36, 198, 640, 22],
         IDC_MODE_ALWAYS_ON,
         radio,
     )?;
 
-    let lbl_startup = f.label("Startup & Resource Management", [36, 274, 400, 22], 0)?;
+    let lbl_startup = f.label("Startup & Resource Management", [36, 238, 400, 20], 0)?;
     let launch_at_signin = f.button(
         "Launch Audex at Windows sign-in (HKCU Run, current user only)",
-        [36, 304, 640, 24],
+        [36, 264, 640, 22],
         IDC_LAUNCH_AT_SIGNIN,
         check,
     )?;
     let lbl_silence = f.label(
         "End session after continuous silence (seconds, 10-300):",
-        [36, 348, 460, 24],
+        [36, 304, 460, 22],
         0,
     )?;
-    let silence_timeout_edit = f.edit("30", 0, [560, 344, 100, 26], IDC_SILENCE_TIMEOUT_EDIT)?;
+    let silence_timeout_edit = f.edit("30", 0, [560, 300, 100, 26], IDC_SILENCE_TIMEOUT_EDIT)?;
     let lbl_idle = f.label(
         "Release worker & VRAM after idle timeout (seconds, 15-600):",
-        [36, 390, 460, 24],
+        [36, 342, 460, 22],
         0,
     )?;
-    let worker_idle_edit = f.edit("60", 0, [560, 386, 100, 26], IDC_WORKER_IDLE_EDIT)?;
+    let worker_idle_edit = f.edit("60", 0, [560, 338, 100, 26], IDC_WORKER_IDLE_EDIT)?;
 
     Ok(GeneralTabHandles {
         all: vec![
@@ -1877,8 +2218,9 @@ fn create_model_listbox(
     f: &mut ControlFactory,
     bounds: [i32; 4],
     id: isize,
+    role: ControlLayoutRole,
 ) -> Result<HWND, UiError> {
-    let list = f.child(
+    let list = f.child_with_role(
         w!("LISTBOX"),
         "",
         WS_TABSTOP
@@ -1889,6 +2231,7 @@ fn create_model_listbox(
         WS_EX_CLIENTEDGE,
         bounds,
         id,
+        role,
     )?;
     let horizontal_extent = scaled_model_list_horizontal_extent(f.dpi);
     // SAFETY: `list` is a valid `LISTBOX`; setting horizontal extent enables scrolling for long rows.
@@ -1903,14 +2246,10 @@ fn create_model_listbox(
     Ok(list)
 }
 
-fn build_models_tab(
-    f: &mut ControlFactory,
-    state: &SettingsFormState,
-) -> Result<ModelsTabHandles, UiError> {
-    let push = u32::try_from(BS_PUSHBUTTON).unwrap_or(0);
+fn build_ep_row(f: &mut ControlFactory) -> Result<(HWND, HWND), UiError> {
     let lbl_ep = f.label(
         "Execution Provider (INT8 runs on CPU; DirectML/CUDA accelerate FP32/FP16):",
-        [36, 52, 460, 22],
+        [36, 48, 460, 20],
         0,
     )?;
     let ep_combo = f.child(
@@ -1918,7 +2257,7 @@ fn build_models_tab(
         "",
         WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(u32::try_from(CBS_DROPDOWNLIST).unwrap_or(3)),
         WINDOW_EX_STYLE(0),
-        [504, 48, 200, 160],
+        [504, 44, 200, 160],
         IDC_EP_COMBO,
     )?;
     for label in ["Auto (DirectML + CPU)", "DirectML", "CUDA (Opt-in)", "CPU"] {
@@ -1933,54 +2272,101 @@ fn build_models_tab(
             );
         }
     }
+    Ok((lbl_ep, ep_combo))
+}
+
+fn build_models_tab(
+    f: &mut ControlFactory,
+    state: &SettingsFormState,
+) -> Result<ModelsTabHandles, UiError> {
+    use ControlLayoutRole::{
+        AvailableList, BelowAvailableList, BetweenLists, InstalledList, ModelsAttributions,
+    };
+
+    let (lbl_ep, ep_combo) = build_ep_row(f)?;
 
     let vad_row = state.vad_row_view();
-    let vad_status = f.label(&vad_row.full_text, [36, 84, 586, 22], IDC_VAD_STATUS)?;
-    let vad_retry_btn = f.button("Retry", [630, 80, 74, 26], IDC_VAD_RETRY, push)?;
+    let vad_status = f.label(&vad_row.full_text, [36, 76, 586, 20], IDC_VAD_STATUS)?;
+    let vad_retry_btn = f.push_button(
+        "Retry",
+        [630, 73, 74, 24],
+        IDC_VAD_RETRY,
+        ControlLayoutRole::Static,
+    )?;
 
     let lbl_installed = f.label(
         "Installed Models (Set Active for ASR \u{00b7} Add-ons are Auto-used):",
-        [36, 114, 668, 20],
+        [36, 103, 668, 18],
         0,
     )?;
-    let installed_model_list =
-        create_model_listbox(f, [36, 136, 668, 124], IDC_INSTALLED_MODEL_LIST)?;
+    let installed_model_list = create_model_listbox(
+        f,
+        [36, 123, 668, INSTALLED_LIST_LOGICAL_HEIGHT],
+        IDC_INSTALLED_MODEL_LIST,
+        InstalledList,
+    )?;
 
-    let set_active_btn = f.button("Set Active", [36, 268, 96, 28], IDC_MODEL_SET_ACTIVE, push)?;
-    let delete_btn = f.button("Delete", [140, 268, 84, 28], IDC_MODEL_DELETE, push)?;
-    let import_btn = f.button(
+    let set_active_btn = f.push_button(
+        "Set Active",
+        [36, 225, 96, 26],
+        IDC_MODEL_SET_ACTIVE,
+        BetweenLists,
+    )?;
+    let delete_btn = f.push_button("Delete", [140, 225, 84, 26], IDC_MODEL_DELETE, BetweenLists)?;
+    let import_btn = f.push_button(
         "Import Offline Folder...",
-        [416, 268, 174, 28],
+        [416, 225, 174, 26],
         IDC_IMPORT_OFFLINE,
-        push,
+        BetweenLists,
     )?;
-    let rebuild_btn = f.button(
+    let rebuild_btn = f.push_button(
         "Rebuild Cache",
-        [598, 268, 106, 28],
+        [598, 225, 106, 26],
         IDC_REBUILD_CACHE,
-        push,
+        BetweenLists,
     )?;
 
-    let lbl_available = f.label(
+    let lbl_available = f.label_with_role(
         "Available Models Catalog (Explicit User Download Only):",
-        [36, 308, 668, 20],
+        [36, 259, 668, 18],
         0,
+        BetweenLists,
     )?;
-    let available_model_list =
-        create_model_listbox(f, [36, 330, 668, 144], IDC_AVAILABLE_MODEL_LIST)?;
+    let available_model_list = create_model_listbox(
+        f,
+        [36, 279, 668, AVAILABLE_LIST_LOGICAL_HEIGHT],
+        IDC_AVAILABLE_MODEL_LIST,
+        AvailableList,
+    )?;
 
-    let download_btn = f.button("Download", [36, 482, 96, 28], IDC_MODEL_DOWNLOAD, push)?;
-    let cancel_btn = f.button("Cancel", [140, 482, 84, 28], IDC_MODEL_CANCEL, push)?;
-    let download_progress = f.progress([236, 486, 468, 20], IDC_DOWNLOAD_PROGRESS)?;
-    let download_status = f.label(
-        IDLE_DOWNLOAD_STATUS,
-        [36, 516, 668, 34],
-        IDC_DOWNLOAD_STATUS,
+    let download_btn = f.push_button(
+        "Download",
+        [36, 403, 96, 26],
+        IDC_MODEL_DOWNLOAD,
+        BelowAvailableList,
     )?;
-    let attributions_label = f.label(
+    let cancel_btn = f.push_button(
+        "Cancel",
+        [140, 403, 84, 26],
+        IDC_MODEL_CANCEL,
+        BelowAvailableList,
+    )?;
+    let download_progress = f.progress_with_role(
+        [236, 407, 468, 18],
+        IDC_DOWNLOAD_PROGRESS,
+        BelowAvailableList,
+    )?;
+    let download_status = f.label_with_role(
+        IDLE_DOWNLOAD_STATUS,
+        [36, 435, 668, 30],
+        IDC_DOWNLOAD_STATUS,
+        BelowAvailableList,
+    )?;
+    let attributions_label = f.label_with_role(
         &format!("License Attributions: {}", state.attributions_summary()),
-        [36, 554, 668, 76],
+        [36, 469, 668, ATTRIBUTIONS_LOGICAL_HEIGHT],
         IDC_ATTRIBUTIONS_LABEL,
+        ModelsAttributions,
     )?;
 
     Ok(ModelsTabHandles {
@@ -2033,42 +2419,42 @@ struct AudioTabHandles {
 
 fn build_audio_tab(f: &mut ControlFactory) -> Result<AudioTabHandles, UiError> {
     let check = u32::try_from(BS_AUTOCHECKBOX).unwrap_or(3);
-    let lbl_capture = f.label("Live Dual-Source WASAPI Capture", [36, 56, 320, 22], 0)?;
+    let lbl_capture = f.label("Live Dual-Source WASAPI Capture", [36, 48, 320, 20], 0)?;
     let recovery_status = f.label(
         "Hot-plug & Sleep/Wake Recovery Active",
-        [380, 56, 324, 22],
+        [380, 48, 324, 20],
         IDC_AUDIO_RECOVERY_STATUS,
     )?;
     let me_label = f.label(
         "Microphone (Me) — -60 dBFS",
-        [36, 90, 668, 22],
+        [36, 78, 668, 20],
         IDC_ME_LEVEL_LABEL,
     )?;
-    let me_bar = f.progress([36, 116, 668, 20], IDC_ME_LEVEL_BAR)?;
+    let me_bar = f.progress([36, 102, 668, 18], IDC_ME_LEVEL_BAR)?;
     let remote_label = f.label(
         "System Playback (Remote) [Loopback] — -60 dBFS",
-        [36, 150, 668, 22],
+        [36, 132, 668, 20],
         IDC_REMOTE_LEVEL_LABEL,
     )?;
-    let remote_bar = f.progress([36, 176, 668, 20], IDC_REMOTE_LEVEL_BAR)?;
+    let remote_bar = f.progress([36, 156, 668, 18], IDC_REMOTE_LEVEL_BAR)?;
 
-    let lbl_remote = f.label("Remote Multi-Speaker Handling", [36, 224, 400, 22], 0)?;
+    let lbl_remote = f.label("Remote Multi-Speaker Handling", [36, 196, 400, 20], 0)?;
     let enable_diarization = f.button(
         "Enable remote speaker diarization (Remote 1 / Remote 2, CPU 0 MB VRAM)",
-        [36, 254, 668, 24],
+        [36, 222, 668, 22],
         IDC_ENABLE_DIARIZATION,
         check,
     )?;
     let enable_overlap = f.button(
         "Enable on-demand 2-speaker overlap separation (Conv-TasNet; degrades to [Overlap])",
-        [36, 286, 668, 24],
+        [36, 250, 668, 22],
         IDC_ENABLE_OVERLAP,
         check,
     )?;
 
     let lbl_overlay = f.label(
         "Floating Subtitle Overlay — Font Size (14-32 pt, HiDPI + CJK fallback):",
-        [36, 344, 540, 22],
+        [36, 298, 540, 20],
         0,
     )?;
     let font_slider = f.child(
@@ -2076,7 +2462,7 @@ fn build_audio_tab(f: &mut ControlFactory) -> Result<AudioTabHandles, UiError> {
         "",
         WS_TABSTOP,
         WINDOW_EX_STYLE(0),
-        [36, 374, 560, 34],
+        [36, 324, 560, 34],
         IDC_FONT_SLIDER,
     )?;
     let font_range = (isize::from(MAX_SUBTITLE_FONT_SIZE.cast_signed()) << 16)
@@ -2090,7 +2476,7 @@ fn build_audio_tab(f: &mut ControlFactory) -> Result<AudioTabHandles, UiError> {
             Some(LPARAM(font_range)),
         );
     }
-    let font_value_label = f.label("18 pt", [612, 380, 90, 24], IDC_FONT_VALUE_LABEL)?;
+    let font_value_label = f.label("18 pt", [612, 330, 90, 22], IDC_FONT_VALUE_LABEL)?;
 
     Ok(AudioTabHandles {
         all: vec![
@@ -2346,9 +2732,11 @@ fn populate_model_listbox(
     empty_placeholder: &str,
 ) {
     // SAFETY: `list` is a valid Win32 `LISTBOX` child control; no `RefCell` borrow is held.
-    // Wrapping bulk updates in `WM_SETREDRAW(0..1)` followed by `RedrawWindow` prevents flicker
-    // and guarantees immediate painting with zero blank regions.
+    // Wrapping bulk updates in `WM_SETREDRAW(0..1)` followed by `RedrawWindow` prevents flicker,
+    // preserves the user's vertical scroll offset (`LB_GETTOPINDEX`/`LB_SETTOPINDEX`), and
+    // guarantees immediate painting with zero blank regions.
     unsafe {
+        let prev_top_index = SendMessageW(list, LB_GETTOPINDEX, None, None).0;
         SendMessageW(list, WM_SETREDRAW, Some(WPARAM(0)), None);
         SendMessageW(list, LB_RESETCONTENT, None, None);
         if lines.is_empty() {
@@ -2372,6 +2760,12 @@ fn populate_model_listbox(
             }
             let sel = selected_index.unwrap_or(usize::MAX);
             SendMessageW(list, LB_SETCURSEL, Some(WPARAM(sel)), None);
+            if let Ok(top) = usize::try_from(prev_top_index)
+                && top > 0
+            {
+                let clamped_top = top.min(lines.len().saturating_sub(1));
+                SendMessageW(list, LB_SETTOPINDEX, Some(WPARAM(clamped_top)), None);
+            }
         }
         SendMessageW(list, WM_SETREDRAW, Some(WPARAM(1)), None);
         let _ = RedrawWindow(
@@ -2383,55 +2777,55 @@ fn populate_model_listbox(
     }
 }
 
-fn refresh_models_list_and_selection(ctx_rc: &Rc<RefCell<SettingsWindowContext>>) {
+fn refresh_model_lists(
+    ctx_rc: &Rc<RefCell<SettingsWindowContext>>,
+    refresh_installed: bool,
+    refresh_available: bool,
+) {
     let snapshot = {
         let Ok(ctx) = ctx_rc.try_borrow() else {
             return;
         };
-        let installed_rows = ctx.state.installed_model_rows();
-        let installed_lines: Vec<String> = installed_rows
-            .iter()
-            .map(CatalogRowView::format_list_line)
-            .collect();
-        let installed_sel = resolve_selection_index(
-            &installed_rows,
-            ctx.state.selected_installed_profile_id.as_deref(),
-        );
-
-        let available_rows = ctx.state.available_model_rows();
-        let available_lines: Vec<String> = available_rows
-            .iter()
-            .map(CatalogRowView::format_list_line)
-            .collect();
-        let available_sel = resolve_selection_index(
-            &available_rows,
-            ctx.state.selected_available_profile_id.as_deref(),
-        );
-
-        (
-            Rc::clone(&ctx.controls),
-            installed_lines,
-            installed_sel,
-            available_lines,
-            available_sel,
-        )
+        let installed = refresh_installed.then(|| {
+            let rows = ctx.state.installed_model_rows();
+            let lines: Vec<String> = rows.iter().map(CatalogRowView::format_list_line).collect();
+            let sel =
+                resolve_selection_index(&rows, ctx.state.selected_installed_profile_id.as_deref());
+            (lines, sel)
+        });
+        let available = refresh_available.then(|| {
+            let rows = ctx.state.available_model_rows();
+            let lines: Vec<String> = rows.iter().map(CatalogRowView::format_list_line).collect();
+            let sel =
+                resolve_selection_index(&rows, ctx.state.selected_available_profile_id.as_deref());
+            (lines, sel)
+        });
+        (Rc::clone(&ctx.controls), installed, available)
     };
 
-    let (controls, installed_lines, installed_sel, available_lines, available_sel) = snapshot;
-    populate_model_listbox(
-        controls.installed_model_list,
-        &installed_lines,
-        installed_sel,
-        EMPTY_INSTALLED_MODELS_PLACEHOLDER,
-    );
-    populate_model_listbox(
-        controls.available_model_list,
-        &available_lines,
-        available_sel,
-        EMPTY_AVAILABLE_MODELS_PLACEHOLDER,
-    );
+    let (controls, installed, available) = snapshot;
+    if let Some((lines, sel)) = installed {
+        populate_model_listbox(
+            controls.installed_model_list,
+            &lines,
+            sel,
+            EMPTY_INSTALLED_MODELS_PLACEHOLDER,
+        );
+    }
+    if let Some((lines, sel)) = available {
+        populate_model_listbox(
+            controls.available_model_list,
+            &lines,
+            sel,
+            EMPTY_AVAILABLE_MODELS_PLACEHOLDER,
+        );
+    }
 
     refresh_models_selection_ui(ctx_rc);
+}
+
+fn refresh_models_list_and_selection(ctx_rc: &Rc<RefCell<SettingsWindowContext>>) {
+    refresh_model_lists(ctx_rc, true, true);
 }
 
 fn set_button_enabled_preserving_focus(ctrl: HWND, enabled: bool, fallback: HWND) {
@@ -2448,12 +2842,10 @@ fn set_button_enabled_preserving_focus(ctrl: HWND, enabled: bool, fallback: HWND
 
 fn refresh_models_selection_ui(ctx_rc: &Rc<RefCell<SettingsWindowContext>>) {
     let snapshot = {
-        let Ok(mut ctx) = ctx_rc.try_borrow_mut() else {
+        let Ok(ctx) = ctx_rc.try_borrow() else {
             return;
         };
-        let view = ctx.state.models_selection_view();
-        ctx.vad_is_error = view.vad_row.is_error;
-        (Rc::clone(&ctx.controls), view)
+        (Rc::clone(&ctx.controls), ctx.state.models_selection_view())
     };
 
     let (controls, view) = snapshot;
@@ -2664,22 +3056,20 @@ fn handle_model_list_selchange(
     // SAFETY: `list` is a valid `LISTBOX`; no `RefCell` borrow held.
     let idx = unsafe { SendMessageW(list, LB_GETCURSEL, None, None) }.0;
     let is_empty = ctx_rc.try_borrow_mut().is_ok_and(|mut ctx| {
-        if is_installed_list {
-            let empty = ctx.state.installed_model_rows().is_empty();
-            if empty {
-                ctx.state.selected_installed_profile_id = None;
-            } else if let Ok(u) = usize::try_from(idx) {
-                ctx.state.select_installed_index(u);
-            }
-            empty
+        let rows = ctx.state.non_vad_model_rows(is_installed_list);
+        let selected_slot = if is_installed_list {
+            &mut ctx.state.selected_installed_profile_id
         } else {
-            let empty = ctx.state.available_model_rows().is_empty();
-            if empty {
-                ctx.state.selected_available_profile_id = None;
-            } else if let Ok(u) = usize::try_from(idx) {
-                ctx.state.select_available_index(u);
+            &mut ctx.state.selected_available_profile_id
+        };
+        if rows.is_empty() {
+            *selected_slot = None;
+            true
+        } else {
+            if let Ok(u) = usize::try_from(idx) {
+                *selected_slot = rows.get(u).map(|row| row.id.to_owned());
             }
-            empty
+            false
         }
     });
     if is_empty {
@@ -2867,23 +3257,38 @@ fn handle_dpi_changed(
         window_dpi(hwnd)
     };
     let nc_dpi = window_dpi(hwnd);
-    let Ok((outer_w, outer_h)) = compute_outer_size_for_client_and_nc_dpi(new_dpi, nc_dpi) else {
+
+    let suggested_ptr = lparam.0 as *const RECT;
+    let suggested_rect = if suggested_ptr.is_null() {
+        None
+    } else {
+        // SAFETY: `WM_DPICHANGED` passes a valid pointer to Windows' suggested `RECT` in `lparam`.
+        Some(unsafe { *suggested_ptr })
+    };
+    let work_area = suggested_rect
+        .as_ref()
+        .and_then(monitor_work_area_for_rect)
+        .or_else(|| monitor_work_area_for_window(hwnd));
+    let Ok((outer_w, outer_h)) =
+        compute_outer_size_for_client_and_nc_dpi_in_work_area(new_dpi, nc_dpi, work_area)
+    else {
         return;
     };
 
-    let suggested_ptr = lparam.0 as *const RECT;
-    let (anchor_x, anchor_y) = if suggested_ptr.is_null() {
+    let (raw_x, raw_y) = if let Some(suggested) = suggested_rect {
+        (suggested.left, suggested.top)
+    } else {
         let mut current = RECT::default();
         // SAFETY: `hwnd` is a valid top-level window handle on this UI thread.
         if unsafe { GetWindowRect(hwnd, &raw mut current) }.is_ok() {
             (current.left, current.top)
         } else {
-            centered_window_origin(outer_w, outer_h)
+            centered_window_origin_in_work_area(outer_w, outer_h, work_area)
         }
-    } else {
-        // SAFETY: `WM_DPICHANGED` passes a valid pointer to Windows' suggested `RECT` in `lparam`.
-        let suggested = unsafe { *suggested_ptr };
-        (suggested.left, suggested.top)
+    };
+    let (anchor_x, anchor_y) = match work_area {
+        Some(wa) => clamp_origin_to_work_area(raw_x, raw_y, outer_w, outer_h, wa),
+        None => (raw_x, raw_y),
     };
 
     let controls = {
@@ -2912,12 +3317,12 @@ fn handle_dpi_changed(
     let new_font = create_ui_font_for_dpi(new_dpi);
     let new_font_handle = new_font.0;
     if !new_font_handle.is_invalid() {
-        for &(child, _) in &controls.placements {
-            // SAFETY: Each `child` is a valid child HWND owned by `hwnd`; `new_font_handle` stays
-            // alive until moved into `ctx.font` immediately after this loop.
+        for placement in &controls.placements {
+            // SAFETY: Each `placement.hwnd` is a valid child HWND owned by `hwnd`;
+            // `new_font_handle` stays alive until moved into `ctx.font` immediately after.
             unsafe {
                 SendMessageW(
-                    child,
+                    placement.hwnd,
                     WM_SETFONT,
                     Some(WPARAM(new_font_handle.0 as usize)),
                     Some(LPARAM(0)),
@@ -2931,47 +3336,16 @@ fn handle_dpi_changed(
 
     // Refresh icons for the new monitor DPI if creation succeeds; send `WM_SETICON` before
     // dropping the previous `OwnedIcon` handles.
-    if let (Ok(raw_big), Ok(raw_small)) = (
-        create_tray_hicon_sized(
-            TrayState::Monitoring,
-            system_icon_size_for_dpi(SM_CXICON, new_dpi, 32),
-        ),
-        create_tray_hicon_sized(
-            TrayState::Monitoring,
-            system_icon_size_for_dpi(SM_CXSMICON, new_dpi, 16),
-        ),
-    ) {
-        let new_big = OwnedIcon::from_raw(raw_big);
-        let new_small = OwnedIcon::from_raw(raw_small);
-        // SAFETY: `hwnd` is valid; new `HICON` handles are kept alive in `ctx` before old icons drop.
-        unsafe {
-            SendMessageW(
-                hwnd,
-                WM_SETICON,
-                Some(WPARAM(ICON_BIG as usize)),
-                Some(LPARAM(new_big.handle().0 as isize)),
-            );
-            SendMessageW(
-                hwnd,
-                WM_SETICON,
-                Some(WPARAM(ICON_SMALL as usize)),
-                Some(LPARAM(new_small.handle().0 as isize)),
-            );
-        }
+    if let Ok((new_big, new_small)) = create_settings_icons_for_dpi(new_dpi) {
+        apply_window_icons(hwnd, &new_big, &new_small);
         if let Ok(mut ctx) = ctx_rc.try_borrow_mut() {
             ctx.icon_big = new_big;
             ctx.icon_small = new_small;
         }
     }
 
-    for &(child, [lx, ly, lw, lh]) in &controls.placements {
-        let sx = scale_logical_px(lx, new_dpi);
-        let sy = scale_logical_px(ly, new_dpi);
-        let sw = scale_logical_px(lw, new_dpi);
-        let sh = scale_logical_px(lh, new_dpi);
-        // SAFETY: `child` is a valid child HWND owned by `hwnd`; no `RefCell` borrow is held.
-        let _ = unsafe { SetWindowPos(child, None, sx, sy, sw, sh, SWP_NOZORDER | SWP_NOACTIVATE) };
-    }
+    let (actual_client_w, actual_client_h) = actual_client_size(hwnd, new_dpi);
+    relayout_controls(&controls, actual_client_w, actual_client_h, new_dpi);
 
     let scaled_extent = scaled_model_list_horizontal_extent(new_dpi);
     // SAFETY: Both handles are valid `LISTBOX` child controls owned by `hwnd`.
@@ -3128,7 +3502,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     ctx.controls.footer_status,
                     ctx.controls.vad_status,
                     ctx.is_valid,
-                    ctx.vad_is_error,
+                    ctx.state.is_vad_error(),
                     ctx.error_bg_brush.0,
                 )
             });
@@ -4090,22 +4464,36 @@ mod tests {
         let controls = Rc::clone(&window.context.borrow().controls);
 
         assert!(
-            controls.placements.iter().any(|&(h, _)| h == controls.tab),
+            controls.placements.iter().any(|p| p.hwnd == controls.tab),
             "tab control must be tracked in placements"
         );
         assert!(
             controls
                 .placements
                 .iter()
-                .any(|&(h, _)| h == controls.save_btn),
+                .any(|p| p.hwnd == controls.save_btn),
             "Save button must be tracked in placements"
         );
         assert!(
             controls
                 .placements
                 .iter()
-                .any(|&(h, _)| h == controls.close_btn),
+                .any(|p| p.hwnd == controls.close_btn),
             "Close button must be tracked in placements"
+        );
+
+        // Verify compact default height fits Windows 11 taskbar work areas at 150% and 200% DPI.
+        let (outer_144_w, outer_144_h) =
+            compute_settings_outer_size(144).expect("compute 144 DPI outer size");
+        assert!(
+            outer_144_w <= 1920 && outer_144_h <= 1008,
+            "144 DPI outer {outer_144_w}x{outer_144_h} must fit inside 1920x1008 work area"
+        );
+        let (outer_192_w, outer_192_h) =
+            compute_settings_outer_size(192).expect("compute 192 DPI outer size");
+        assert!(
+            outer_192_w <= 2560 && outer_192_h <= 1344,
+            "192 DPI outer {outer_192_w}x{outer_192_h} must fit inside 2560x1344 work area"
         );
 
         for dpi in [96_u32, 120, 144, 168, 192] {
@@ -4122,12 +4510,31 @@ mod tests {
                 "outer height {outer_h} must exceed scaled client height {scaled_client_h} at {dpi} DPI"
             );
 
-            let min_margin = scale_logical_px(12, dpi);
-            for &(child, [lx, ly, lw, lh]) in &controls.placements {
-                let sx = scale_logical_px(lx, dpi);
-                let sy = scale_logical_px(ly, dpi);
-                let sw = scale_logical_px(lw, dpi);
-                let sh = scale_logical_px(lh, dpi);
+            let min_margin = scale_logical_px(16, dpi);
+            let tab_rect = controls
+                .placements
+                .iter()
+                .find(|p| p.hwnd == controls.tab)
+                .map(|p| {
+                    layout_control_rect(
+                        p.logical_bounds,
+                        p.role,
+                        scaled_client_w,
+                        scaled_client_h,
+                        dpi,
+                    )
+                })
+                .expect("tab placement");
+            let tab_bottom = tab_rect[1] + tab_rect[3];
+
+            for p in &controls.placements {
+                let [sx, sy, sw, sh] = layout_control_rect(
+                    p.logical_bounds,
+                    p.role,
+                    scaled_client_w,
+                    scaled_client_h,
+                    dpi,
+                );
                 assert!(
                     sx >= 0 && sy >= 0 && sw > 0 && sh > 0,
                     "control bounds must be positive at {dpi} DPI: [{sx}, {sy}, {sw}, {sh}]"
@@ -4136,11 +4543,20 @@ mod tests {
                     sx + sw <= scaled_client_w && sy + sh <= scaled_client_h,
                     "control [{sx}, {sy}, {sw}, {sh}] exceeds scaled client {scaled_client_w}x{scaled_client_h} at {dpi} DPI"
                 );
-                if child == controls.save_btn || child == controls.close_btn {
+                if p.hwnd == controls.save_btn || p.hwnd == controls.close_btn {
                     let bottom_margin = scaled_client_h - (sy + sh);
                     assert!(
                         bottom_margin >= min_margin,
                         "footer button bottom margin {bottom_margin} < {min_margin} at {dpi} DPI"
+                    );
+                    assert!(
+                        sy > tab_bottom,
+                        "footer button top {sy} must sit below tab bottom {tab_bottom} at {dpi} DPI"
+                    );
+                } else if p.hwnd != controls.tab && p.hwnd != controls.footer_status {
+                    assert!(
+                        sy + sh <= tab_bottom,
+                        "tab child [{sx}, {sy}, {sw}, {sh}] overflows tab bottom {tab_bottom} at {dpi} DPI"
                     );
                 }
             }
@@ -4148,9 +4564,98 @@ mod tests {
     }
 
     #[test]
-    fn win32_settings_window_wm_dpichanged_scales_client_and_footer_buttons_without_clipping() {
-        use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+    fn settings_tight_work_area_clamps_and_keeps_footer_buttons_unclipped() {
+        let (event_tx, _event_rx) = crossbeam_channel::bounded::<UiEvent>(8);
+        let window = Win32SettingsWindow::create(&AppConfig::default(), default_docs(), event_tx)
+            .expect("create hidden Win32SettingsWindow");
+        let controls = Rc::clone(&window.context.borrow().controls);
 
+        let (outer_192_w, outer_192_h) =
+            compute_settings_outer_size(192).expect("compute 192 DPI outer size");
+        // Tight work-area clamping (1920x1080 @ 200% / 192 DPI, work area 1920x1008).
+        let tight_wa = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1008,
+        };
+        let (clamped_w, clamped_h) = compute_settings_outer_size_for_work_area(192, Some(tight_wa))
+            .expect("clamped outer size");
+        assert!(
+            clamped_w <= 1920 && clamped_h <= 1008,
+            "clamped outer {clamped_w}x{clamped_h} must fit inside 1920x1008 work area"
+        );
+        assert_eq!(clamped_h, 1008);
+
+        let nc_w = outer_192_w - scale_logical_px(SETTINGS_LOGICAL_CLIENT_WIDTH, 192);
+        let nc_h = outer_192_h - scale_logical_px(SETTINGS_LOGICAL_CLIENT_HEIGHT, 192);
+        let clamped_client_w = clamped_w - nc_w;
+        let clamped_client_h = clamped_h - nc_h;
+        let rect_for = |target: HWND| {
+            controls
+                .placements
+                .iter()
+                .find(|p| p.hwnd == target)
+                .map(|p| {
+                    layout_control_rect(
+                        p.logical_bounds,
+                        p.role,
+                        clamped_client_w,
+                        clamped_client_h,
+                        192,
+                    )
+                })
+                .expect("placement exists")
+        };
+
+        let clamped_tab = rect_for(controls.tab);
+        let clamped_tab_bottom = clamped_tab[1] + clamped_tab[3];
+        let clamped_save = rect_for(controls.save_btn);
+        let clamped_close = rect_for(controls.close_btn);
+        for (name, rect) in [("Save", clamped_save), ("Close", clamped_close)] {
+            assert!(
+                rect[1] > clamped_tab_bottom,
+                "{name} top {} must sit below clamped tab bottom {clamped_tab_bottom}",
+                rect[1]
+            );
+            assert!(
+                rect[1] + rect[3] <= clamped_client_h - scale_logical_px(16, 192),
+                "{name} {rect:?} must keep positive bottom margin inside clamped client {clamped_client_h}"
+            );
+        }
+        assert!(clamped_save[0] + clamped_save[2] < clamped_close[0]);
+        for p in &controls.placements {
+            let [sx, sy, sw, sh] = layout_control_rect(
+                p.logical_bounds,
+                p.role,
+                clamped_client_w,
+                clamped_client_h,
+                192,
+            );
+            assert!(
+                sx >= 0
+                    && sy >= 0
+                    && sw > 0
+                    && sh > 0
+                    && sx + sw <= clamped_client_w
+                    && sy + sh <= clamped_client_h,
+                "clamped control [{sx}, {sy}, {sw}, {sh}] out of {clamped_client_w}x{clamped_client_h}"
+            );
+            if p.hwnd != controls.tab
+                && p.hwnd != controls.footer_status
+                && p.hwnd != controls.save_btn
+                && p.hwnd != controls.close_btn
+            {
+                assert!(
+                    sy + sh <= clamped_tab_bottom,
+                    "clamped tab child [{sx}, {sy}, {sw}, {sh}] overflows clamped tab bottom {clamped_tab_bottom}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn win32_settings_window_wm_dpichanged_scales_client_and_footer_buttons_without_clipping() {
         let (event_tx, _event_rx) = crossbeam_channel::bounded::<UiEvent>(8);
         let window = Win32SettingsWindow::create(&AppConfig::default(), default_docs(), event_tx)
             .expect("create hidden Win32SettingsWindow");
@@ -4159,20 +4664,37 @@ mod tests {
         for dpi in [96_u32, 120, 144, 168, 192] {
             send_dpi_changed(window.hwnd(), dpi);
 
+            let mut win_rect = RECT::default();
+            // SAFETY: `window.hwnd()` is a valid top-level window handle on this UI thread.
+            unsafe { GetWindowRect(window.hwnd(), &raw mut win_rect) }.expect("GetWindowRect");
             let mut client = RECT::default();
             // SAFETY: `window.hwnd()` is a valid top-level window handle on this UI thread.
             unsafe { GetClientRect(window.hwnd(), &raw mut client) }.expect("GetClientRect");
-            let expected_w = scale_logical_px(SETTINGS_LOGICAL_CLIENT_WIDTH, dpi);
-            let expected_h = scale_logical_px(SETTINGS_LOGICAL_CLIENT_HEIGHT, dpi);
+            let ideal_w = scale_logical_px(SETTINGS_LOGICAL_CLIENT_WIDTH, dpi);
+            let ideal_h = scale_logical_px(SETTINGS_LOGICAL_CLIENT_HEIGHT, dpi);
             let client_w = client.right - client.left;
             let client_h = client.bottom - client.top;
-            assert_eq!(
-                (client_w, client_h),
-                (expected_w, expected_h),
-                "client rect must match DPI-scaled logical size at {dpi} DPI"
-            );
+            let outer_w = win_rect.right - win_rect.left;
+            let outer_h = win_rect.bottom - win_rect.top;
+            if let Some(wa) = monitor_work_area_for_window(window.hwnd()) {
+                assert!(
+                    outer_w <= wa.right - wa.left && outer_h <= wa.bottom - wa.top,
+                    "outer {outer_w}x{outer_h} must fit monitor work area {wa:?} at {dpi} DPI"
+                );
+                let (unclamped_w, unclamped_h) =
+                    compute_outer_size_for_client_and_nc_dpi(dpi, window_dpi(window.hwnd()))
+                        .expect("unclamped outer size");
+                if unclamped_w <= wa.right - wa.left && unclamped_h <= wa.bottom - wa.top {
+                    assert_eq!(
+                        (client_w, client_h),
+                        (ideal_w, ideal_h),
+                        "unclamped client rect must match DPI-scaled logical size at {dpi} DPI"
+                    );
+                }
+            }
 
             let min_margin = scale_logical_px(12, dpi);
+            let tab_rect = child_rect_in_parent_client(window.hwnd(), controls.tab);
             let save_rect = child_rect_in_parent_client(window.hwnd(), controls.save_btn);
             let close_rect = child_rect_in_parent_client(window.hwnd(), controls.close_btn);
             for (name, rect) in [("Save", save_rect), ("Close", close_rect)] {
@@ -4182,6 +4704,10 @@ mod tests {
                         && rect.right <= client_w
                         && rect.bottom <= client_h,
                     "{name} button {rect:?} clipped outside {client_w}x{client_h} client at {dpi} DPI"
+                );
+                assert!(
+                    rect.top > tab_rect.bottom,
+                    "{name} button {rect:?} overlaps tab frame {tab_rect:?} at {dpi} DPI"
                 );
                 let bottom_margin = client_h - rect.bottom;
                 assert!(
@@ -4347,5 +4873,108 @@ mod tests {
         }
 
         window.hide();
+    }
+
+    #[test]
+    fn win32_vad_and_available_progress_ticks_preserve_listbox_scroll_position() {
+        use windows::Win32::UI::Controls::PBM_GETPOS;
+
+        let (event_tx, _event_rx) = crossbeam_channel::bounded::<UiEvent>(8);
+        let mut window =
+            Win32SettingsWindow::create(&AppConfig::default(), default_docs(), event_tx)
+                .expect("create hidden Win32SettingsWindow");
+        let controls = Rc::clone(&window.context.borrow().controls);
+
+        // Populate enough items in both lists so scrolling is active (5 installed, 4 available
+        // or 0 installed + 9 available; test with 7 installed + 2 available first, then 9 available).
+        // Put 9 items in Available (default state) so `LB_SETTOPINDEX` can scroll down cleanly.
+        let avail_count = listbox_items(controls.available_model_list).len();
+        assert!(avail_count >= 9);
+
+        // Scroll Available Models Catalog down to a non-zero top index.
+        // SAFETY: `available_model_list` is a valid `LISTBOX` child handle on this UI thread.
+        unsafe {
+            SendMessageW(
+                controls.available_model_list,
+                LB_SETTOPINDEX,
+                Some(WPARAM(3)),
+                None,
+            );
+        }
+        // SAFETY: Query actual top index achieved by the listbox.
+        let avail_top_before =
+            unsafe { SendMessageW(controls.available_model_list, LB_GETTOPINDEX, None, None) }.0;
+        assert!(
+            avail_top_before > 0,
+            "expected Available listbox to scroll to a non-zero top index, got {avail_top_before}"
+        );
+
+        // 1. Progress updates for Silero VAD must update VAD label and progress bar WITHOUT
+        //    rebuilding listboxes or resetting scroll position.
+        window.update_download_progress(SILERO_VAD_PROFILE_ID, 45, 100);
+        let vad_text = get_window_text(controls.vad_status);
+        assert!(
+            vad_text.ends_with("\u{2014} Downloading (45%)"),
+            "expected VAD label to show 45%, got '{vad_text}'"
+        );
+        // SAFETY: `download_progress` is a valid `PROGRESS_CLASSW` child control.
+        let bar_pos = unsafe { SendMessageW(controls.download_progress, PBM_GETPOS, None, None) }.0;
+        assert_eq!(bar_pos, 45);
+        // SAFETY: Query scroll offset after VAD progress tick.
+        let avail_top_after_vad =
+            unsafe { SendMessageW(controls.available_model_list, LB_GETTOPINDEX, None, None) }.0;
+        assert_eq!(
+            avail_top_after_vad, avail_top_before,
+            "VAD progress tick must not reset Available listbox scroll position"
+        );
+
+        // 2. Progress updates for an Available model refresh Available list while preserving
+        //    scroll position via LB_GETTOPINDEX / LB_SETTOPINDEX.
+        let active_asr_id = AppConfig::default().active_model_profile;
+        window.update_download_progress(&active_asr_id, 52, 100);
+        // SAFETY: Query scroll offset after Available model progress tick.
+        let avail_top_after_asr =
+            unsafe { SendMessageW(controls.available_model_list, LB_GETTOPINDEX, None, None) }.0;
+        assert_eq!(
+            avail_top_after_asr, avail_top_before,
+            "Available model progress tick must preserve Available listbox scroll position"
+        );
+
+        // 3. Also verify Installed listbox scroll position is untouched during VAD & Available ticks.
+        let mut statuses = HashMap::new();
+        for spec in default_catalog()
+            .iter()
+            .filter(|s| s.id != SILERO_VAD_PROFILE_ID && s.id != active_asr_id)
+        {
+            statuses.insert(spec.id.to_owned(), ModelInstallStatus::Installed);
+        }
+        window.update_model_statuses(statuses);
+        assert!(listbox_items(controls.installed_model_list).len() >= 8);
+        // SAFETY: Scroll Installed Models listbox to a non-zero top index.
+        unsafe {
+            SendMessageW(
+                controls.installed_model_list,
+                LB_SETTOPINDEX,
+                Some(WPARAM(3)),
+                None,
+            );
+        }
+        // SAFETY: Query top index on Installed Models listbox.
+        let inst_top_before =
+            unsafe { SendMessageW(controls.installed_model_list, LB_GETTOPINDEX, None, None) }.0;
+        assert!(
+            inst_top_before > 0,
+            "expected Installed listbox to scroll to a non-zero top index, got {inst_top_before}"
+        );
+
+        window.update_download_progress(SILERO_VAD_PROFILE_ID, 80, 100);
+        window.update_download_progress(&active_asr_id, 77, 100);
+        // SAFETY: Query top index on Installed Models listbox after VAD and Available ticks.
+        let inst_top_after =
+            unsafe { SendMessageW(controls.installed_model_list, LB_GETTOPINDEX, None, None) }.0;
+        assert_eq!(
+            inst_top_after, inst_top_before,
+            "VAD and Available progress ticks must never reset Installed listbox scroll position"
+        );
     }
 }

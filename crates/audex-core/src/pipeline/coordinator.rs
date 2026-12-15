@@ -525,13 +525,10 @@ where
         &mut self,
         missing_profile_ids: &[&str],
     ) -> Result<PipelineActions, PipelineError> {
-        let reason = format_missing_models_reason(missing_profile_ids);
-        let actions = self.state_machine.start_listening_with_reason(
-            self.config.listening_mode,
-            false,
-            Some(reason.clone()),
-        );
-        self.finish_error_transition(actions, "Models Required", reason)
+        self.report_error(
+            "Models Required",
+            format_missing_models_reason(missing_profile_ids),
+        )
     }
 
     fn finish_error_transition(

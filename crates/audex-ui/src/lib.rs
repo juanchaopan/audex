@@ -45,8 +45,8 @@ pub use settings::{
     AudioLevelsSnapshot, CatalogRowView, DownloadButtonState, ModelInstallStatus,
     ModelsSelectionView, SETTINGS_LOGICAL_CLIENT_HEIGHT, SETTINGS_LOGICAL_CLIENT_WIDTH,
     SettingsFormState, SettingsTab, SettingsValidation, VadRowView, Win32SettingsWindow,
-    compute_settings_outer_size, dbfs_to_meter_percent, open_folder_in_explorer,
-    pick_folder_dialog, progress_percent, scale_logical_px,
+    compute_settings_outer_size, compute_settings_outer_size_for_work_area, dbfs_to_meter_percent,
+    open_folder_in_explorer, pick_folder_dialog, progress_percent, scale_logical_px,
 };
 pub use tray::{
     ALL_TRAY_STATES, Win32TrayHost, create_tray_hicon, create_tray_hicon_sized,
