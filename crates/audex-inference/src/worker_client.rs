@@ -282,6 +282,11 @@ impl ProcessLauncher for OsProcessLauncher {
             Stdio::null()
         };
         let mut cmd = Command::new(&spec.executable);
+        if let Some(parent_dir) = spec.executable.parent()
+            && parent_dir.is_dir()
+        {
+            cmd.current_dir(parent_dir);
+        }
         cmd.args(&spec.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

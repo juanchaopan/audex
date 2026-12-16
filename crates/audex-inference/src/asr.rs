@@ -17,7 +17,7 @@ use audex_core::ports::AudioSource;
 use ort::session::{Session, SessionInputValue};
 use ort::value::{Outlet, TensorElementType, TensorRef, ValueType};
 use serde_json::Value;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::diarization::SpeakerDiarizer;
 use crate::features::{
@@ -921,15 +921,18 @@ fn read_sensevoice_metadata(session: &Session) -> (Vec<f32>, Vec<f32>, FbankConf
 }
 
 #[derive(Debug, Clone)]
+struct WhisperMeta {
+    n_mels: usize,
+    language_token_ids: Vec<i64>,
+    transcribe_token_id: Option<i64>,
+    notimestamps_token_id: Option<i64>,
+    nospeech_token_id: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
 enum Seq2SeqKind {
     Moonshine,
-    Whisper {
-        n_mels: usize,
-        language_token_ids: Vec<i64>,
-        transcribe_token_id: Option<i64>,
-        notimestamps_token_id: Option<i64>,
-        nospeech_token_id: Option<i64>,
-    },
+    Whisper(WhisperMeta),
 }
 
 #[derive(Debug, Clone)]
@@ -948,17 +951,284 @@ struct KvSlotSpec {
     present_out_idx: Option<usize>,
 }
 
+struct Seq2SeqEncoderCtx<'a> {
+    shape: &'a [usize],
+    hidden: &'a [f32],
+    attn_mask: &'a [i64],
+}
+
+struct Seq2SeqDecoder {
+    session: Session,
+    inputs: Vec<Seq2SeqInputSlot>,
+    kv_specs: Vec<KvSlotSpec>,
+}
+
+impl Seq2SeqDecoder {
+    fn from_session(session: Session) -> Self {
+        let output_names: Vec<String> = session
+            .outputs()
+            .iter()
+            .map(|o| o.name().to_owned())
+            .collect();
+
+        let mut inputs = Vec::with_capacity(session.inputs().len());
+        let mut kv_specs = Vec::new();
+
+        for outlet in session.inputs() {
+            let name = outlet.name();
+            if name == "input_ids" {
+                inputs.push(Seq2SeqInputSlot::InputIds(name.to_owned()));
+            } else if name == "encoder_hidden_states" {
+                inputs.push(Seq2SeqInputSlot::EncoderHiddenStates(name.to_owned()));
+            } else if name == "encoder_attention_mask" {
+                inputs.push(Seq2SeqInputSlot::EncoderAttentionMask(name.to_owned()));
+            } else if name == "use_cache_branch" {
+                inputs.push(Seq2SeqInputSlot::UseCacheBranch(name.to_owned()));
+            } else if let Some(suffix) = name.strip_prefix("past_key_values.")
+                && let Some(initial) = TensorState::zeros_for_kv_cache_outlet(outlet)
+            {
+                let present_name = format!("present.{suffix}");
+                let present_out_idx = output_names.iter().position(|n| n == &present_name);
+                let kv_idx = kv_specs.len();
+                kv_specs.push(KvSlotSpec {
+                    initial,
+                    is_decoder_kv: suffix.contains(".decoder."),
+                    present_out_idx,
+                });
+                inputs.push(Seq2SeqInputSlot::PastKv {
+                    name: name.to_owned(),
+                    kv_idx,
+                });
+            }
+        }
+
+        Self {
+            session,
+            inputs,
+            kv_specs,
+        }
+    }
+
+    fn init_kv_cache(&self) -> Vec<TensorState> {
+        self.kv_specs
+            .iter()
+            .map(|spec| spec.initial.clone())
+            .collect()
+    }
+
+    fn run_step<T>(
+        &mut self,
+        enc: &Seq2SeqEncoderCtx<'_>,
+        kv_cache: &mut [TensorState],
+        step_tokens: &[i64],
+        use_cache: bool,
+        on_logits: impl FnOnce(&[f32]) -> T,
+    ) -> Result<Option<T>, InferenceError> {
+        let use_cache_arr = [use_cache];
+        let mut dec_inputs: Vec<(Cow<'_, str>, SessionInputValue<'_>)> =
+            Vec::with_capacity(self.inputs.len());
+
+        for slot in &self.inputs {
+            match slot {
+                Seq2SeqInputSlot::InputIds(name) => {
+                    dec_inputs.push((
+                        Cow::Borrowed(name.as_str()),
+                        TensorRef::from_array_view(([1_usize, step_tokens.len()], step_tokens))
+                            .map_err(session_run_err("seq2seq_input_ids"))?
+                            .into(),
+                    ));
+                }
+                Seq2SeqInputSlot::EncoderHiddenStates(name) => {
+                    dec_inputs.push((
+                        Cow::Borrowed(name.as_str()),
+                        TensorRef::from_array_view((enc.shape, enc.hidden))
+                            .map_err(session_run_err("seq2seq_enc_hidden"))?
+                            .into(),
+                    ));
+                }
+                Seq2SeqInputSlot::EncoderAttentionMask(name) => {
+                    dec_inputs.push((
+                        Cow::Borrowed(name.as_str()),
+                        TensorRef::from_array_view(([1_usize, enc.attn_mask.len()], enc.attn_mask))
+                            .map_err(session_run_err("seq2seq_enc_mask"))?
+                            .into(),
+                    ));
+                }
+                Seq2SeqInputSlot::UseCacheBranch(name) => {
+                    dec_inputs.push((
+                        Cow::Borrowed(name.as_str()),
+                        TensorRef::from_array_view(([1_usize], &use_cache_arr[..]))
+                            .map_err(session_run_err("seq2seq_use_cache"))?
+                            .into(),
+                    ));
+                }
+                Seq2SeqInputSlot::PastKv { name, kv_idx } => {
+                    dec_inputs.push((
+                        Cow::Borrowed(name.as_str()),
+                        kv_cache[*kv_idx].as_input_value()?,
+                    ));
+                }
+            }
+        }
+
+        let outputs = self
+            .session
+            .run(dec_inputs)
+            .map_err(session_run_err("seq2seq_decoder"))?;
+
+        let (logits_shape, logits) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(session_run_err("seq2seq_logits"))?;
+        let vocab = usize::try_from(*logits_shape.last().unwrap_or(&0)).unwrap_or(0);
+        if vocab == 0 || logits.len() < vocab {
+            return Ok(None);
+        }
+        let result = on_logits(&logits[logits.len() - vocab..]);
+
+        for (spec, cached) in self.kv_specs.iter().zip(kv_cache.iter_mut()) {
+            if let Some(out_idx) = spec.present_out_idx
+                && (!use_cache || spec.is_decoder_kv)
+            {
+                cached.update_from_output(&outputs[out_idx])?;
+            }
+        }
+
+        Ok(Some(result))
+    }
+
+    fn greedy_decode_whisper(
+        &mut self,
+        enc: &Seq2SeqEncoderCtx<'_>,
+        kv_cache: &mut [TensorState],
+        prompt_tokens: &[i64],
+        eos_token_id: i64,
+        max_tokens: usize,
+        meta: &WhisperMeta,
+    ) -> Result<Vec<i64>, InferenceError> {
+        // Step 0: feed [<|startoftranscript|>] with use_cache_branch = false to populate
+        // decoder + encoder cross-attention KV caches and evaluate <|nospeech|> / language
+        // logits directly from the borrowed ORT output slice (zero allocation).
+        let Some((suppressed, detected_lang, step0_next)) =
+            self.run_step(enc, kv_cache, prompt_tokens, false, |logits| {
+                let suppressed = should_suppress_whisper_nospeech(logits, meta.nospeech_token_id);
+                if suppressed {
+                    return (true, None, None);
+                }
+                let lang = select_whisper_language_token(logits, &meta.language_token_ids);
+                let has_suffix = lang.is_some()
+                    || meta.transcribe_token_id.is_some()
+                    || meta.notimestamps_token_id.is_some();
+                let next = if has_suffix {
+                    None
+                } else {
+                    argmax_finite_token(logits)
+                };
+                (false, lang, next)
+            })?
+        else {
+            return Ok(Vec::new());
+        };
+        if suppressed {
+            return Ok(Vec::new());
+        }
+
+        let mut suffix_tokens = Vec::with_capacity(3);
+        if let Some(lang_id) = detected_lang {
+            suffix_tokens.push(lang_id);
+        }
+        if let Some(transcribe_id) = meta.transcribe_token_id {
+            suffix_tokens.push(transcribe_id);
+        }
+        if let Some(notimestamps_id) = meta.notimestamps_token_id {
+            suffix_tokens.push(notimestamps_id);
+        }
+
+        // Feed each suffix prompt token sequentially with use_cache_branch = true so causal
+        // attention and decoder KV cache stay exact on decoder_model_merged.onnx.
+        // Non-final suffix steps pass a no-op closure so discarded logits cost zero work.
+        let mut next_token = step0_next;
+        let last_suffix_idx = suffix_tokens.len().saturating_sub(1);
+        for (idx, prompt_token) in suffix_tokens.into_iter().enumerate() {
+            if idx < last_suffix_idx {
+                if self
+                    .run_step(enc, kv_cache, &[prompt_token], true, |_| ())?
+                    .is_none()
+                {
+                    return Ok(Vec::new());
+                }
+            } else {
+                let Some(tok) =
+                    self.run_step(enc, kv_cache, &[prompt_token], true, argmax_finite_token)?
+                else {
+                    return Ok(Vec::new());
+                };
+                next_token = tok;
+            }
+        }
+
+        let mut generated = Vec::new();
+        while let Some(tok) = next_token {
+            if tok == eos_token_id {
+                break;
+            }
+            generated.push(tok);
+            if generated.len() >= max_tokens {
+                break;
+            }
+            let Some(next) = self.run_step(enc, kv_cache, &[tok], true, argmax_finite_token)?
+            else {
+                break;
+            };
+            next_token = next;
+        }
+
+        Ok(generated)
+    }
+
+    fn greedy_decode_moonshine(
+        &mut self,
+        enc: &Seq2SeqEncoderCtx<'_>,
+        kv_cache: &mut [TensorState],
+        prompt_tokens: &[i64],
+        eos_token_id: i64,
+        max_tokens: usize,
+    ) -> Result<Vec<i64>, InferenceError> {
+        let mut generated = Vec::new();
+        let mut prev_token = [0_i64; 1];
+
+        for step in 0..max_tokens {
+            let step_tokens: &[i64] = if step == 0 {
+                prompt_tokens
+            } else {
+                &prev_token
+            };
+            let Some(next_token) =
+                self.run_step(enc, kv_cache, step_tokens, step > 0, |logits| {
+                    i64::try_from(argmax_f32(logits)).unwrap_or(eos_token_id)
+                })?
+            else {
+                break;
+            };
+            if next_token == eos_token_id {
+                break;
+            }
+            generated.push(next_token);
+            prev_token[0] = next_token;
+        }
+
+        Ok(generated)
+    }
+}
+
 struct Seq2SeqModel {
     kind: Seq2SeqKind,
     encoder: Session,
-    decoder: Session,
+    decoder: Seq2SeqDecoder,
     tokenizer: TextTokenizer,
     prompt_tokens: Vec<i64>,
     eos_token_id: i64,
     max_decode_tokens: usize,
     encoder_in_name: String,
-    decoder_inputs: Vec<Seq2SeqInputSlot>,
-    kv_specs: Vec<KvSlotSpec>,
     active_ep: ExecutionProvider,
     fallback_reason: Option<String>,
 }
@@ -1174,47 +1444,6 @@ fn combine_whisper_fp32_fallback_reason(
 }
 
 impl Seq2SeqModel {
-    fn build_decoder_slots(decoder: &Session) -> (Vec<Seq2SeqInputSlot>, Vec<KvSlotSpec>) {
-        let output_names: Vec<String> = decoder
-            .outputs()
-            .iter()
-            .map(|o| o.name().to_owned())
-            .collect();
-
-        let mut decoder_inputs = Vec::with_capacity(decoder.inputs().len());
-        let mut kv_specs = Vec::new();
-
-        for outlet in decoder.inputs() {
-            let name = outlet.name();
-            if name == "input_ids" {
-                decoder_inputs.push(Seq2SeqInputSlot::InputIds(name.to_owned()));
-            } else if name == "encoder_hidden_states" {
-                decoder_inputs.push(Seq2SeqInputSlot::EncoderHiddenStates(name.to_owned()));
-            } else if name == "encoder_attention_mask" {
-                decoder_inputs.push(Seq2SeqInputSlot::EncoderAttentionMask(name.to_owned()));
-            } else if name == "use_cache_branch" {
-                decoder_inputs.push(Seq2SeqInputSlot::UseCacheBranch(name.to_owned()));
-            } else if let Some(suffix) = name.strip_prefix("past_key_values.")
-                && let Some(initial) = TensorState::zeros_for_kv_cache_outlet(outlet)
-            {
-                let present_name = format!("present.{suffix}");
-                let present_out_idx = output_names.iter().position(|n| n == &present_name);
-                let kv_idx = kv_specs.len();
-                kv_specs.push(KvSlotSpec {
-                    initial,
-                    is_decoder_kv: suffix.contains(".decoder."),
-                    present_out_idx,
-                });
-                decoder_inputs.push(Seq2SeqInputSlot::PastKv {
-                    name: name.to_owned(),
-                    kv_idx,
-                });
-            }
-        }
-
-        (decoder_inputs, kv_specs)
-    }
-
     fn load_moonshine(model_dir: &Path, plan: &ResolvedEpPlan) -> Result<Self, InferenceError> {
         let enc_built = build_session(&model_dir.join("encoder_model_int8.onnx"), plan)?;
         let dec_built = build_session(&model_dir.join("decoder_model_merged_int8.onnx"), plan)?;
@@ -1230,20 +1459,18 @@ impl Seq2SeqModel {
             .first()
             .map_or("input_values", Outlet::name)
             .to_owned();
-        let (decoder_inputs, kv_specs) = Self::build_decoder_slots(&dec_built.session);
+        let decoder = Seq2SeqDecoder::from_session(dec_built.session);
         let fallback_reason = enc_built.fallback_reason.or(dec_built.fallback_reason);
 
         Ok(Self {
             kind: Seq2SeqKind::Moonshine,
             encoder: enc_built.session,
-            decoder: dec_built.session,
+            decoder,
             tokenizer,
             prompt_tokens: vec![bos],
             eos_token_id: eos,
             max_decode_tokens: 192,
             encoder_in_name,
-            decoder_inputs,
-            kv_specs,
             active_ep: enc_built.active_ep,
             fallback_reason,
         })
@@ -1261,9 +1488,18 @@ impl Seq2SeqModel {
             ("encoder_model.onnx", "decoder_model_merged.onnx")
         };
 
+        let enc_path = model_dir.join(enc_name);
+        if !enc_path.is_file() {
+            return Err(InferenceError::ModelFileMissing { path: enc_path });
+        }
+        let dec_path = model_dir.join(dec_name);
+        if !dec_path.is_file() {
+            return Err(InferenceError::ModelFileMissing { path: dec_path });
+        }
+
         let (enc_built, dec_built, fallback_reason) = if int8 {
-            let enc_built = build_session(&model_dir.join(enc_name), plan)?;
-            let dec_built = build_session(&model_dir.join(dec_name), plan)?;
+            let enc_built = build_session(&enc_path, plan)?;
+            let dec_built = build_session(&dec_path, plan)?;
             let fallback_reason = enc_built
                 .fallback_reason
                 .clone()
@@ -1272,7 +1508,7 @@ impl Seq2SeqModel {
         } else {
             let fp32_plan = resolve_whisper_fp32_ep_plan_live(requested_ep)?;
             let enc_built = build_session_with_fallback_chain(
-                &model_dir.join(enc_name),
+                &enc_path,
                 &fp32_plan.encoder,
                 fp32_plan.encoder_secondary_ep,
             )?;
@@ -1286,7 +1522,7 @@ impl Seq2SeqModel {
             } else {
                 ResolvedEpPlan::cpu_default("whisper-base-fp32-gpu")
             };
-            let dec_built = build_session(&model_dir.join(dec_name), &dec_plan)?;
+            let dec_built = build_session(&dec_path, &dec_plan)?;
             let fallback_reason = combine_whisper_fp32_fallback_reason(
                 fp32_plan.preflight_notice,
                 fp32_plan.encoder.primary_ep,
@@ -1326,25 +1562,23 @@ impl Seq2SeqModel {
             .first()
             .map_or("input_features", Outlet::name)
             .to_owned();
-        let (decoder_inputs, kv_specs) = Self::build_decoder_slots(&dec_built.session);
+        let decoder = Seq2SeqDecoder::from_session(dec_built.session);
 
         Ok(Self {
-            kind: Seq2SeqKind::Whisper {
+            kind: Seq2SeqKind::Whisper(WhisperMeta {
                 n_mels,
                 language_token_ids,
                 transcribe_token_id,
                 notimestamps_token_id,
                 nospeech_token_id,
-            },
+            }),
             encoder: enc_built.session,
-            decoder: dec_built.session,
+            decoder,
             tokenizer,
             prompt_tokens,
             eos_token_id: eos,
             max_decode_tokens: 224,
             encoder_in_name,
-            decoder_inputs,
-            kv_specs,
             active_ep: enc_built.active_ep,
             fallback_reason,
         })
@@ -1357,12 +1591,12 @@ impl Seq2SeqModel {
 
         let max_tokens = match self.kind {
             Seq2SeqKind::Moonshine => moonshine_max_decode_tokens(audio_16k.len()),
-            Seq2SeqKind::Whisper { .. } => self.max_decode_tokens,
+            Seq2SeqKind::Whisper(_) => self.max_decode_tokens,
         };
         let (enc_shape, enc_hidden) = self.run_encoder(audio_16k)?;
         let generated = self.greedy_decode(&enc_shape, &enc_hidden, max_tokens)?;
         let text = self.tokenizer.decode_ids(&generated);
-        if matches!(self.kind, Seq2SeqKind::Whisper { .. })
+        if matches!(self.kind, Seq2SeqKind::Whisper(_))
             && is_whisper_non_speech_hallucination(&text)
         {
             return Ok(String::new());
@@ -1371,7 +1605,7 @@ impl Seq2SeqModel {
     }
 
     fn run_encoder(&mut self, audio_16k: &[f32]) -> Result<(Vec<usize>, Vec<f32>), InferenceError> {
-        let outputs = match self.kind {
+        let outputs = match &self.kind {
             Seq2SeqKind::Moonshine => {
                 let sanitized: Vec<f32> = audio_16k
                     .iter()
@@ -1384,7 +1618,8 @@ impl Seq2SeqModel {
                     .run(ort::inputs![self.encoder_in_name.as_str() => tensor])
                     .map_err(session_run_err("seq2seq_encoder"))?
             }
-            Seq2SeqKind::Whisper { n_mels, .. } => {
+            Seq2SeqKind::Whisper(meta) => {
+                let n_mels = meta.n_mels;
                 let mel = extract_whisper_log_mel(audio_16k, n_mels);
                 let tensor = TensorRef::from_array_view((
                     [1_usize, n_mels, crate::features::WHISPER_N_FRAMES],
@@ -1407,250 +1642,42 @@ impl Seq2SeqModel {
         Ok((dims, data.to_vec()))
     }
 
-    fn run_decoder_step(
-        &mut self,
-        enc_shape: &[usize],
-        enc_hidden: &[f32],
-        enc_attn_mask: &[i64],
-        kv_cache: &mut [TensorState],
-        step_tokens: &[i64],
-        use_cache: bool,
-    ) -> Result<Vec<f32>, InferenceError> {
-        let use_cache_arr = [use_cache];
-        let mut dec_inputs: Vec<(Cow<'_, str>, SessionInputValue<'_>)> =
-            Vec::with_capacity(self.decoder_inputs.len());
-
-        for slot in &self.decoder_inputs {
-            match slot {
-                Seq2SeqInputSlot::InputIds(name) => {
-                    dec_inputs.push((
-                        Cow::Borrowed(name.as_str()),
-                        TensorRef::from_array_view(([1_usize, step_tokens.len()], step_tokens))
-                            .map_err(session_run_err("seq2seq_input_ids"))?
-                            .into(),
-                    ));
-                }
-                Seq2SeqInputSlot::EncoderHiddenStates(name) => {
-                    dec_inputs.push((
-                        Cow::Borrowed(name.as_str()),
-                        TensorRef::from_array_view((enc_shape, enc_hidden))
-                            .map_err(session_run_err("seq2seq_enc_hidden"))?
-                            .into(),
-                    ));
-                }
-                Seq2SeqInputSlot::EncoderAttentionMask(name) => {
-                    dec_inputs.push((
-                        Cow::Borrowed(name.as_str()),
-                        TensorRef::from_array_view(([1_usize, enc_attn_mask.len()], enc_attn_mask))
-                            .map_err(session_run_err("seq2seq_enc_mask"))?
-                            .into(),
-                    ));
-                }
-                Seq2SeqInputSlot::UseCacheBranch(name) => {
-                    dec_inputs.push((
-                        Cow::Borrowed(name.as_str()),
-                        TensorRef::from_array_view(([1_usize], &use_cache_arr[..]))
-                            .map_err(session_run_err("seq2seq_use_cache"))?
-                            .into(),
-                    ));
-                }
-                Seq2SeqInputSlot::PastKv { name, kv_idx } => {
-                    dec_inputs.push((
-                        Cow::Borrowed(name.as_str()),
-                        kv_cache[*kv_idx].as_input_value()?,
-                    ));
-                }
-            }
-        }
-
-        let outputs = self
-            .decoder
-            .run(dec_inputs)
-            .map_err(session_run_err("seq2seq_decoder"))?;
-
-        let (logits_shape, logits) = outputs[0]
-            .try_extract_tensor::<f32>()
-            .map_err(session_run_err("seq2seq_logits"))?;
-        let vocab = usize::try_from(*logits_shape.last().unwrap_or(&0)).unwrap_or(0);
-        if vocab == 0 || logits.len() < vocab {
-            return Ok(Vec::new());
-        }
-        let last_logits = logits[logits.len() - vocab..].to_vec();
-
-        for (spec, cached) in self.kv_specs.iter().zip(kv_cache.iter_mut()) {
-            if let Some(out_idx) = spec.present_out_idx
-                && (!use_cache || spec.is_decoder_kv)
-            {
-                cached.update_from_output(&outputs[out_idx])?;
-            }
-        }
-
-        Ok(last_logits)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn greedy_decode_whisper(
-        &mut self,
-        enc_shape: &[usize],
-        enc_hidden: &[f32],
-        enc_attn_mask: &[i64],
-        kv_cache: &mut [TensorState],
-        max_tokens: usize,
-        language_token_ids: &[i64],
-        transcribe_token_id: Option<i64>,
-        notimestamps_token_id: Option<i64>,
-        nospeech_token_id: Option<i64>,
-    ) -> Result<Vec<i64>, InferenceError> {
-        if max_tokens == 0 {
-            return Ok(Vec::new());
-        }
-
-        // Step 0: feed [<|startoftranscript|>] with use_cache_branch = false to populate all
-        // decoder + encoder cross-attention KV caches and obtain language / <|nospeech|> logits.
-        let sot_prompt = self.prompt_tokens.clone();
-        let mut last_logits = self.run_decoder_step(
-            enc_shape,
-            enc_hidden,
-            enc_attn_mask,
-            kv_cache,
-            &sot_prompt,
-            false,
-        )?;
-        if last_logits.is_empty()
-            || should_suppress_whisper_nospeech(&last_logits, nospeech_token_id)
-        {
-            return Ok(Vec::new());
-        }
-
-        let detected_lang = select_whisper_language_token(&last_logits, language_token_ids);
-        let mut suffix_tokens = Vec::with_capacity(3);
-        if let Some(lang_id) = detected_lang {
-            suffix_tokens.push(lang_id);
-        }
-        if let Some(transcribe_id) = transcribe_token_id {
-            suffix_tokens.push(transcribe_id);
-        }
-        if let Some(notimestamps_id) = notimestamps_token_id {
-            suffix_tokens.push(notimestamps_id);
-        }
-
-        // Feed each suffix prompt token sequentially with use_cache_branch = true so causal
-        // attention and decoder KV cache stay exact on decoder_model_merged.onnx.
-        for prompt_token in suffix_tokens {
-            last_logits = self.run_decoder_step(
-                enc_shape,
-                enc_hidden,
-                enc_attn_mask,
-                kv_cache,
-                &[prompt_token],
-                true,
-            )?;
-            if last_logits.is_empty() {
-                return Ok(Vec::new());
-            }
-        }
-
-        let mut generated = Vec::new();
-        while let Some(next_token) = argmax_finite_token(&last_logits) {
-            if next_token == self.eos_token_id {
-                break;
-            }
-            generated.push(next_token);
-            if generated.len() >= max_tokens {
-                break;
-            }
-            last_logits = self.run_decoder_step(
-                enc_shape,
-                enc_hidden,
-                enc_attn_mask,
-                kv_cache,
-                &[next_token],
-                true,
-            )?;
-            if last_logits.is_empty() {
-                break;
-            }
-        }
-
-        Ok(generated)
-    }
-
     fn greedy_decode(
         &mut self,
         enc_shape: &[usize],
         enc_hidden: &[f32],
         max_tokens: usize,
     ) -> Result<Vec<i64>, InferenceError> {
-        let mut kv_cache: Vec<TensorState> = self
-            .kv_specs
-            .iter()
-            .map(|spec| spec.initial.clone())
-            .collect();
+        if max_tokens == 0 {
+            return Ok(Vec::new());
+        }
 
+        let mut kv_cache = self.decoder.init_kv_cache();
         let enc_frames = enc_shape.get(1).copied().unwrap_or(1).max(1);
         let enc_attn_mask = vec![1_i64; enc_frames];
-
-        let whisper_cfg = match &self.kind {
-            Seq2SeqKind::Whisper {
-                language_token_ids,
-                transcribe_token_id,
-                notimestamps_token_id,
-                nospeech_token_id,
-                ..
-            } => Some((
-                language_token_ids.clone(),
-                *transcribe_token_id,
-                *notimestamps_token_id,
-                *nospeech_token_id,
-            )),
-            Seq2SeqKind::Moonshine => None,
+        let enc = Seq2SeqEncoderCtx {
+            shape: enc_shape,
+            hidden: enc_hidden,
+            attn_mask: &enc_attn_mask,
         };
 
-        if let Some((
-            language_token_ids,
-            transcribe_token_id,
-            notimestamps_token_id,
-            nospeech_token_id,
-        )) = whisper_cfg
-        {
-            return self.greedy_decode_whisper(
-                enc_shape,
-                enc_hidden,
-                &enc_attn_mask,
+        match &self.kind {
+            Seq2SeqKind::Whisper(meta) => self.decoder.greedy_decode_whisper(
+                &enc,
                 &mut kv_cache,
+                &self.prompt_tokens,
+                self.eos_token_id,
                 max_tokens,
-                &language_token_ids,
-                transcribe_token_id,
-                notimestamps_token_id,
-                nospeech_token_id,
-            );
-        }
-
-        let mut generated = Vec::new();
-        let mut step_tokens = self.prompt_tokens.clone();
-
-        for step in 0..max_tokens {
-            let last_logits = self.run_decoder_step(
-                enc_shape,
-                enc_hidden,
-                &enc_attn_mask,
+                meta,
+            ),
+            Seq2SeqKind::Moonshine => self.decoder.greedy_decode_moonshine(
+                &enc,
                 &mut kv_cache,
-                &step_tokens,
-                step > 0,
-            )?;
-            if last_logits.is_empty() {
-                break;
-            }
-            let next_token = i64::try_from(argmax_f32(&last_logits)).unwrap_or(self.eos_token_id);
-            if next_token == self.eos_token_id {
-                break;
-            }
-            generated.push(next_token);
-            step_tokens.clear();
-            step_tokens.push(next_token);
+                &self.prompt_tokens,
+                self.eos_token_id,
+                max_tokens,
+            ),
         }
-
-        Ok(generated)
     }
 }
 
@@ -2024,6 +2051,7 @@ enum AsrModel {
         streaming: bool,
         empty_streaming: bool,
         empty_chunked: bool,
+        empty_chunked_after_first: bool,
         chunked_decode_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     },
 }
@@ -2132,11 +2160,13 @@ impl AsrModel {
             #[cfg(test)]
             Self::TestStub {
                 empty_chunked,
+                empty_chunked_after_first,
                 chunked_decode_calls,
                 ..
             } => {
-                chunked_decode_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if *empty_chunked {
+                let call_idx =
+                    chunked_decode_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if *empty_chunked || (*empty_chunked_after_first && call_idx > 0) {
                     return Ok(String::new());
                 }
                 let text = if audio_16k.iter().copied().sum::<f32>() >= 0.0 {
@@ -2274,6 +2304,27 @@ impl SourceChannelState {
     }
 }
 
+fn combine_engine_fallback_reason(
+    model_fallback: Option<&str>,
+    diarizer_fallback: Option<&str>,
+) -> Option<String> {
+    let primary = model_fallback.map(str::trim).filter(|s| !s.is_empty());
+    let secondary = diarizer_fallback.map(str::trim).filter(|s| !s.is_empty());
+    match (primary, secondary) {
+        (Some(a), Some(b)) => {
+            warn!(
+                primary_fallback = %a,
+                diarizer_fallback = %b,
+                "both primary ASR model and overlap separator reported fallback; preferring primary ASR notice"
+            );
+            Some(a.to_owned())
+        }
+        (Some(a), None) => Some(a.to_owned()),
+        (None, Some(b)) => Some(b.to_owned()),
+        (None, None) => None,
+    }
+}
+
 /// Multi-profile ONNX Runtime ASR engine handling dual-source (`Mic` and `System`) audio streams,
 /// optional dual-channel speaker diarization (`Speaker 1`, `Speaker 2`, ...), and overlap-gated
 /// `Conv-TasNet`.
@@ -2360,12 +2411,8 @@ impl ProfileAsrEngine {
             _ => None,
         };
 
-        let fallback_reason = match (model.fallback_reason(), diarizer.fallback_reason()) {
-            (Some(a), Some(b)) => Some(format!("{a}; {b}")),
-            (Some(a), None) => Some(a.to_owned()),
-            (None, Some(b)) => Some(b.to_owned()),
-            (None, None) => None,
-        };
+        let fallback_reason =
+            combine_engine_fallback_reason(model.fallback_reason(), diarizer.fallback_reason());
 
         debug!(
             profile_id,
@@ -2551,7 +2598,7 @@ impl ProfileAsrEngine {
         source: AudioSource,
     ) -> Result<Vec<WorkerResponse>, InferenceError> {
         let is_streaming = self.model.is_streaming();
-        let (audio, start_sample, timestamp_ms, streaming_text) = {
+        let (audio, start_sample, timestamp_ms, streaming_text, had_partial) = {
             let model = &mut self.model;
             let ch = match source {
                 AudioSource::Mic => &mut self.mic_channel,
@@ -2562,6 +2609,7 @@ impl ProfileAsrEngine {
                 return Ok(Vec::new());
             }
 
+            let had_partial = !ch.last_partial_text.is_empty();
             let mut final_stream_text = String::new();
             let mut stream_err: Option<InferenceError> = None;
             if is_streaming {
@@ -2581,11 +2629,31 @@ impl ProfileAsrEngine {
             if let Some(err) = stream_err {
                 return Err(err);
             }
-            (audio, start_sample, timestamp_ms, final_stream_text)
+            (
+                audio,
+                start_sample,
+                timestamp_ms,
+                final_stream_text,
+                had_partial,
+            )
+        };
+
+        let clear_partial_if_needed = || {
+            if had_partial {
+                vec![WorkerResponse::Final {
+                    source,
+                    speaker_label: source.default_speaker(),
+                    text: String::new(),
+                    timestamp_ms,
+                    overlap: false,
+                }]
+            } else {
+                Vec::new()
+            }
         };
 
         if is_streaming && streaming_text.trim().is_empty() {
-            return Ok(Vec::new());
+            return Ok(clear_partial_if_needed());
         }
 
         if self.diarizer.is_diarization_active() {
@@ -2611,6 +2679,9 @@ impl ProfileAsrEngine {
                     });
                 }
             }
+            if out.is_empty() {
+                return Ok(clear_partial_if_needed());
+            }
             return Ok(out);
         }
 
@@ -2623,7 +2694,7 @@ impl ProfileAsrEngine {
         };
 
         if text.trim().is_empty() {
-            return Ok(Vec::new());
+            return Ok(clear_partial_if_needed());
         }
 
         let speaker_label = source.default_speaker();
@@ -3217,6 +3288,7 @@ mod tests {
                 streaming,
                 empty_streaming,
                 empty_chunked,
+                empty_chunked_after_first: false,
                 chunked_decode_calls,
             },
             diarizer,
@@ -3854,5 +3926,102 @@ mod tests {
             "empty decode must emit no final: {finals:?}"
         );
         assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn rolling_partial_followed_by_suppressed_final_emits_single_empty_final_to_clear_overlay() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut engine = ProfileAsrEngine {
+            profile_id: "whisper-base-fp32-gpu".to_owned(),
+            model: AsrModel::TestStub {
+                streaming: false,
+                empty_streaming: false,
+                empty_chunked: false,
+                empty_chunked_after_first: true,
+                chunked_decode_calls: Arc::clone(&calls),
+            },
+            diarizer: SpeakerDiarizer::disabled(),
+            mic_channel: SourceChannelState::new(AudioSource::Mic, None),
+            system_channel: SourceChannelState::new(AudioSource::System, None),
+            fallback_reason: None,
+        };
+
+        // First rolling partial emits visible draft text on Mic.
+        let partials = engine
+            .process_audio(&constant_chunk(
+                AudioSource::Mic,
+                100,
+                0.2,
+                CHUNKED_PARTIAL_STRIDE_SAMPLES,
+            ))
+            .expect("rolling partial");
+        assert!(matches!(
+            partials.as_slice(),
+            [WorkerResponse::Partial {
+                source: AudioSource::Mic,
+                speaker_label: SpeakerLabel::Mic,
+                text,
+                timestamp_ms: 100,
+                overlap: false,
+            }] if text == "chunked positive"
+        ));
+
+        // Finalization returns suppressed empty decode -> must emit one empty Final so
+        // SessionCoordinator clears the stale partial from the overlay without saving a file.
+        let finals = engine
+            .process_audio(&constant_chunk(
+                AudioSource::Mic,
+                1_000,
+                0.0,
+                ENDPOINT_SILENCE_SAMPLES,
+            ))
+            .expect("suppressed empty final");
+        assert_eq!(
+            finals,
+            vec![WorkerResponse::Final {
+                source: AudioSource::Mic,
+                speaker_label: SpeakerLabel::Mic,
+                text: String::new(),
+                timestamp_ms: 100,
+                overlap: false,
+            }]
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn combine_engine_fallback_reason_preserves_whisper_hybrid_and_avoids_duplicating_cuda_error() {
+        let whisper_hybrid = "CUDA provider requires missing runtime libraries: cudnn64_9.dll; continuing with DirectML Encoder + CPU Decoder.";
+        let convtasnet_cpu =
+            "CUDA provider requires missing runtime libraries: cudnn64_9.dll; continuing on CPU.";
+        let convtasnet_dml = "CUDA provider requires missing runtime libraries: cudnn64_9.dll; continuing with DirectML.";
+
+        for diarizer_notice in [convtasnet_cpu, convtasnet_dml] {
+            let combined =
+                combine_engine_fallback_reason(Some(whisper_hybrid), Some(diarizer_notice))
+                    .expect("combined notice present");
+            assert_eq!(combined, whisper_hybrid);
+            assert_eq!(
+                combined.matches("cudnn64_9.dll").count(),
+                1,
+                "CUDA error must not be duplicated: {combined}"
+            );
+
+            let (title, body) =
+                audex_core::pipeline::format_concise_gpu_fallback_notification(&combined);
+            assert_eq!(title, "Switched Inference to DirectML");
+            assert!(
+                body.ends_with("Continuing with DirectML encoder + CPU decoder."),
+                "must never misclassify Whisper hybrid DirectML mode as CPU: {body}"
+            );
+            assert_eq!(body.matches("cudnn64_9.dll").count(), 1);
+        }
+
+        // When primary ASR is CPU-only (None) and Conv-TasNet fell back, keep Conv-TasNet's notice.
+        assert_eq!(
+            combine_engine_fallback_reason(None, Some(convtasnet_dml)).as_deref(),
+            Some(convtasnet_dml)
+        );
+        assert_eq!(combine_engine_fallback_reason(None, None), None);
     }
 }

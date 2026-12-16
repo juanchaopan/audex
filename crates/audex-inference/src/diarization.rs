@@ -25,7 +25,10 @@ use ort::value::{Outlet, TensorRef, ValueType};
 use tracing::{debug, info, warn};
 
 use crate::features::{FbankConfig, argmax_f32, extract_kaldi_fbank_flat};
-use crate::runtime::{InferenceError, build_session, resolve_execution_provider, session_run_err};
+use crate::runtime::{
+    InferenceError, build_session, build_session_with_fallback_chain, is_directml_available,
+    resolve_execution_provider, session_run_err,
+};
 
 /// Default cosine-similarity threshold for assigning an embedding to an existing speaker cluster.
 pub const DEFAULT_SPEAKER_SIMILARITY_THRESHOLD: f32 = 0.65;
@@ -468,14 +471,35 @@ pub struct OnnxConvTasNetSeparator {
     fallback_reason: Option<String>,
 }
 
+fn convtasnet_secondary_ep(
+    primary_ep: ExecutionProvider,
+    directml_available: bool,
+) -> Option<ExecutionProvider> {
+    (primary_ep == ExecutionProvider::Cuda && directml_available)
+        .then_some(ExecutionProvider::DirectMl)
+}
+
 impl OnnxConvTasNetSeparator {
     /// Loads `convtasnet_16k.onnx` using the overlap-separation execution provider policy.
+    ///
+    /// When `requested_ep` is `CUDA` and `DirectML` is available, attempts `CUDA -> DirectML -> CPU`
+    /// per `.docs/design/rules.md`.
     pub fn load(
         model_path: &Path,
         requested_ep: ExecutionProvider,
     ) -> Result<Self, InferenceError> {
+        if !model_path.is_file() {
+            return Err(InferenceError::ModelFileMissing {
+                path: model_path.to_path_buf(),
+            });
+        }
         let plan = resolve_execution_provider(OVERLAP_SEPARATION_PROFILE_ID, requested_ep);
-        let built = build_session(model_path, &plan)?;
+        let secondary_ep = if plan.primary_ep == ExecutionProvider::Cuda {
+            convtasnet_secondary_ep(plan.primary_ep, is_directml_available()?)
+        } else {
+            None
+        };
+        let built = build_session_with_fallback_chain(model_path, &plan, secondary_ep)?;
         let input_name = built
             .session
             .inputs()
@@ -1439,5 +1463,29 @@ mod tests {
                 "NoSpeech window on {source} must leave SpeakerClusterer empty"
             );
         }
+    }
+
+    #[test]
+    fn convtasnet_cuda_uses_directml_secondary_fallback_when_available() {
+        assert_eq!(
+            convtasnet_secondary_ep(ExecutionProvider::Cuda, true),
+            Some(ExecutionProvider::DirectMl)
+        );
+        assert_eq!(
+            convtasnet_secondary_ep(ExecutionProvider::Cuda, false),
+            None
+        );
+        assert_eq!(
+            convtasnet_secondary_ep(ExecutionProvider::DirectMl, true),
+            None
+        );
+        assert_eq!(convtasnet_secondary_ep(ExecutionProvider::Cpu, true), None);
+
+        let err = OnnxConvTasNetSeparator::load(
+            Path::new("C:/nonexistent_audex_dir/convtasnet_16k.onnx"),
+            ExecutionProvider::Cuda,
+        )
+        .expect_err("missing Conv-TasNet file must return ModelFileMissing");
+        assert!(matches!(err, InferenceError::ModelFileMissing { .. }));
     }
 }

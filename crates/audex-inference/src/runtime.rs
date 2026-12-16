@@ -23,6 +23,7 @@ use audex_core::catalog::{
     DEFAULT_ASR_PROFILE_ID, ExecutionProvider, OVERLAP_SEPARATION_PROFILE_ID,
     REMOTE_DIARIZATION_PROFILE_ID, SILERO_VAD_PROFILE_ID,
 };
+use audex_core::pipeline::{is_ort_cpp_diagnostic_noise, strip_onnxruntime_error_tags};
 use audex_core::ports::PortError;
 use ort::environment::Environment;
 use ort::ep::directml::PerformancePreference;
@@ -225,6 +226,36 @@ pub struct WhisperFp32EpPlan {
     pub preflight_notice: Option<String>,
 }
 
+impl WhisperFp32EpPlan {
+    fn cuda(directml_available: bool) -> Self {
+        Self {
+            encoder: ResolvedEpPlan::cuda_with_cpu_fallback(WHISPER_FP32_PROFILE_ID),
+            encoder_secondary_ep: directml_available.then_some(ExecutionProvider::DirectMl),
+            decoder: ResolvedEpPlan::cuda_with_cpu_fallback(WHISPER_FP32_PROFILE_ID),
+            preflight_notice: None,
+        }
+    }
+
+    fn hybrid_directml(preflight_notice: Option<String>) -> Self {
+        Self {
+            encoder: ResolvedEpPlan::directml_with_cpu_fallback(WHISPER_FP32_PROFILE_ID),
+            encoder_secondary_ep: None,
+            // Never route Whisper's merged KV-cache decoder to DirectML.
+            decoder: ResolvedEpPlan::cpu_default(WHISPER_FP32_PROFILE_ID),
+            preflight_notice,
+        }
+    }
+
+    fn cpu(preflight_notice: Option<String>) -> Self {
+        Self {
+            encoder: ResolvedEpPlan::cpu_default(WHISPER_FP32_PROFILE_ID),
+            encoder_secondary_ep: None,
+            decoder: ResolvedEpPlan::cpu_default(WHISPER_FP32_PROFILE_ID),
+            preflight_notice,
+        }
+    }
+}
+
 /// Resolves the per-profile ONNX Runtime execution provider and session options per
 /// `.docs/design/rules.md` Section 4.
 pub fn resolve_execution_provider(
@@ -265,75 +296,35 @@ pub fn resolve_whisper_fp32_ep_plan(
     directml_available: bool,
 ) -> WhisperFp32EpPlan {
     match requested {
-        ExecutionProvider::Auto => {
-            if cuda_preflight.is_ok() {
-                WhisperFp32EpPlan {
-                    encoder: ResolvedEpPlan::cuda_with_cpu_fallback(WHISPER_FP32_PROFILE_ID),
-                    encoder_secondary_ep: directml_available.then_some(ExecutionProvider::DirectMl),
-                    decoder: ResolvedEpPlan::cuda_with_cpu_fallback(WHISPER_FP32_PROFILE_ID),
-                    preflight_notice: None,
-                }
-            } else if directml_available {
-                // Silent best-provider selection on default DirectML installs (no spurious toast).
-                WhisperFp32EpPlan {
-                    encoder: ResolvedEpPlan::directml_with_cpu_fallback(WHISPER_FP32_PROFILE_ID),
-                    encoder_secondary_ep: None,
-                    decoder: ResolvedEpPlan::cpu_default(WHISPER_FP32_PROFILE_ID),
-                    preflight_notice: None,
-                }
-            } else {
-                WhisperFp32EpPlan {
-                    encoder: ResolvedEpPlan::cpu_default(WHISPER_FP32_PROFILE_ID),
-                    encoder_secondary_ep: None,
-                    decoder: ResolvedEpPlan::cpu_default(WHISPER_FP32_PROFILE_ID),
-                    preflight_notice: None,
-                }
-            }
-        }
-        ExecutionProvider::DirectMl => WhisperFp32EpPlan {
-            encoder: ResolvedEpPlan::directml_with_cpu_fallback(WHISPER_FP32_PROFILE_ID),
-            encoder_secondary_ep: None,
-            // Never route Whisper's merged KV-cache decoder to DirectML.
-            decoder: ResolvedEpPlan::cpu_default(WHISPER_FP32_PROFILE_ID),
-            preflight_notice: None,
-        },
-        ExecutionProvider::Cuda => match cuda_preflight {
-            Ok(()) => WhisperFp32EpPlan {
-                encoder: ResolvedEpPlan::cuda_with_cpu_fallback(WHISPER_FP32_PROFILE_ID),
-                encoder_secondary_ep: directml_available.then_some(ExecutionProvider::DirectMl),
-                decoder: ResolvedEpPlan::cuda_with_cpu_fallback(WHISPER_FP32_PROFILE_ID),
-                preflight_notice: None,
-            },
+        ExecutionProvider::Auto | ExecutionProvider::Cuda => match cuda_preflight {
+            Ok(()) => WhisperFp32EpPlan::cuda(directml_available),
             Err(reason) => {
-                let clean_reason = sanitize_ort_error_summary(reason);
+                let explicit_cuda = requested == ExecutionProvider::Cuda;
                 if directml_available {
-                    WhisperFp32EpPlan {
-                        encoder: ResolvedEpPlan::directml_with_cpu_fallback(
-                            WHISPER_FP32_PROFILE_ID,
-                        ),
-                        encoder_secondary_ep: None,
-                        decoder: ResolvedEpPlan::cpu_default(WHISPER_FP32_PROFILE_ID),
-                        preflight_notice: Some(format!(
-                            "{clean_reason}; continuing with DirectML Encoder + CPU Decoder."
-                        )),
-                    }
+                    // Silent best-provider selection on Auto; concise notice on explicit CUDA.
+                    let notice = explicit_cuda.then(|| {
+                        let clean = sanitize_ort_error_summary(reason);
+                        format!("{clean}; continuing with DirectML Encoder + CPU Decoder.")
+                    });
+                    WhisperFp32EpPlan::hybrid_directml(notice)
                 } else {
-                    WhisperFp32EpPlan {
-                        encoder: ResolvedEpPlan::cpu_default(WHISPER_FP32_PROFILE_ID),
-                        encoder_secondary_ep: None,
-                        decoder: ResolvedEpPlan::cpu_default(WHISPER_FP32_PROFILE_ID),
-                        preflight_notice: Some(format!("{clean_reason}; continuing on CPU.")),
-                    }
+                    let notice = explicit_cuda.then(|| {
+                        let clean = sanitize_ort_error_summary(reason);
+                        format!("{clean}; continuing on CPU.")
+                    });
+                    WhisperFp32EpPlan::cpu(notice)
                 }
             }
         },
-        ExecutionProvider::Cpu => WhisperFp32EpPlan {
-            encoder: ResolvedEpPlan::cpu_default(WHISPER_FP32_PROFILE_ID),
-            encoder_secondary_ep: None,
-            decoder: ResolvedEpPlan::cpu_default(WHISPER_FP32_PROFILE_ID),
-            preflight_notice: None,
-        },
+        ExecutionProvider::DirectMl => WhisperFp32EpPlan::hybrid_directml(None),
+        ExecutionProvider::Cpu => WhisperFp32EpPlan::cpu(None),
     }
+}
+
+/// Returns whether the `DirectML` execution provider is available in the initialized ONNX Runtime.
+pub(crate) fn is_directml_available() -> Result<bool, InferenceError> {
+    let _rt = ensure_ort_runtime(&[])?;
+    Ok(DirectML::is_available().unwrap_or(false))
 }
 
 /// Resolves the live [`WhisperFp32EpPlan`] using the cached 5-step CUDA pre-flight check and
@@ -385,6 +376,9 @@ fn ensure_ort_runtime(
             searched_summary,
         });
     };
+
+    #[cfg(windows)]
+    harden_dll_search_order();
 
     if let Some(dir) = dll_path.parent() {
         let dml_path = dir.join(DIRECTML_DLL_NAME);
@@ -747,15 +741,43 @@ pub(crate) fn read_pe_imported_dlls(path: &Path) -> Result<Vec<String>, String> 
     Ok(out)
 }
 
-fn strip_verbatim_prefix(path: &Path) -> PathBuf {
-    let raw = path.to_string_lossy();
-    if let Some(unc_tail) = raw.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{unc_tail}"))
-    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
-        PathBuf::from(stripped)
-    } else {
-        path.to_path_buf()
+/// Strips a Windows verbatim local-drive prefix (`\\?\<Drive>:\...`) while leaving UNC
+/// (`\\?\UNC\...`), volume-GUID (`\\?\Volume{...}\...`), and non-verbatim paths untouched.
+fn strip_verbatim_local_drive_prefix(path: &Path) -> PathBuf {
+    let is_verbatim_disk = matches!(
+        path.components().next(),
+        Some(std::path::Component::Prefix(prefix))
+            if matches!(prefix.kind(), std::path::Prefix::VerbatimDisk(_))
+    );
+    if is_verbatim_disk
+        && let Some(raw) = path.to_str()
+        && let Some(stripped) = raw.strip_prefix(r"\\?\")
+        && let [drive, b':', b'\\', ..] = stripped.as_bytes()
+        && drive.is_ascii_alphabetic()
+    {
+        return PathBuf::from(stripped);
     }
+    path.to_path_buf()
+}
+
+#[cfg(windows)]
+fn harden_dll_search_order() {
+    use std::sync::Once;
+    use windows::Win32::System::LibraryLoader::SetDllDirectoryW;
+    use windows::core::w;
+
+    static HARDENED: Once = Once::new();
+    HARDENED.call_once(|| {
+        // SAFETY: `w!("")` is a valid static NUL-terminated UTF-16 empty string; calling
+        // `SetDllDirectoryW("")` removes the Current Working Directory (CWD) from the default
+        // Win32 DLL search order for this process to prevent CWD DLL hijacking.
+        if let Err(err) = unsafe { SetDllDirectoryW(w!("")) } {
+            warn!(
+                error = %err,
+                "SetDllDirectoryW(\"\") failed while removing CWD from DLL search order"
+            );
+        }
+    });
 }
 
 #[cfg(windows)]
@@ -765,8 +787,22 @@ fn probe_cuda_provider_dll(path: &Path) -> Result<(), String> {
     use windows::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     use windows::core::PCWSTR;
 
-    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let abs = strip_verbatim_prefix(&canonical);
+    let canonical = fs::canonicalize(path).map_err(|err| {
+        format!(
+            "Failed to resolve {ORT_PROVIDERS_CUDA_DLL_NAME} path '{}': {err}",
+            path.display()
+        )
+    })?;
+    let abs = strip_verbatim_local_drive_prefix(&canonical);
+    if !abs.is_absolute() {
+        return Err(format!(
+            "Refusing to load {ORT_PROVIDERS_CUDA_DLL_NAME} from non-absolute path '{}'",
+            abs.display()
+        ));
+    }
+
+    harden_dll_search_order();
+
     let wide: Vec<u16> = abs
         .as_os_str()
         .encode_wide()
@@ -774,9 +810,9 @@ fn probe_cuda_provider_dll(path: &Path) -> Result<(), String> {
         .collect();
 
     // SAFETY: `wide` is a NUL-terminated UTF-16 buffer that remains alive for the full
-    // `LoadLibraryExW` call, `hfile` is reserved and passed as `None`, and
-    // `LOAD_WITH_ALTERED_SEARCH_PATH` is valid because `abs` is an absolute filesystem path
-    // with any `\\?\` verbatim prefix stripped.
+    // `LoadLibraryExW` call, `hfile` is reserved and passed as `None`, CWD has been removed from
+    // the Win32 DLL search order via `SetDllDirectoryW("")`, and `LOAD_WITH_ALTERED_SEARCH_PATH`
+    // is valid because `abs` was canonicalized and verified `abs.is_absolute()` above.
     let module =
         unsafe { LoadLibraryExW(PCWSTR(wide.as_ptr()), None, LOAD_WITH_ALTERED_SEARCH_PATH) }
             .map_err(|err| {
@@ -812,58 +848,12 @@ fn probe_cuda_provider_dll(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn strip_ort_error_header(mut text: &str) -> &str {
-    if let Some((_, after_tag)) = text.split_once("[ONNXRuntimeError]") {
-        text = after_tag.trim();
-        // Typical ORT format: ": 1 : FAIL : <message>"
-        for _ in 0..3 {
-            let Some(after_colon) = text.strip_prefix(':') else {
-                break;
-            };
-            let rest = after_colon.trim_start();
-            let Some(next_colon) = rest.find(':') else {
-                text = rest;
-                break;
-            };
-            let seg = rest[..next_colon].trim();
-            let is_code_or_severity =
-                !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-            if is_code_or_severity {
-                text = &rest[next_colon..];
-            } else {
-                text = rest;
-                break;
-            }
-        }
-        if let Some(after_colon) = text.strip_prefix(':') {
-            text = after_colon;
-        }
-    }
-    text.trim()
-}
-
-fn is_cpp_diagnostic_token(token: &str) -> bool {
-    if token == "\"\"" {
-        return true;
-    }
-    let lower = token.to_ascii_lowercase();
-    lower.contains(r"\_work\")
-        || lower.contains("/_work/")
-        || lower.contains("provider_bridge_ort")
-        || lower.contains(r"\onnxruntime\")
-        || lower.contains("/onnxruntime/")
-        || lower.contains("onnxruntime::")
-        || lower.contains(".cc:")
-        || lower.contains(".cpp:")
-        || lower.contains(".hpp:")
-        || lower.contains(".h:")
-}
-
 /// Sanitizes an ONNX Runtime error message into a concise, user-safe English summary, stripping
 /// raw C++ source paths (`E:\_work\...`), `provider_bridge_ort`, and `[ONNXRuntimeError]` frames.
 pub fn sanitize_ort_error_summary(raw: &str) -> String {
     let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut text = strip_ort_error_header(&collapsed);
+    let untagged = strip_onnxruntime_error_tags(&collapsed);
+    let mut text = untagged.as_str();
     if let Some(after_prefix) = text.strip_prefix("Failed to load ONNX model '")
         && let Some((_, after_model)) = after_prefix.split_once("' on ")
         && let Some((_, detail)) = after_model.split_once(": ")
@@ -873,7 +863,7 @@ pub fn sanitize_ort_error_summary(raw: &str) -> String {
 
     let cleaned_tokens: Vec<&str> = text
         .split_whitespace()
-        .filter(|token| !is_cpp_diagnostic_token(token))
+        .filter(|token| !is_ort_cpp_diagnostic_noise(token))
         .collect();
     let cleaned = cleaned_tokens
         .join(" ")
@@ -1732,6 +1722,48 @@ mod tests {
                 r"E:\_work\1\s\onnxruntime\core\session\provider_bridge_ort.cc:1548"
             ),
             "GPU provider unavailable"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn probe_cuda_provider_dll_rejects_nonexistent_and_relative_paths_cleanly() {
+        let missing_abs = probe_cuda_provider_dll(Path::new(
+            r"C:\nonexistent_audex_dir\onnxruntime_providers_cuda.dll",
+        ));
+        assert!(
+            missing_abs.is_err(),
+            "nonexistent absolute path must return Err cleanly"
+        );
+
+        let missing_rel = probe_cuda_provider_dll(Path::new(
+            r"relative_nonexistent\onnxruntime_providers_cuda.dll",
+        ));
+        assert!(
+            missing_rel.is_err(),
+            "relative path must return Err cleanly before LoadLibraryExW"
+        );
+
+        // Local-drive verbatim paths are stripped; UNC and volume-GUID verbatim paths stay intact.
+        assert_eq!(
+            strip_verbatim_local_drive_prefix(Path::new(
+                r"\\?\C:\Program Files\Audex\onnxruntime_providers_cuda.dll"
+            )),
+            PathBuf::from(r"C:\Program Files\Audex\onnxruntime_providers_cuda.dll")
+        );
+        assert_eq!(
+            strip_verbatim_local_drive_prefix(Path::new(
+                r"\\?\UNC\server\share\onnxruntime_providers_cuda.dll"
+            )),
+            PathBuf::from(r"\\?\UNC\server\share\onnxruntime_providers_cuda.dll")
+        );
+        assert_eq!(
+            strip_verbatim_local_drive_prefix(Path::new(
+                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\onnxruntime_providers_cuda.dll"
+            )),
+            PathBuf::from(
+                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\onnxruntime_providers_cuda.dll"
+            )
         );
     }
 }
