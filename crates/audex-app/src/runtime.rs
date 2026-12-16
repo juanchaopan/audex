@@ -508,7 +508,7 @@ where
     }
 
     fn report_worker_fallback(&mut self, reason: &str) {
-        warn!(reason = %reason, "inference worker fell back to CPU");
+        warn!(reason = %reason, "inference worker fell back from requested GPU provider");
         if let Err(err) = self.coordinator.report_worker_fallback(reason) {
             warn!(error = %err, "failed to forward worker fallback notification to tray");
         }
@@ -2429,6 +2429,7 @@ mod tests {
         load_result: std::result::Result<bool, String>,
         load_calls: usize,
         unload_calls: usize,
+        speech_prob: f32,
     }
 
     #[derive(Debug, Clone)]
@@ -2443,12 +2444,17 @@ mod tests {
                     load_result: Ok(true),
                     load_calls: 0,
                     unload_calls: 0,
+                    speech_prob: 0.0,
                 })),
             }
         }
 
         fn set_load_result(&self, result: std::result::Result<bool, String>) {
             self.state.lock().expect("lock fake vad").load_result = result;
+        }
+
+        fn set_speech_probability(&self, prob: f32) {
+            self.state.lock().expect("lock fake vad").speech_prob = prob;
         }
 
         fn load_calls(&self) -> usize {
@@ -2465,7 +2471,7 @@ mod tests {
             &mut self,
             _samples_16k: &[f32],
         ) -> std::result::Result<f32, PortError> {
-            Ok(0.0)
+            Ok(self.state.lock().expect("lock fake vad").speech_prob)
         }
 
         fn reset(&mut self) {}
@@ -2486,12 +2492,18 @@ mod tests {
     #[derive(Debug, Default)]
     struct FakeInferenceBackend {
         running: bool,
+        start_count: usize,
         fallback_notice: Option<String>,
+        fallback_on_each_start: Option<String>,
     }
 
     impl InferenceBackend for FakeInferenceBackend {
         fn ensure_started(&mut self, _config: &AppConfig) -> std::result::Result<(), PortError> {
             self.running = true;
+            self.start_count += 1;
+            if let Some(reason) = &self.fallback_on_each_start {
+                self.fallback_notice = Some(reason.clone());
+            }
             Ok(())
         }
 
@@ -4333,5 +4345,136 @@ mod tests {
                 .contains("transcript and parent folder do not exist")
         );
         assert_eq!(notes[0].action, None);
+    }
+
+    #[test]
+    fn auto_listen_idle_worker_respawn_deduplicates_gpu_fallback_warning_until_model_or_ep_changes()
+    {
+        use audex_core::catalog::ExecutionProvider;
+        use audex_core::pipeline::MAX_GPU_FALLBACK_BODY_CHARS;
+        use audex_core::ports::AudioSource;
+
+        let mut cfg = AppConfig {
+            listening_mode: ListeningMode::VoiceActivated,
+            execution_provider: ExecutionProvider::Cuda,
+            ..AppConfig::default()
+        };
+        cfg.set_active_model_profile("whisper-base-fp32-gpu")
+            .expect("select whisper-base-fp32-gpu");
+
+        let mut harness = TestRuntimeHarness::with_fakes(cfg.clone());
+        harness.install_profile(SILERO_VAD_PROFILE_ID);
+        harness.install_profile("whisper-base-fp32-gpu");
+        harness.install_profile("parakeet-tdt-0.6b-v3-int8");
+        harness.controller.vad_handle.set_speech_probability(0.92);
+        harness
+            .controller
+            .coordinator
+            .inference_mut()
+            .fallback_on_each_start = Some(
+            "CUDA provider requires missing runtime libraries: cudnn64_9.dll; continuing with DirectML Encoder + CPU Decoder."
+                .to_owned(),
+        );
+
+        let startup_cmds = harness.run_startup();
+        assert_eq!(
+            harness.controller.coordinator.state(),
+            &ListeningState::Monitoring
+        );
+        assert!(
+            collect_notifications(&startup_cmds).is_empty(),
+            "startup with ready models must be silent"
+        );
+
+        let speech_frame = |timestamp_ms: u64| DualAudioFrame {
+            source: AudioSource::Mic,
+            samples: vec![0.35_f32; 512],
+            sample_rate_hz: 16_000,
+            rms_dbfs: -15.0,
+            timestamp_ms,
+        };
+
+        // 1. Speech onset #1 spawns worker -> emits one concise DirectML hybrid fallback notice.
+        harness.controller.handle_audio_frame(speech_frame(1_000));
+        let first_cmds = harness.drain_commands();
+        let first_notes = collect_notifications(&first_cmds);
+        assert_eq!(first_notes.len(), 1, "expected 1 warning: {first_notes:?}");
+        assert_eq!(first_notes[0].level, NotificationLevel::Warning);
+        assert_eq!(first_notes[0].title, "Switched Inference to DirectML");
+        assert!(first_notes[0].body.chars().count() <= MAX_GPU_FALLBACK_BODY_CHARS);
+        assert!(first_notes[0].body.contains("cudnn64_9.dll"));
+        assert!(
+            first_notes[0]
+                .body
+                .ends_with("Continuing with DirectML encoder + CPU decoder.")
+        );
+
+        // 2. Silence closes session and idle timeout shuts down worker (0 MB VRAM).
+        let close = harness
+            .controller
+            .coordinator
+            .on_tick(32_000)
+            .expect("silence timeout");
+        let idle = harness
+            .controller
+            .coordinator
+            .on_tick(65_000)
+            .expect("idle timeout");
+        assert!(close.close_session && idle.shutdown_worker);
+        assert!(
+            !harness
+                .controller
+                .coordinator
+                .inference_mut()
+                .is_worker_running()
+        );
+        let _ = harness.drain_commands();
+
+        // 3. Speech onset #2 respawns worker -> fallback notice deduplicates for unchanged (model, EP).
+        harness.controller.handle_audio_frame(speech_frame(70_000));
+        let respawn_cmds = harness.drain_commands();
+        let respawn_notes = collect_notifications(&respawn_cmds);
+        assert_eq!(
+            harness.controller.coordinator.inference_mut().start_count,
+            2
+        );
+        assert!(
+            respawn_notes.is_empty(),
+            "respawn after idle exit must not spam duplicate warnings: {respawn_notes:?}"
+        );
+
+        // 4. Switching execution_provider via SaveConfig resets deduplication and notifies once.
+        harness
+            .controller
+            .coordinator
+            .inference_mut()
+            .fallback_on_each_start = Some("DirectML device unavailable".to_owned());
+        let ep_cmds = harness.send_event(UiEvent::SaveConfig(AppConfig {
+            execution_provider: ExecutionProvider::DirectMl,
+            ..cfg
+        }));
+        let ep_notes = collect_notifications(&ep_cmds);
+        assert_eq!(
+            ep_notes.len(),
+            1,
+            "expected 1 warning after EP switch: {ep_notes:?}"
+        );
+        assert_eq!(ep_notes[0].title, "Switched Inference to CPU");
+        assert!(ep_notes[0].body.contains("DirectML device unavailable"));
+        assert!(ep_notes[0].body.ends_with("Continuing on CPU."));
+
+        // 5. Switching active_model_profile via SetActiveModel resets deduplication again.
+        let model_cmds = harness.send_set_active("parakeet-tdt-0.6b-v3-int8");
+        let model_notes = collect_notifications(&model_cmds);
+        assert_eq!(
+            harness.controller.coordinator.inference_mut().start_count,
+            4
+        );
+        assert_eq!(
+            model_notes.len(),
+            1,
+            "expected 1 warning after model switch: {model_notes:?}"
+        );
+        assert_eq!(model_notes[0].title, "Switched Inference to CPU");
     }
 }
