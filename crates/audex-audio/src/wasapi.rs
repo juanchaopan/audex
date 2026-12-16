@@ -186,7 +186,8 @@ impl AudioTelemetry {
 /// In-band message delivered from WASAPI capture threads and lifecycle hooks to `audex-aec`.
 #[derive(Debug)]
 enum AecWorkerMessage {
-    /// Captured `16 kHz` mono frame tagged with the `aec_reset_epoch` active when read.
+    /// Captured `16 kHz` mono frame tagged with the per-source capture epoch from
+    /// [`CaptureControl::source_epoch`] active when read.
     Frame { epoch: u64, frame: DualAudioFrame },
     /// Explicit in-band reset barrier emitted on device open/switch/loss or OS suspend/wake.
     Reset { epoch: u64 },
@@ -202,6 +203,8 @@ pub(crate) struct CaptureControl {
     mic_wake_recovery: AtomicBool,
     system_wake_recovery: AtomicBool,
     topology_epoch: AtomicU64,
+    mic_epoch: AtomicU64,
+    system_epoch: AtomicU64,
     aec_reset_epoch: AtomicU64,
     dropped_events: AtomicU64,
     start_instant: Instant,
@@ -227,6 +230,8 @@ impl CaptureControl {
             mic_wake_recovery: AtomicBool::new(false),
             system_wake_recovery: AtomicBool::new(false),
             topology_epoch: AtomicU64::new(0),
+            mic_epoch: AtomicU64::new(0),
+            system_epoch: AtomicU64::new(0),
             aec_reset_epoch: AtomicU64::new(0),
             dropped_events: AtomicU64::new(0),
             start_instant,
@@ -285,9 +290,44 @@ impl CaptureControl {
         self.topology_epoch.load(Ordering::Acquire)
     }
 
-    /// Signals the dedicated AEC3 worker to reset its adaptive filter and partial chunk buffers,
-    /// returning the new monotonic reset epoch without ever blocking the caller.
+    /// Returns the monotonic capture epoch for `source` used to detect stale frames.
+    pub(crate) fn source_epoch(&self, source: AudioSource) -> u64 {
+        match source {
+            AudioSource::Mic => self.mic_epoch.load(Ordering::Acquire),
+            AudioSource::System => self.system_epoch.load(Ordering::Acquire),
+        }
+    }
+
+    /// Invalidates pre-reset frames for `source` only and signals the dedicated AEC3 worker to
+    /// reset its adaptive filter and partial chunk buffers, returning the new monotonic AEC reset
+    /// epoch without ever blocking the caller.
+    ///
+    /// Release-Acquire happens-before invariant: incrementing `source`'s epoch (`AcqRel`) before
+    /// `aec_reset_epoch` (`AcqRel`) guarantees that [`handle_aec_message`] (which loads
+    /// `aec_reset_epoch` with `Acquire` before `source_epoch` with `Acquire`) can never observe
+    /// a bumped `aec_reset_epoch` from `source` without also observing its bumped `source_epoch`.
+    pub(crate) fn bump_source_aec_reset_epoch(&self, source: AudioSource) -> u64 {
+        match source {
+            AudioSource::Mic => self.mic_epoch.fetch_add(1, Ordering::AcqRel),
+            AudioSource::System => self.system_epoch.fetch_add(1, Ordering::AcqRel),
+        };
+        self.bump_global_aec_reset_only()
+    }
+
+    /// Invalidates pre-reset frames for both sources and signals the dedicated AEC3 worker to
+    /// reset its adaptive filter and partial chunk buffers, returning the new monotonic AEC reset
+    /// epoch without ever blocking the caller.
+    ///
+    /// Used on global transitions (OS suspend/resume) affecting both streams. Both per-source
+    /// epochs are incremented (`AcqRel`) before `aec_reset_epoch` (`AcqRel`) to uphold the same
+    /// Release-Acquire happens-before invariant with [`handle_aec_message`].
     pub(crate) fn bump_aec_reset_epoch(&self) -> u64 {
+        self.mic_epoch.fetch_add(1, Ordering::AcqRel);
+        self.system_epoch.fetch_add(1, Ordering::AcqRel);
+        self.bump_global_aec_reset_only()
+    }
+
+    fn bump_global_aec_reset_only(&self) -> u64 {
         let new_epoch = self.aec_reset_epoch.fetch_add(1, Ordering::AcqRel) + 1;
         if let Some(tx) = &self.aec_tx {
             let _ = tx.try_send(AecWorkerMessage::Reset { epoch: new_epoch });
@@ -543,7 +583,7 @@ fn run_source_worker<F: EndpointFactory>(
 
         // Reset retry backoff and AEC3 filter state after opening or rebinding an endpoint.
         backoff_ms = config.initial_retry_backoff_ms.max(1);
-        control.bump_aec_reset_epoch();
+        control.bump_source_aec_reset_epoch(source);
         let device_id = endpoint.device_id().to_owned();
         let device_name = endpoint.device_name().to_owned();
         let sample_rate_hz = endpoint.sample_rate_hz();
@@ -606,7 +646,7 @@ fn run_source_worker<F: EndpointFactory>(
 #[allow(clippy::too_many_arguments)]
 fn emit_produced_frames(
     source: AudioSource,
-    aec_epoch: u64,
+    source_epoch: u64,
     produced_frames: &mut Vec<Vec<f32>>,
     now_ms: u64,
     last_emitted_ts_ms: &mut Option<u64>,
@@ -640,7 +680,7 @@ fn emit_produced_frames(
         let _ = send_non_blocking(
             frame_tx,
             AecWorkerMessage::Frame {
-                epoch: aec_epoch,
+                epoch: source_epoch,
                 frame,
             },
             dropped_counter,
@@ -687,10 +727,10 @@ fn pump_endpoint_loop<S: EndpointSession>(
             }
         }
 
-        // Snapshot the AEC reset epoch before reading packets so any frame captured prior to
-        // a concurrent device loss, switch, or OS suspend is tagged with the pre-reset epoch
-        // and dropped cleanly by `audex-aec`.
-        let frame_epoch = control.aec_reset_epoch();
+        // Snapshot this source's capture epoch before reading packets so any frame captured prior
+        // to a concurrent device loss, switch, or OS suspend affecting this source is tagged with
+        // the pre-reset epoch and dropped cleanly by `audex-aec` without dropping sibling frames.
+        let frame_epoch = control.source_epoch(source);
         scratch_mono.clear();
         match endpoint.read_packets(scratch_mono, control)? {
             ReadStatus::Data => {
@@ -781,7 +821,7 @@ fn handle_device_loss(
     telemetry.set_rms_dbfs(source, SILENCE_DBFS);
     telemetry.set_device_name(source, None);
     if !*currently_lost {
-        control.bump_aec_reset_epoch();
+        control.bump_source_aec_reset_epoch(source);
         control.emit_event(AudioDeviceEvent::DeviceLost {
             source,
             reason: reason.to_owned(),
@@ -899,19 +939,21 @@ fn handle_aec_message(
     telemetry: &AudioTelemetry,
     out_frame_tx: &Sender<DualAudioFrame>,
 ) {
-    let current_epoch = control.aec_reset_epoch();
+    // Load `aec_reset_epoch` (`Acquire`) before `source_epoch` (`Acquire`) to pair with
+    // `bump_source_aec_reset_epoch` / `bump_aec_reset_epoch`, which bump per-source epoch(s)
+    // before `aec_reset_epoch`.
+    let current_aec_epoch = control.aec_reset_epoch();
     match message {
         AecWorkerMessage::Reset { epoch } => {
-            apply_aec_reset(epoch.max(current_epoch), last_reset_epoch, processor);
+            apply_aec_reset(epoch.max(current_aec_epoch), last_reset_epoch, processor);
         }
         AecWorkerMessage::Frame { epoch, frame } => {
-            if epoch < *last_reset_epoch || epoch < current_epoch {
-                apply_aec_reset(current_epoch, last_reset_epoch, processor);
+            let current_source_epoch = control.source_epoch(frame.source);
+            if epoch < current_source_epoch {
+                apply_aec_reset(control.aec_reset_epoch(), last_reset_epoch, processor);
                 return;
             }
-            if epoch > *last_reset_epoch {
-                apply_aec_reset(epoch, last_reset_epoch, processor);
-            }
+            apply_aec_reset(current_aec_epoch, last_reset_epoch, processor);
             if let Some(proc) = processor.as_mut() {
                 for processed in proc.process_frame(frame) {
                     emit_processed_frame(processed, telemetry, out_frame_tx);
@@ -2754,5 +2796,246 @@ mod tests {
             post_switch_mic
         );
         assert!(out_rx.try_recv().is_err());
+    }
+
+    struct AecWorkerHarness {
+        raw_tx: Sender<AecWorkerMessage>,
+        raw_rx: Receiver<AecWorkerMessage>,
+        out_tx: Sender<DualAudioFrame>,
+        out_rx: Receiver<DualAudioFrame>,
+        _event_rx: Receiver<AudioDeviceEvent>,
+        control: CaptureControl,
+        telemetry: AudioTelemetry,
+        processor: Option<DualAecProcessor>,
+        last_reset_epoch: u64,
+    }
+
+    impl AecWorkerHarness {
+        fn new() -> Self {
+            let (raw_tx, raw_rx) = bounded::<AecWorkerMessage>(16);
+            let (out_tx, out_rx) = bounded::<DualAudioFrame>(16);
+            let (event_tx, event_rx) = bounded::<AudioDeviceEvent>(8);
+            let control = CaptureControl::with_start_instant_and_aec(
+                event_tx,
+                Instant::now(),
+                Some(raw_tx.clone()),
+            );
+            let last_reset_epoch = control.aec_reset_epoch();
+            Self {
+                raw_tx,
+                raw_rx,
+                out_tx,
+                out_rx,
+                _event_rx: event_rx,
+                control,
+                telemetry: AudioTelemetry::default(),
+                processor: Some(DualAecProcessor::new().expect("construct DualAecProcessor")),
+                last_reset_epoch,
+            }
+        }
+
+        fn send_frame(&self, epoch: u64, frame: DualAudioFrame) {
+            self.raw_tx
+                .try_send(AecWorkerMessage::Frame { epoch, frame })
+                .expect("enqueue test frame");
+        }
+
+        fn drain(&mut self) {
+            drain_aec_test_messages(
+                &self.raw_rx,
+                &self.control,
+                &mut self.last_reset_epoch,
+                &mut self.processor,
+                &self.telemetry,
+                &self.out_tx,
+            );
+        }
+
+        fn clear_output(&self) {
+            while self.out_rx.try_recv().is_ok() {}
+        }
+
+        fn processor(&self) -> &DualAecProcessor {
+            self.processor.as_ref().expect("processor")
+        }
+    }
+
+    #[test]
+    fn aec_worker_preserves_healthy_system_frames_when_mic_device_loss_bumps_aec_epoch() {
+        let mut h = AecWorkerHarness::new();
+        assert_eq!(h.last_reset_epoch, 0);
+
+        let system_burst = make_aec_test_frame(AudioSource::System, 0.4, 0);
+        h.send_frame(0, system_burst.clone());
+
+        let mut mic_lost = false;
+        handle_device_loss(
+            AudioSource::Mic,
+            "no microphone attached",
+            &mut mic_lost,
+            &h.control,
+            &h.telemetry,
+        );
+
+        h.drain();
+
+        assert!(mic_lost, "Mic device loss must mark mic_lost = true");
+        assert_eq!(
+            h.last_reset_epoch, 1,
+            "AEC3 must still reset when Mic device loss occurs"
+        );
+        let emitted = h
+            .out_rx
+            .try_recv()
+            .expect("healthy System burst frame must not be dropped by unrelated Mic device loss");
+        assert_eq!(emitted, system_burst);
+        assert!(
+            emitted.rms_dbfs > -12.0,
+            "expected healthy System burst energy > -12.0 dBFS, got {}",
+            emitted.rms_dbfs
+        );
+        assert!(
+            h.out_rx.try_recv().is_err(),
+            "no extra frames should remain in out_rx"
+        );
+    }
+
+    #[test]
+    fn system_device_loss_drops_stale_system_frames_without_rearming_and_preserves_healthy_mic() {
+        let mut h = AecWorkerHarness::new();
+
+        // Arm AEC3 at epoch 0 so we verify reset clears active state.
+        h.send_frame(0, make_aec_test_frame(AudioSource::System, 0.4, 0));
+        h.send_frame(0, make_aec_test_frame(AudioSource::Mic, 0.2, 0));
+        h.drain();
+        assert!(h.processor().is_aec_active());
+        h.clear_output();
+
+        // Queue a stale pre-loss active System frame and a healthy Mic frame at epoch 0, then
+        // simulate System device loss (bumps system_epoch and aec_reset_epoch, not mic_epoch).
+        h.send_frame(0, make_aec_test_frame(AudioSource::System, 0.45, 32));
+        let healthy_mic = make_aec_test_frame(AudioSource::Mic, 0.25, 32);
+        h.send_frame(0, healthy_mic.clone());
+
+        let mut system_lost = false;
+        handle_device_loss(
+            AudioSource::System,
+            "render device unplugged",
+            &mut system_lost,
+            &h.control,
+            &h.telemetry,
+        );
+        h.drain();
+
+        assert!(system_lost);
+        assert_eq!(h.last_reset_epoch, 1);
+        assert_eq!(h.control.source_epoch(AudioSource::System), 1);
+        assert_eq!(h.control.source_epoch(AudioSource::Mic), 0);
+        assert!(
+            !h.processor().is_aec_active(),
+            "stale pre-loss System frame must be dropped without re-arming AEC3"
+        );
+        assert_eq!(h.processor().buffered_render_samples(), 0);
+        assert_eq!(
+            h.out_rx.try_recv().expect("healthy Mic frame emitted"),
+            healthy_mic,
+            "healthy Mic frame must pass through bit-for-bit in idle bypass after AEC3 reset"
+        );
+        assert!(
+            h.out_rx.try_recv().is_err(),
+            "stale pre-loss System frame must not be emitted"
+        );
+    }
+
+    #[test]
+    fn mic_device_loss_drops_stale_mic_frames_and_preserves_healthy_system_frames() {
+        let mut h = AecWorkerHarness::new();
+
+        // Arm AEC3 at epoch 0 with non-empty internal mic buffer.
+        h.send_frame(0, make_aec_test_frame(AudioSource::System, 0.4, 0));
+        h.send_frame(0, make_aec_test_frame(AudioSource::Mic, 0.2, 0));
+        h.drain();
+        assert!(h.processor().buffered_mic_samples() > 0);
+        h.clear_output();
+
+        // Queue a stale pre-loss Mic frame and a healthy System frame at epoch 0, then simulate
+        // Mic device loss (bumps mic_epoch and aec_reset_epoch, not system_epoch).
+        h.send_frame(0, make_aec_test_frame(AudioSource::Mic, 0.3, 32));
+        let healthy_system = make_aec_test_frame(AudioSource::System, 0.4, 32);
+        h.send_frame(0, healthy_system.clone());
+
+        let mut mic_lost = false;
+        handle_device_loss(
+            AudioSource::Mic,
+            "mic unplugged",
+            &mut mic_lost,
+            &h.control,
+            &h.telemetry,
+        );
+        h.drain();
+
+        assert!(mic_lost);
+        assert_eq!(h.last_reset_epoch, 1);
+        assert_eq!(h.control.source_epoch(AudioSource::Mic), 1);
+        assert_eq!(h.control.source_epoch(AudioSource::System), 0);
+        assert_eq!(
+            h.processor().buffered_mic_samples(),
+            0,
+            "AEC3 must reset and drop stale pre-loss Mic frame without buffering it"
+        );
+        assert_eq!(
+            h.out_rx.try_recv().expect("healthy System frame emitted"),
+            healthy_system,
+            "healthy System frame must be preserved across Mic device loss"
+        );
+        assert!(
+            h.out_rx.try_recv().is_err(),
+            "stale pre-loss Mic frame must not be emitted"
+        );
+    }
+
+    #[test]
+    fn os_suspend_drops_stale_frames_from_both_sources_without_rearming_aec() {
+        let mut h = AecWorkerHarness::new();
+
+        // Queue pre-suspend frames from both sources at epoch 0, then suspend.
+        h.send_frame(0, make_aec_test_frame(AudioSource::System, 0.45, 0));
+        h.send_frame(0, make_aec_test_frame(AudioSource::Mic, 0.25, 0));
+        h.control.notify_power_event(true);
+        h.drain();
+
+        assert_eq!(h.last_reset_epoch, 1);
+        assert_eq!(h.control.source_epoch(AudioSource::Mic), 1);
+        assert_eq!(h.control.source_epoch(AudioSource::System), 1);
+        assert!(
+            !h.processor().is_aec_active(),
+            "stale pre-suspend System frame must not re-arm AEC3"
+        );
+        assert_eq!(h.processor().buffered_mic_samples(), 0);
+        assert_eq!(h.processor().buffered_render_samples(), 0);
+        assert!(
+            h.out_rx.try_recv().is_err(),
+            "stale pre-suspend frames from both Mic and System must be dropped"
+        );
+
+        // OS wake bumps both source epochs again and allows fresh post-wake frames through.
+        h.control.notify_power_event(false);
+        let wake_mic_epoch = h.control.source_epoch(AudioSource::Mic);
+        let wake_sys_epoch = h.control.source_epoch(AudioSource::System);
+        assert_eq!(wake_mic_epoch, 2);
+        assert_eq!(wake_sys_epoch, 2);
+
+        h.send_frame(1, make_aec_test_frame(AudioSource::System, 0.5, 32));
+        let post_wake_mic = make_aec_test_frame(AudioSource::Mic, 0.2, 64);
+        h.send_frame(wake_mic_epoch, post_wake_mic.clone());
+        h.drain();
+
+        assert_eq!(h.last_reset_epoch, 2);
+        assert!(!h.processor().is_aec_active());
+        assert_eq!(
+            h.out_rx.try_recv().expect("post-wake Mic frame emitted"),
+            post_wake_mic
+        );
+        assert!(h.out_rx.try_recv().is_err());
     }
 }
