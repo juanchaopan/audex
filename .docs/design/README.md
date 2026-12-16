@@ -4,13 +4,13 @@ This directory holds the confirmed functional design, data contracts, interfaces
 
 ## Design Documents
 
-- [data.md](data.md) — Persisted `V2` configuration schema (including `subtitle_font_size` `10..=32` pt, default `12` pt), model cache layout, plain-text transcript format, filename rules, and worker IPC frames.
-- [interfaces.md](interfaces.md) — CLI entrypoint flags (Windows GUI subsystem), PE embedded icon/version resources, `Win32TrayHost` 5-state cool-blue/cyan tray palette, clickable `Transcript Saved` notification (`NIN_BALLOONUSERCLICK`), graceful OS shutdown contract, compact bottom-anchored overflow-safe floating subtitle overlay contract, parent-to-worker stdio IPC protocol, `audex-core` port traits, Settings UI HiDPI/repaint & two-list Models contracts, scoped model download / offline import contracts, and MSI interactive installer properties & Windows Installed Apps metadata.
-- [rules.md](rules.md) — Listening state machine, scoped `Silero VAD v6.3` auto-download for `Auto-listen`, per-sentence crash-safe saving, idle VRAM worker release, per-profile EP routing, Zipformer English sentence-casing normalization, two-stage remote diarization and overlap separation, non-overlapping CJK & Unicode extractive filename summarizer, compact bottom-up subtitle overflow eviction, clickable `Transcript Saved` notification concurrency, two-list `Settings -> Models` & immediate `Set Active` rules, graceful shutdown & MSI upgrade clean-close lifecycle, concurrent changes, error handling, permissions, and animations.
+- [data.md](data.md) — Persisted `V2` configuration schema (including `subtitle_font_size` `10..=32` pt, default `12` pt, and `enable_remote_diarization` reused for dual-channel diarization), model cache layout, plain-text transcript format with neutral speaker labels (`Mic`, `System`, `Speaker 1`, `Speaker 2`, …), filename rules, and worker IPC frames.
+- [interfaces.md](interfaces.md) — CLI entrypoint flags (Windows GUI subsystem), PE embedded icon/version resources, `Win32TrayHost` 5-state cool-blue/cyan tray palette, clickable `Transcript Saved` notification (`NIN_BALLOONUSERCLICK`), graceful OS shutdown contract, `audex-audio` WebRTC AEC3 echo-cancellation pipeline, independent per-channel partial tracking, compact bottom-anchored overflow-safe floating subtitle overlay contract, parent-to-worker stdio IPC protocol, `audex-core` neutral-source port traits, Settings UI HiDPI/repaint & two-list Models contracts, scoped model download / offline import contracts, and MSI interactive installer properties & Windows Installed Apps metadata.
+- [rules.md](rules.md) — Listening state machine, scoped `Silero VAD v6.3` auto-download for `Auto-listen`, speaker-to-microphone WebRTC AEC3 echo/bleed suppression with idle-playback bypass, independent dual-channel partial tracking, per-sentence crash-safe saving, idle VRAM worker release, per-profile EP routing, Zipformer English sentence-casing normalization, dual-channel neutral multi-speaker diarization and overlap separation, non-overlapping CJK & Unicode extractive filename summarizer, compact bottom-up subtitle overflow eviction, clickable `Transcript Saved` notification concurrency, two-list `Settings -> Models` & immediate `Set Active` rules, graceful shutdown & MSI upgrade clean-close lifecycle, concurrent changes, error handling, permissions, and animations.
 
 ## Confirmed Screen Prototypes
 
-Prototype sources (`prototypes/*.html`, `prototypes/shared.css`, `prototypes/render.mjs`) are stored on scratch branch **`scratch/19-ui-polish-casing-cjk-tray`** (branched from `scratch/15-msi-wizard-icon-clean-close`).
+Prototype sources (`prototypes/*.html`, `prototypes/shared.css`, `prototypes/render.mjs`) are stored on scratch branch **`scratch/20-echo-bleed-neutral-speakers`** (branched from `scratch/19-ui-polish-casing-cjk-tray`).
 
 | Screen / State | Image | Viewport |
 |---|---|---|
@@ -27,4 +27,4 @@ Prototype sources (`prototypes/*.html`, `prototypes/shared.css`, `prototypes/ren
 | MSI Installer Wizard — Installing Progress | [installer-wizard-progress.png](screens/installer-wizard-progress.png) | 620×460 |
 | MSI Installer Wizard — Completed (`Launch Audex`) | [installer-wizard-complete.png](screens/installer-wizard-complete.png) | 620×460 |
 
-Last changed: #19 (2026-12-15)
+Last changed: #20 (2026-12-15)
