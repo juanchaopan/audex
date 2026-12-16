@@ -33,8 +33,8 @@ use windows_core::PWSTR;
 use crate::aec::DualAecProcessor;
 use crate::resampler::{
     MAX_SUPPORTED_SAMPLE_RATE_HZ, MIN_SUPPORTED_SAMPLE_RATE_HZ, MonoResampler, ResamplerError,
-    SILENCE_DBFS, SampleFormat, TARGET_SAMPLE_RATE_HZ, VAD_FRAME_SAMPLES, compute_rms_dbfs,
-    decode_pcm_to_mono_into,
+    SILENCE_DBFS, SampleFormat, TARGET_SAMPLE_RATE_HZ, VAD_FRAME_DURATION_MS, VAD_FRAME_SAMPLES,
+    compute_rms_dbfs, decode_pcm_to_mono_into,
 };
 
 /// Default bounded capacity of the captured 16 kHz mono frame channel.
@@ -49,9 +49,6 @@ pub const WASAPI_CAPTURE_SHARE_MODE: AUDCLNT_SHAREMODE = AUDCLNT_SHAREMODE_SHARE
 
 /// Shared-mode WASAPI buffer duration in 100-nanosecond units (`100 ms`).
 const WASAPI_BUFFER_DURATION_HNS: i64 = 1_000_000;
-
-/// Duration of one `512`-sample `16 kHz` VAD frame in milliseconds.
-const VAD_FRAME_DURATION_MS: u64 = 32;
 
 /// Duration of zero-packet loopback idleness before resetting the live meter to silence.
 const IDLE_METER_RESET_MS: u64 = 150;
@@ -186,6 +183,15 @@ impl AudioTelemetry {
     }
 }
 
+/// In-band message delivered from WASAPI capture threads and lifecycle hooks to `audex-aec`.
+#[derive(Debug)]
+enum AecWorkerMessage {
+    /// Captured `16 kHz` mono frame tagged with the `aec_reset_epoch` active when read.
+    Frame { epoch: u64, frame: DualAudioFrame },
+    /// Explicit in-band reset barrier emitted on device open/switch/loss or OS suspend/wake.
+    Reset { epoch: u64 },
+}
+
 /// Shared atomic control flags coordinating shutdown, hot-plug rebinds, AEC resets, and sleep/wake.
 #[derive(Debug)]
 pub(crate) struct CaptureControl {
@@ -200,16 +206,18 @@ pub(crate) struct CaptureControl {
     dropped_events: AtomicU64,
     start_instant: Instant,
     event_tx: Sender<AudioDeviceEvent>,
+    aec_tx: Option<Sender<AecWorkerMessage>>,
 }
 
 impl CaptureControl {
     pub(crate) fn new(event_tx: Sender<AudioDeviceEvent>) -> Self {
-        Self::with_start_instant(event_tx, Instant::now())
+        Self::with_start_instant_and_aec(event_tx, Instant::now(), None)
     }
 
-    pub(crate) fn with_start_instant(
+    fn with_start_instant_and_aec(
         event_tx: Sender<AudioDeviceEvent>,
         start_instant: Instant,
+        aec_tx: Option<Sender<AecWorkerMessage>>,
     ) -> Self {
         Self {
             stop: AtomicBool::new(false),
@@ -223,6 +231,7 @@ impl CaptureControl {
             dropped_events: AtomicU64::new(0),
             start_instant,
             event_tx,
+            aec_tx,
         }
     }
 
@@ -276,9 +285,14 @@ impl CaptureControl {
         self.topology_epoch.load(Ordering::Acquire)
     }
 
-    /// Signals the dedicated AEC3 worker to reset its adaptive filter and partial chunk buffers.
-    pub(crate) fn bump_aec_reset_epoch(&self) {
-        self.aec_reset_epoch.fetch_add(1, Ordering::AcqRel);
+    /// Signals the dedicated AEC3 worker to reset its adaptive filter and partial chunk buffers,
+    /// returning the new monotonic reset epoch without ever blocking the caller.
+    pub(crate) fn bump_aec_reset_epoch(&self) -> u64 {
+        let new_epoch = self.aec_reset_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(tx) = &self.aec_tx {
+            let _ = tx.try_send(AecWorkerMessage::Reset { epoch: new_epoch });
+        }
+        new_epoch
     }
 
     /// Returns the monotonic AEC3 reset epoch observed by the `audex-aec` thread.
@@ -467,7 +481,7 @@ fn run_source_worker<F: EndpointFactory>(
     config: DualCaptureConfig,
     control: &Arc<CaptureControl>,
     telemetry: &AudioTelemetry,
-    frame_tx: &Sender<DualAudioFrame>,
+    frame_tx: &Sender<AecWorkerMessage>,
 ) {
     let mut session: Option<F::Session> = None;
     let mut currently_lost = false;
@@ -592,11 +606,12 @@ fn run_source_worker<F: EndpointFactory>(
 #[allow(clippy::too_many_arguments)]
 fn emit_produced_frames(
     source: AudioSource,
+    aec_epoch: u64,
     produced_frames: &mut Vec<Vec<f32>>,
     now_ms: u64,
     last_emitted_ts_ms: &mut Option<u64>,
     telemetry: &AudioTelemetry,
-    frame_tx: &Sender<DualAudioFrame>,
+    frame_tx: &Sender<AecWorkerMessage>,
 ) {
     let count = produced_frames.len();
     if count == 0 {
@@ -622,7 +637,14 @@ fn emit_produced_frames(
             rms_dbfs,
             timestamp_ms,
         };
-        let _ = send_non_blocking(frame_tx, frame, dropped_counter);
+        let _ = send_non_blocking(
+            frame_tx,
+            AecWorkerMessage::Frame {
+                epoch: aec_epoch,
+                frame,
+            },
+            dropped_counter,
+        );
     }
 }
 
@@ -638,7 +660,7 @@ fn pump_endpoint_loop<S: EndpointSession>(
     poll_interval_ms: u64,
     control: &CaptureControl,
     telemetry: &AudioTelemetry,
-    frame_tx: &Sender<DualAudioFrame>,
+    frame_tx: &Sender<AecWorkerMessage>,
     scratch_mono: &mut Vec<f32>,
     produced_frames: &mut Vec<Vec<f32>>,
 ) -> Result<(), EndpointError> {
@@ -665,6 +687,10 @@ fn pump_endpoint_loop<S: EndpointSession>(
             }
         }
 
+        // Snapshot the AEC reset epoch before reading packets so any frame captured prior to
+        // a concurrent device loss, switch, or OS suspend is tagged with the pre-reset epoch
+        // and dropped cleanly by `audex-aec`.
+        let frame_epoch = control.aec_reset_epoch();
         scratch_mono.clear();
         match endpoint.read_packets(scratch_mono, control)? {
             ReadStatus::Data => {
@@ -676,6 +702,7 @@ fn pump_endpoint_loop<S: EndpointSession>(
                 let now_ms = control.elapsed_ms();
                 emit_produced_frames(
                     source,
+                    frame_epoch,
                     produced_frames,
                     now_ms,
                     last_emitted_ts_ms,
@@ -694,6 +721,7 @@ fn pump_endpoint_loop<S: EndpointSession>(
                             let now_ms = control.elapsed_ms();
                             emit_produced_frames(
                                 source,
+                                frame_epoch,
                                 produced_frames,
                                 now_ms,
                                 last_emitted_ts_ms,
@@ -708,6 +736,7 @@ fn pump_endpoint_loop<S: EndpointSession>(
                             let now_ms = control.elapsed_ms();
                             emit_produced_frames(
                                 source,
+                                frame_epoch,
                                 produced_frames,
                                 now_ms,
                                 last_emitted_ts_ms,
@@ -799,13 +828,14 @@ fn sleep_interruptible(
 
 /// Runs the dedicated `!Send` WebRTC AEC3 processing thread (`audex-aec`).
 ///
-/// Consumes raw `16 kHz` mono frames from both WASAPI capture threads, resets AEC3 state whenever
+/// Consumes epoch-tagged `16 kHz` mono frames and in-band reset barriers from WASAPI capture
+/// threads and lifecycle hooks, drops stale pre-reset frames, resets AEC3 state whenever
 /// `CaptureControl::aec_reset_epoch` advances (device switch, loss, recovery, or OS suspend/wake),
 /// updates live post-AEC `Mic` and `System` RMS telemetry, and emits processed frames non-blockingly.
 fn run_aec_worker(
     control: &CaptureControl,
     telemetry: &AudioTelemetry,
-    raw_frame_rx: &Receiver<DualAudioFrame>,
+    raw_frame_rx: &Receiver<AecWorkerMessage>,
     out_frame_tx: &Sender<DualAudioFrame>,
 ) {
     let mut processor = match DualAecProcessor::new() {
@@ -818,42 +848,77 @@ fn run_aec_worker(
             None
         }
     };
-    let mut seen_aec_epoch = control.aec_reset_epoch();
+    let mut last_reset_epoch = control.aec_reset_epoch();
 
     while !control.is_stopped() {
         match raw_frame_rx.recv_timeout(Duration::from_millis(WAKE_POLL_SLICE_MS)) {
-            Ok(raw_frame) => {
-                sync_aec_reset_epoch(control, &mut seen_aec_epoch, processor.as_mut());
-                if let Some(proc) = processor.as_mut() {
-                    for processed in proc.process_frame(raw_frame) {
-                        emit_processed_frame(processed, telemetry, out_frame_tx);
-                    }
-                } else {
-                    emit_processed_frame(raw_frame, telemetry, out_frame_tx);
-                }
+            Ok(message) => {
+                handle_aec_message(
+                    message,
+                    control,
+                    &mut last_reset_epoch,
+                    &mut processor,
+                    telemetry,
+                    out_frame_tx,
+                );
             }
             Err(RecvTimeoutError::Timeout) => {
-                sync_aec_reset_epoch(control, &mut seen_aec_epoch, processor.as_mut());
+                apply_aec_reset(
+                    control.aec_reset_epoch(),
+                    &mut last_reset_epoch,
+                    &mut processor,
+                );
             }
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
 }
 
-fn sync_aec_reset_epoch(
-    control: &CaptureControl,
-    seen_epoch: &mut u64,
-    processor: Option<&mut DualAecProcessor>,
+fn apply_aec_reset(
+    target_epoch: u64,
+    last_reset_epoch: &mut u64,
+    processor: &mut Option<DualAecProcessor>,
 ) {
-    let current_epoch = control.aec_reset_epoch();
-    if current_epoch != *seen_epoch {
-        *seen_epoch = current_epoch;
-        if let Some(proc) = processor {
+    if target_epoch > *last_reset_epoch {
+        *last_reset_epoch = target_epoch;
+        if let Some(proc) = processor.as_mut() {
             debug!(
-                aec_reset_epoch = current_epoch,
+                aec_reset_epoch = target_epoch,
                 "resetting WebRTC AEC3 filter state"
             );
             proc.reset();
+        }
+    }
+}
+
+fn handle_aec_message(
+    message: AecWorkerMessage,
+    control: &CaptureControl,
+    last_reset_epoch: &mut u64,
+    processor: &mut Option<DualAecProcessor>,
+    telemetry: &AudioTelemetry,
+    out_frame_tx: &Sender<DualAudioFrame>,
+) {
+    let current_epoch = control.aec_reset_epoch();
+    match message {
+        AecWorkerMessage::Reset { epoch } => {
+            apply_aec_reset(epoch.max(current_epoch), last_reset_epoch, processor);
+        }
+        AecWorkerMessage::Frame { epoch, frame } => {
+            if epoch < *last_reset_epoch || epoch < current_epoch {
+                apply_aec_reset(current_epoch, last_reset_epoch, processor);
+                return;
+            }
+            if epoch > *last_reset_epoch {
+                apply_aec_reset(epoch, last_reset_epoch, processor);
+            }
+            if let Some(proc) = processor.as_mut() {
+                for processed in proc.process_frame(frame) {
+                    emit_processed_frame(processed, telemetry, out_frame_tx);
+                }
+            } else {
+                emit_processed_frame(frame, telemetry, out_frame_tx);
+            }
         }
     }
 }
@@ -928,10 +993,14 @@ impl DualWasapiCapture {
         FSystem: EndpointFactory,
     {
         let frame_capacity = config.frame_channel_capacity.max(1);
-        let (raw_frame_tx, raw_frame_rx) = bounded(frame_capacity);
+        let (raw_frame_tx, raw_frame_rx) = bounded::<AecWorkerMessage>(frame_capacity);
         let (out_frame_tx, frames_rx) = bounded(frame_capacity);
         let (event_tx, events_rx) = bounded(config.event_channel_capacity.max(1));
-        let control = Arc::new(CaptureControl::with_start_instant(event_tx, start_instant));
+        let control = Arc::new(CaptureControl::with_start_instant_and_aec(
+            event_tx,
+            start_instant,
+            Some(raw_frame_tx.clone()),
+        ));
         let telemetry = Arc::new(AudioTelemetry::default());
 
         let aec_worker = thread::Builder::new()
@@ -2542,5 +2611,148 @@ mod tests {
             drop_start.elapsed() < Duration::from_secs(2),
             "DualWasapiCapture::drop must join all capture + AEC3 threads promptly"
         );
+    }
+
+    fn make_aec_test_frame(source: AudioSource, amplitude: f32, ts_ms: u64) -> DualAudioFrame {
+        let samples = vec![amplitude; VAD_FRAME_SAMPLES];
+        let rms_dbfs = compute_rms_dbfs(&samples);
+        DualAudioFrame {
+            source,
+            samples,
+            sample_rate_hz: TARGET_SAMPLE_RATE_HZ,
+            rms_dbfs,
+            timestamp_ms: ts_ms,
+        }
+    }
+
+    fn drain_aec_test_messages(
+        raw_rx: &Receiver<AecWorkerMessage>,
+        control: &CaptureControl,
+        last_reset_epoch: &mut u64,
+        processor: &mut Option<DualAecProcessor>,
+        telemetry: &AudioTelemetry,
+        out_tx: &Sender<DualAudioFrame>,
+    ) {
+        while let Ok(msg) = raw_rx.try_recv() {
+            handle_aec_message(msg, control, last_reset_epoch, processor, telemetry, out_tx);
+        }
+    }
+
+    #[test]
+    fn aec_worker_drops_stale_pre_loss_and_pre_switch_frames_without_rearming_aec() {
+        let (raw_tx, raw_rx) = bounded::<AecWorkerMessage>(16);
+        let (out_tx, out_rx) = bounded::<DualAudioFrame>(16);
+        let (event_tx, _event_rx) = bounded::<AudioDeviceEvent>(8);
+        let control = CaptureControl::with_start_instant_and_aec(
+            event_tx,
+            Instant::now(),
+            Some(raw_tx.clone()),
+        );
+        let telemetry = AudioTelemetry::default();
+        let mut processor = Some(DualAecProcessor::new().expect("construct DualAecProcessor"));
+        let mut last_reset_epoch = control.aec_reset_epoch();
+        assert_eq!(last_reset_epoch, 0);
+
+        // 1. Pre-loss active System frame queued with epoch = 0, then System device loss bumps
+        //    aec_reset_epoch to 1 (enqueueing Reset { epoch: 1 }), followed by Mic with epoch = 1.
+        raw_tx
+            .try_send(AecWorkerMessage::Frame {
+                epoch: 0,
+                frame: make_aec_test_frame(AudioSource::System, 0.4, 0),
+            })
+            .expect("enqueue pre-loss System frame");
+        assert_eq!(control.bump_aec_reset_epoch(), 1);
+        let post_loss_mic = make_aec_test_frame(AudioSource::Mic, 0.25, 32);
+        raw_tx
+            .try_send(AecWorkerMessage::Frame {
+                epoch: 1,
+                frame: post_loss_mic.clone(),
+            })
+            .expect("enqueue post-loss Mic frame");
+        drain_aec_test_messages(
+            &raw_rx,
+            &control,
+            &mut last_reset_epoch,
+            &mut processor,
+            &telemetry,
+            &out_tx,
+        );
+
+        assert_eq!(last_reset_epoch, 1);
+        assert!(
+            !processor.as_ref().expect("processor").is_aec_active(),
+            "stale pre-loss System frame must be dropped and must NOT re-arm AEC3"
+        );
+        assert_eq!(
+            out_rx.try_recv().expect("post-loss Mic frame emitted"),
+            post_loss_mic,
+            "post-loss Mic frame must pass through bit-for-bit in idle bypass"
+        );
+        assert!(out_rx.try_recv().is_err());
+
+        // 2. Arm AEC3 at epoch = 1 with active System + Mic frames, then queue a stale pre-switch
+        //    active System frame (epoch = 1) right before device switch bumps epoch to 2.
+        for frame in [
+            make_aec_test_frame(AudioSource::System, 0.4, 64),
+            make_aec_test_frame(AudioSource::Mic, 0.2, 64),
+        ] {
+            raw_tx
+                .try_send(AecWorkerMessage::Frame { epoch: 1, frame })
+                .expect("enqueue active epoch 1 frame");
+        }
+        drain_aec_test_messages(
+            &raw_rx,
+            &control,
+            &mut last_reset_epoch,
+            &mut processor,
+            &telemetry,
+            &out_tx,
+        );
+        assert!(processor.as_ref().expect("processor").is_aec_active());
+        assert!(
+            processor
+                .as_ref()
+                .expect("processor")
+                .buffered_mic_samples()
+                > 0
+        );
+        while out_rx.try_recv().is_ok() {}
+
+        raw_tx
+            .try_send(AecWorkerMessage::Frame {
+                epoch: 1,
+                frame: make_aec_test_frame(AudioSource::System, 0.45, 96),
+            })
+            .expect("enqueue stale pre-switch System frame");
+        assert_eq!(control.bump_aec_reset_epoch(), 2);
+        let post_switch_mic = make_aec_test_frame(AudioSource::Mic, 0.3, 128);
+        raw_tx
+            .try_send(AecWorkerMessage::Frame {
+                epoch: 2,
+                frame: post_switch_mic.clone(),
+            })
+            .expect("enqueue post-switch Mic frame");
+        drain_aec_test_messages(
+            &raw_rx,
+            &control,
+            &mut last_reset_epoch,
+            &mut processor,
+            &telemetry,
+            &out_tx,
+        );
+
+        let proc_ref = processor.as_ref().expect("processor");
+        assert_eq!(last_reset_epoch, 2);
+        assert!(
+            !proc_ref.is_aec_active(),
+            "stale pre-switch System frame must not poison or re-arm post-switch AEC3 state"
+        );
+        assert_eq!(proc_ref.buffered_mic_samples(), 0);
+        assert_eq!(proc_ref.buffered_render_samples(), 0);
+        assert_eq!(
+            out_rx.try_recv().expect("post-switch Mic frame emitted"),
+            post_switch_mic
+        );
+        assert!(out_rx.try_recv().is_err());
     }
 }

@@ -13,7 +13,7 @@ use std::fs;
 use std::path::Path;
 
 use audex_core::catalog::{ExecutionProvider, ModelKind, find_profile};
-use audex_core::ports::{AudioSource, SpeakerLabel};
+use audex_core::ports::AudioSource;
 use ort::session::{Session, SessionInputValue};
 use ort::value::{Outlet, TensorElementType, TensorRef, ValueType};
 use serde_json::Value;
@@ -370,7 +370,6 @@ struct ZipformerStreamState {
     hyp_tokens: Vec<i64>,
     context_size: usize,
     blank_id: i64,
-    last_emitted_text: String,
     fbank_tail: Vec<f32>,
     feature_queue: Vec<f32>,
 }
@@ -386,7 +385,6 @@ impl ZipformerStreamState {
             hyp_tokens: Vec::new(),
             context_size: model.context_size,
             blank_id: 0,
-            last_emitted_text: String::new(),
             fbank_tail: Vec::new(),
             feature_queue: Vec::new(),
         }
@@ -397,7 +395,6 @@ impl ZipformerStreamState {
         self.encoder_states
             .extend(model.state_specs.iter().map(|s| s.initial.clone()));
         self.hyp_tokens.clear();
-        self.last_emitted_text.clear();
         self.fbank_tail.clear();
         self.feature_queue.clear();
     }
@@ -1631,6 +1628,8 @@ enum AsrModel {
     #[cfg(test)]
     TestStub {
         streaming: bool,
+        empty_streaming: bool,
+        chunked_decode_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     },
 }
 
@@ -1661,7 +1660,7 @@ impl AsrModel {
         match self {
             Self::Zipformer(_) => true,
             #[cfg(test)]
-            Self::TestStub { streaming } => *streaming,
+            Self::TestStub { streaming, .. } => *streaming,
             _ => false,
         }
     }
@@ -1676,16 +1675,17 @@ impl AsrModel {
                 let Some(z_state) = zipformer_state.as_mut() else {
                     return Ok(None);
                 };
-                let text = z.decode_chunk(z_state, samples_16k)?;
-                if !text.is_empty() && text != z_state.last_emitted_text {
-                    z_state.last_emitted_text.clone_from(&text);
-                    Ok(Some(text))
-                } else {
-                    Ok(None)
-                }
+                Ok(Some(z.decode_chunk(z_state, samples_16k)?))
             }
             #[cfg(test)]
-            Self::TestStub { streaming: true } => {
+            Self::TestStub {
+                streaming: true,
+                empty_streaming,
+                ..
+            } => {
+                if *empty_streaming {
+                    return Ok(Some(String::new()));
+                }
                 let text = if samples_16k.iter().copied().sum::<f32>() >= 0.0 {
                     "streaming positive"
                 } else {
@@ -1711,8 +1711,14 @@ impl AsrModel {
                 z.finalize_stream(z_state, tail_samples)
             }
             #[cfg(test)]
-            Self::TestStub { streaming: true } => {
-                if fallback_partial.is_empty() {
+            Self::TestStub {
+                streaming: true,
+                empty_streaming,
+                ..
+            } => {
+                if *empty_streaming {
+                    Ok(String::new())
+                } else if fallback_partial.is_empty() {
                     Ok("streaming final".to_owned())
                 } else {
                     Ok(fallback_partial)
@@ -1729,7 +1735,11 @@ impl AsrModel {
             Self::Moonshine(m) | Self::Whisper(m) => m.transcribe(audio_16k),
             Self::Parakeet(m) => m.transcribe(audio_16k),
             #[cfg(test)]
-            Self::TestStub { .. } => {
+            Self::TestStub {
+                chunked_decode_calls,
+                ..
+            } => {
+                chunked_decode_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let text = if audio_16k.iter().copied().sum::<f32>() >= 0.0 {
                     "chunked positive"
                 } else {
@@ -1772,13 +1782,6 @@ impl SourceChannelState {
             samples_since_partial: 0,
             has_speech: false,
             last_partial_text: String::new(),
-        }
-    }
-
-    fn default_speaker(&self) -> SpeakerLabel {
-        match self.source {
-            AudioSource::Mic => SpeakerLabel::Mic,
-            AudioSource::System => SpeakerLabel::System,
         }
     }
 
@@ -2005,12 +2008,12 @@ impl ProfileAsrEngine {
             if channel.pending_stream.len() >= STREAMING_CHUNK_SAMPLES {
                 let to_decode = std::mem::take(&mut channel.pending_stream);
                 let source = channel.source;
-                let default_speaker = channel.default_speaker();
+                let default_speaker = source.default_speaker();
                 let ts = channel.utterance_start_ms.unwrap_or(chunk.timestamp_ms);
 
                 match model.decode_streaming_chunk(&mut channel.zipformer, &to_decode) {
                     Ok(Some(text)) => {
-                        if text != channel.last_partial_text {
+                        if !text.is_empty() && text != channel.last_partial_text {
                             channel.last_partial_text.clone_from(&text);
                             events.push(WorkerResponse::Partial {
                                 source,
@@ -2033,7 +2036,7 @@ impl ProfileAsrEngine {
         {
             channel.samples_since_partial = 0;
             let source = channel.source;
-            let speaker = channel.default_speaker();
+            let speaker = source.default_speaker();
             let ts = channel.utterance_start_ms.unwrap_or(chunk.timestamp_ms);
             match model.transcribe_chunked(&channel.buffer) {
                 Ok(text) => {
@@ -2103,12 +2106,12 @@ impl ProfileAsrEngine {
                 return Ok(Vec::new());
             }
 
-            let prev_partial = std::mem::take(&mut ch.last_partial_text);
-            let mut final_stream_text = prev_partial;
+            let mut final_stream_text = String::new();
             let mut stream_err: Option<InferenceError> = None;
             if is_streaming {
+                let fallback_partial = std::mem::take(&mut ch.last_partial_text);
                 let rem = std::mem::take(&mut ch.pending_stream);
-                match model.finalize_streaming(&mut ch.zipformer, &rem, final_stream_text.clone()) {
+                match model.finalize_streaming(&mut ch.zipformer, &rem, fallback_partial) {
                     Ok(text) => final_stream_text = text,
                     Err(err) => stream_err = Some(err),
                 }
@@ -2124,6 +2127,10 @@ impl ProfileAsrEngine {
             }
             (audio, start_sample, timestamp_ms, final_stream_text)
         };
+
+        if is_streaming && streaming_text.trim().is_empty() {
+            return Ok(Vec::new());
+        }
 
         if self.diarizer.is_diarization_active() {
             let segments = self.diarizer.process_window(source, start_sample, &audio)?;
@@ -2163,10 +2170,7 @@ impl ProfileAsrEngine {
             return Ok(Vec::new());
         }
 
-        let speaker_label = match source {
-            AudioSource::Mic => SpeakerLabel::Mic,
-            AudioSource::System => SpeakerLabel::System,
-        };
+        let speaker_label = source.default_speaker();
         Ok(vec![WorkerResponse::Final {
             source,
             speaker_label,
@@ -2511,6 +2515,11 @@ mod tests {
         assert_eq!(seq2seq_tok.decode_ids(&[1, 2, 3]), "Hello CUDA DirectML");
     }
 
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use audex_core::ports::SpeakerLabel;
+
     use crate::diarization::{
         OverlapSeparator, OverlapState, SpeakerClusterer, SpeakerEmbedder, SpeakerSegmenter,
     };
@@ -2565,13 +2574,26 @@ mod tests {
     }
 
     fn make_stub_engine(streaming: bool, diarizer: SpeakerDiarizer) -> ProfileAsrEngine {
+        make_stub_engine_with_options(streaming, false, diarizer, Arc::new(AtomicUsize::new(0)))
+    }
+
+    fn make_stub_engine_with_options(
+        streaming: bool,
+        empty_streaming: bool,
+        diarizer: SpeakerDiarizer,
+        chunked_decode_calls: Arc<AtomicUsize>,
+    ) -> ProfileAsrEngine {
         ProfileAsrEngine {
             profile_id: if streaming {
                 "streaming-bilingual-zh-en".to_owned()
             } else {
                 "sense-voice-cjk-en".to_owned()
             },
-            model: AsrModel::TestStub { streaming },
+            model: AsrModel::TestStub {
+                streaming,
+                empty_streaming,
+                chunked_decode_calls,
+            },
             diarizer,
             mic_channel: SourceChannelState::new(AudioSource::Mic, None),
             system_channel: SourceChannelState::new(AudioSource::System, None),
@@ -2813,5 +2835,91 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn streaming_empty_noise_window_skips_diarization_and_redundant_chunked_decode() {
+        struct CountingSegmenter(Arc<AtomicUsize>);
+        impl SpeakerSegmenter for CountingSegmenter {
+            fn detect_overlap(
+                &mut self,
+                _audio_16k: &[f32],
+            ) -> Result<OverlapState, InferenceError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(OverlapState::SingleSpeaker)
+            }
+        }
+
+        struct CountingEmbedder(Arc<AtomicUsize>);
+        impl SpeakerEmbedder for CountingEmbedder {
+            fn extract_embedding(
+                &mut self,
+                _audio_16k: &[f32],
+            ) -> Result<Vec<f32>, InferenceError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(vec![1.0, 0.0, 0.0, 0.0])
+            }
+        }
+
+        let diarizer_calls = Arc::new(AtomicUsize::new(0));
+        let embedder_calls = Arc::new(AtomicUsize::new(0));
+        let chunked_calls = Arc::new(AtomicUsize::new(0));
+
+        let diarizer = SpeakerDiarizer::with_components(
+            Some(Box::new(CountingSegmenter(Arc::clone(&diarizer_calls)))),
+            Some(Box::new(CountingEmbedder(Arc::clone(&embedder_calls)))),
+            None,
+            SpeakerClusterer::default(),
+        );
+        let mut engine =
+            make_stub_engine_with_options(true, true, diarizer, Arc::clone(&chunked_calls));
+
+        // Feed Mic room-noise / residual-echo burst above SPEECH_ACTIVITY_RMS_THRESHOLD that
+        // streaming Zipformer decodes as empty text, then finalize via trailing silence.
+        let partials = engine
+            .process_audio(&constant_chunk(
+                AudioSource::Mic,
+                100,
+                0.05,
+                STREAMING_CHUNK_SAMPLES * 2,
+            ))
+            .expect("process noise chunk");
+        assert!(
+            partials.is_empty(),
+            "empty streaming text must emit no partial"
+        );
+
+        let finals = engine
+            .process_audio(&constant_chunk(
+                AudioSource::Mic,
+                500,
+                0.0,
+                ENDPOINT_SILENCE_SAMPLES,
+            ))
+            .expect("finalize noise window");
+        assert!(
+            finals.is_empty(),
+            "empty streaming Mic noise window must produce zero Final events"
+        );
+        assert_eq!(
+            engine.diarizer.speaker_count(),
+            0,
+            "empty streaming noise window must not pollute SpeakerClusterer"
+        );
+        assert_eq!(
+            diarizer_calls.load(Ordering::Relaxed),
+            0,
+            "segmenter must be skipped when streaming text is empty"
+        );
+        assert_eq!(
+            embedder_calls.load(Ordering::Relaxed),
+            0,
+            "embedder must be skipped when streaming text is empty"
+        );
+        assert_eq!(
+            chunked_calls.load(Ordering::Relaxed),
+            0,
+            "redundant standalone chunked decode must not run when streaming text is empty"
+        );
     }
 }

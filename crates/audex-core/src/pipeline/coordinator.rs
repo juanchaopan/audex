@@ -95,11 +95,6 @@ fn record_first_error(slot: &mut Option<PipelineError>, result: Result<(), Pipel
     }
 }
 
-struct PartialSlot {
-    seq: u64,
-    line: SubtitleLine,
-}
-
 /// Strips a Windows verbatim local-drive prefix (`\\?\<Drive>:\...`) while leaving UNC
 /// (`\\?\UNC\...`), volume-GUID (`\\?\Volume{...}\...`), and non-verbatim paths untouched.
 fn normalize_reveal_transcript_path(path: &Path) -> PathBuf {
@@ -135,9 +130,7 @@ pub struct SessionCoordinator<V, I, O, T> {
     session_writer: Option<TranscriptSessionWriter>,
     fallback_notified_for_session: bool,
     finalized_lines: VecDeque<SubtitleLine>,
-    mic_partial: Option<PartialSlot>,
-    system_partial: Option<PartialSlot>,
-    next_partial_seq: u64,
+    active_partials: Vec<(AudioSource, SubtitleLine)>,
     clock: WallClock,
 }
 
@@ -173,9 +166,7 @@ where
             session_writer: None,
             fallback_notified_for_session: false,
             finalized_lines: VecDeque::with_capacity(MAX_SUBTITLE_LINES),
-            mic_partial: None,
-            system_partial: None,
-            next_partial_seq: 0,
+            active_partials: Vec::with_capacity(2),
             clock: Box::new(ZonedDateTime::now),
         }
     }
@@ -221,26 +212,16 @@ where
     /// independent live partial lines (`Mic` and `System`), ordered with the most recently
     /// updated partial last at the bottom.
     pub fn subtitle_snapshot(&self) -> SubtitleSnapshot {
-        let mut active_partials: Vec<&PartialSlot> = Vec::with_capacity(2);
-        if let Some(slot) = &self.mic_partial {
-            active_partials.push(slot);
-        }
-        if let Some(slot) = &self.system_partial {
-            active_partials.push(slot);
-        }
-
-        let has_content = !self.finalized_lines.is_empty() || !active_partials.is_empty();
+        let has_content = !self.finalized_lines.is_empty() || !self.active_partials.is_empty();
         if self.state_machine.state() != &ListeningState::Transcribing || !has_content {
             return SubtitleSnapshot::hidden(self.config.subtitle_font_size);
         }
 
-        active_partials.sort_by_key(|slot| slot.seq);
-
-        let max_finalized = MAX_SUBTITLE_LINES.saturating_sub(active_partials.len());
+        let max_finalized = MAX_SUBTITLE_LINES.saturating_sub(self.active_partials.len());
         let skip = self.finalized_lines.len().saturating_sub(max_finalized);
         let mut lines: Vec<SubtitleLine> =
             self.finalized_lines.iter().skip(skip).cloned().collect();
-        lines.extend(active_partials.into_iter().map(|slot| slot.line.clone()));
+        lines.extend(self.active_partials.iter().map(|(_, line)| line.clone()));
 
         SubtitleSnapshot {
             visible: true,
@@ -521,6 +502,7 @@ where
             self.handle_utterances(flushed, true)?;
         }
         self.inference.shutdown_worker()?;
+        self.clear_active_partials_and_refresh()?;
         self.ensure_worker_started_with_fallback()
     }
 
@@ -639,16 +621,25 @@ where
 
     fn clear_subtitle_lines(&mut self) {
         self.finalized_lines.clear();
-        self.mic_partial = None;
-        self.system_partial = None;
-        self.next_partial_seq = 0;
+        self.active_partials.clear();
     }
 
-    fn clear_partial_for_source(&mut self, source: AudioSource) {
-        match source {
-            AudioSource::Mic => self.mic_partial = None,
-            AudioSource::System => self.system_partial = None,
+    fn clear_partial_for_source(&mut self, source: AudioSource) -> bool {
+        let before = self.active_partials.len();
+        self.active_partials.retain(|(s, _)| *s != source);
+        self.active_partials.len() != before
+    }
+
+    fn clear_active_partials_and_refresh(&mut self) -> Result<(), PipelineError> {
+        if self.active_partials.is_empty() {
+            return Ok(());
         }
+        self.active_partials.clear();
+        if self.state_machine.state() == &ListeningState::Transcribing {
+            let snapshot = self.subtitle_snapshot();
+            self.overlay.present(&snapshot)?;
+        }
+        Ok(())
     }
 
     fn ensure_worker_started_with_fallback(&mut self) -> Result<(), PipelineError> {
@@ -684,12 +675,14 @@ where
             let mut cpu_config = self.config.clone();
             cpu_config.execution_provider = ExecutionProvider::Cpu;
             if self.inference.ensure_started(&cpu_config).is_ok() {
+                let _ = self.clear_active_partials_and_refresh();
                 let _ = self.report_worker_fallback(&reason);
                 return Ok(());
             }
         } else if allow_cpu_restart {
             let _ = self.inference.shutdown_worker();
             if self.inference.ensure_started(&self.config).is_ok() {
+                let _ = self.clear_active_partials_and_refresh();
                 let _ = self.tray.notify(&TrayNotification::new(
                     NotificationLevel::Warning,
                     "Inference Worker Restarted",
@@ -737,6 +730,9 @@ where
         for event in events {
             let trimmed = event.text.trim();
             if trimmed.is_empty() {
+                if event.is_final && self.clear_partial_for_source(event.source) {
+                    any_visible_change = true;
+                }
                 continue;
             }
 
@@ -753,19 +749,14 @@ where
                 // Persist before mutating visible finalized lines so disk failures never leave
                 // unsaved utterances marked as finalized in the overlay.
                 self.persist_finalized_utterance(&now, &event, trimmed)?;
-                self.clear_partial_for_source(event.source);
+                let _ = self.clear_partial_for_source(event.source);
                 if self.finalized_lines.len() >= MAX_SUBTITLE_LINES {
                     self.finalized_lines.pop_front();
                 }
                 self.finalized_lines.push_back(line);
             } else {
-                let seq = self.next_partial_seq;
-                self.next_partial_seq = self.next_partial_seq.saturating_add(1);
-                let slot = PartialSlot { seq, line };
-                match event.source {
-                    AudioSource::Mic => self.mic_partial = Some(slot),
-                    AudioSource::System => self.system_partial = Some(slot),
-                }
+                self.active_partials.retain(|(s, _)| *s != event.source);
+                self.active_partials.push((event.source, line));
             }
             any_visible_change = true;
         }
@@ -2620,5 +2611,347 @@ mod tests {
         let after_stop = coord.subtitle_snapshot();
         assert!(!after_stop.visible);
         assert_eq!(after_stop.lines.len(), 0);
+    }
+
+    #[test]
+    fn reload_worker_clears_orphaned_mic_partial_and_refreshes_overlay() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = AppConfig {
+            output_dir: Some(temp.path().join("Transcripts")),
+            ..AppConfig::default()
+        };
+
+        let vad = always_speech_vad(2);
+        let mut inference = MockInferenceBackend::new();
+        let mut seq = Sequence::new();
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| Ok(()));
+        inference
+            .expect_process_frame()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| {
+                Ok(vec![utterance(
+                    AudioSource::Mic,
+                    SpeakerLabel::Mic,
+                    "Orphaned mic partial",
+                    false,
+                    false,
+                    1_000,
+                )])
+            });
+        inference
+            .expect_process_frame()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| {
+                Ok(vec![utterance(
+                    AudioSource::System,
+                    SpeakerLabel::System,
+                    "System partial before reload",
+                    false,
+                    false,
+                    1_100,
+                )])
+            });
+        inference
+            .expect_is_worker_running()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|| true);
+        // Flush only emits System final; Mic partial would be orphaned if not cleared on reload.
+        inference
+            .expect_flush_session()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|| {
+                Ok(vec![utterance(
+                    AudioSource::System,
+                    SpeakerLabel::System,
+                    "System finalized on reload.",
+                    true,
+                    false,
+                    1_200,
+                )])
+            });
+        inference
+            .expect_shutdown_worker()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|| Ok(()));
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| Ok(()));
+
+        let snapshots = Arc::new(Mutex::new(Vec::new()));
+        let snap_log = Arc::clone(&snapshots);
+        let mut overlay = MockOverlayPresenter::new();
+        // 1: Mic partial, 2: System partial, 3: System final from flush, 4: orphaned Mic cleared.
+        overlay.expect_present().times(4).returning(move |snap| {
+            snap_log.lock().expect("lock snapshots").push(snap.clone());
+            Ok(())
+        });
+
+        let mut tray = MockTrayNotifier::new();
+        tray.expect_set_state().times(2).returning(|_, _| Ok(()));
+
+        let mut coord = SessionCoordinator::new(
+            config,
+            test_paths(temp.path()),
+            vad,
+            inference,
+            overlay,
+            tray,
+        )
+        .with_clock(fixed_clock(FIXED_UTC));
+
+        coord.start_listening(true).expect("start");
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Mic, 1_000, 0.5))
+            .expect("mic partial");
+        coord
+            .on_audio_frame(audio_frame(AudioSource::System, 1_100, 0.5))
+            .expect("system partial");
+        assert_eq!(coord.subtitle_snapshot().lines.len(), 2);
+
+        coord.reload_worker().expect("reload worker");
+
+        let after_reload = coord.subtitle_snapshot();
+        assert!(after_reload.visible);
+        assert_eq!(after_reload.lines.len(), 1);
+        assert!(after_reload.lines[0].is_final);
+        assert_eq!(after_reload.lines[0].text, "System finalized on reload.");
+
+        let snaps = snapshots.lock().expect("read snapshots");
+        assert_eq!(snaps.last(), Some(&after_reload));
+    }
+
+    #[test]
+    fn handle_worker_failure_gpu_to_cpu_fallback_clears_orphaned_partials_and_refreshes_overlay() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = AppConfig {
+            output_dir: Some(temp.path().join("Transcripts")),
+            execution_provider: ExecutionProvider::DirectMl,
+            ..AppConfig::default()
+        };
+
+        let vad = always_speech_vad(2);
+        let mut inference = MockInferenceBackend::new();
+        let mut seq = Sequence::new();
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|cfg| {
+                assert_eq!(cfg.execution_provider, ExecutionProvider::DirectMl);
+                Ok(())
+            });
+        inference
+            .expect_process_frame()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| {
+                Ok(vec![
+                    utterance(
+                        AudioSource::Mic,
+                        SpeakerLabel::Mic,
+                        "Saved line before GPU crash.",
+                        true,
+                        false,
+                        1_000,
+                    ),
+                    utterance(
+                        AudioSource::Mic,
+                        SpeakerLabel::Mic,
+                        "Orphaned partial before crash",
+                        false,
+                        false,
+                        1_050,
+                    ),
+                ])
+            });
+        // Second frame triggers GPU worker failure -> shutdown + CPU restart + retry returning empty.
+        inference
+            .expect_process_frame()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| Err(PortError::Inference("DirectML device hung".to_owned())));
+        inference
+            .expect_shutdown_worker()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|| Ok(()));
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|cfg| {
+                assert_eq!(cfg.execution_provider, ExecutionProvider::Cpu);
+                Ok(())
+            });
+        inference
+            .expect_process_frame()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| Ok(Vec::new()));
+
+        let snapshots = Arc::new(Mutex::new(Vec::new()));
+        let snap_log = Arc::clone(&snapshots);
+        let mut overlay = MockOverlayPresenter::new();
+        // 1: initial final + partial, 2: orphaned partial cleared after GPU->CPU fallback.
+        overlay.expect_present().times(2).returning(move |snap| {
+            snap_log.lock().expect("lock snapshots").push(snap.clone());
+            Ok(())
+        });
+
+        let mut tray = MockTrayNotifier::new();
+        tray.expect_set_state().times(2).returning(|_, _| Ok(()));
+        tray.expect_notify().times(1).returning(|note| {
+            assert_eq!(note.level, NotificationLevel::Warning);
+            assert_eq!(note.title, "Switched Inference to CPU");
+            Ok(())
+        });
+
+        let mut coord = SessionCoordinator::new(
+            config,
+            test_paths(temp.path()),
+            vad,
+            inference,
+            overlay,
+            tray,
+        )
+        .with_clock(fixed_clock(FIXED_UTC));
+
+        coord.start_listening(true).expect("start");
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Mic, 1_000, 0.5))
+            .expect("frame 1");
+        assert_eq!(coord.subtitle_snapshot().lines.len(), 2);
+
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Mic, 1_100, 0.5))
+            .expect("frame 2 recovers on CPU");
+
+        let after_fallback = coord.subtitle_snapshot();
+        assert!(after_fallback.visible);
+        assert_eq!(after_fallback.lines.len(), 1);
+        assert!(after_fallback.lines[0].is_final);
+        assert_eq!(after_fallback.lines[0].text, "Saved line before GPU crash.");
+
+        let snaps = snapshots.lock().expect("read snapshots");
+        assert_eq!(snaps.last(), Some(&after_fallback));
+    }
+
+    #[test]
+    fn empty_final_clears_only_matching_source_partial_without_persisting() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let output_dir = temp.path().join("Transcripts");
+        let config = AppConfig {
+            output_dir: Some(output_dir.clone()),
+            ..AppConfig::default()
+        };
+
+        let vad = always_speech_vad(3);
+        let mut inference = MockInferenceBackend::new();
+        let mut seq = Sequence::new();
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| Ok(()));
+        inference
+            .expect_process_frame()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| {
+                Ok(vec![utterance(
+                    AudioSource::Mic,
+                    SpeakerLabel::Mic,
+                    "Mic live partial",
+                    false,
+                    false,
+                    1_000,
+                )])
+            });
+        inference
+            .expect_process_frame()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| {
+                Ok(vec![utterance(
+                    AudioSource::System,
+                    SpeakerLabel::System,
+                    "System live partial",
+                    false,
+                    false,
+                    1_100,
+                )])
+            });
+        // Empty whitespace-only Final on Mic must clear Mic's partial while preserving System's.
+        inference
+            .expect_process_frame()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| {
+                Ok(vec![utterance(
+                    AudioSource::Mic,
+                    SpeakerLabel::Mic,
+                    "   ",
+                    true,
+                    false,
+                    1_200,
+                )])
+            });
+
+        let snapshots = Arc::new(Mutex::new(Vec::new()));
+        let snap_log = Arc::clone(&snapshots);
+        let mut overlay = MockOverlayPresenter::new();
+        overlay.expect_present().times(3).returning(move |snap| {
+            snap_log.lock().expect("lock snapshots").push(snap.clone());
+            Ok(())
+        });
+
+        let mut tray = MockTrayNotifier::new();
+        tray.expect_set_state().times(2).returning(|_, _| Ok(()));
+
+        let mut coord = SessionCoordinator::new(
+            config,
+            test_paths(temp.path()),
+            vad,
+            inference,
+            overlay,
+            tray,
+        )
+        .with_clock(fixed_clock(FIXED_UTC));
+
+        coord.start_listening(true).expect("start");
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Mic, 1_000, 0.5))
+            .expect("mic partial");
+        coord
+            .on_audio_frame(audio_frame(AudioSource::System, 1_100, 0.5))
+            .expect("system partial");
+        assert_eq!(coord.subtitle_snapshot().lines.len(), 2);
+
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Mic, 1_200, 0.5))
+            .expect("empty mic final");
+
+        let after_empty_final = coord.subtitle_snapshot();
+        assert!(after_empty_final.visible);
+        assert_eq!(after_empty_final.lines.len(), 1);
+        assert_eq!(after_empty_final.lines[0].speaker, SpeakerLabel::System);
+        assert_eq!(after_empty_final.lines[0].text, "System live partial");
+        assert!(!after_empty_final.lines[0].is_final);
+        assert!(coord.current_transcript_path().is_none());
+        assert!(!output_dir.exists());
+
+        let snaps = snapshots.lock().expect("read snapshots");
+        assert_eq!(snaps.last(), Some(&after_empty_final));
     }
 }

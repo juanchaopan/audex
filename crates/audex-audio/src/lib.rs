@@ -22,8 +22,9 @@ pub use crate::aec::{
 };
 pub use crate::resampler::{
     MAX_SUPPORTED_SAMPLE_RATE_HZ, MIN_SUPPORTED_SAMPLE_RATE_HZ, MonoResampler, ResamplerError,
-    SILENCE_DBFS, SampleFormat, TARGET_SAMPLE_RATE_HZ, VAD_FRAME_SAMPLES, build_mono_resampler,
-    compute_rms_dbfs, decode_pcm_bytes, decode_pcm_to_mono_into, downmix_to_mono,
+    SILENCE_DBFS, SampleFormat, TARGET_SAMPLE_RATE_HZ, VAD_FRAME_DURATION_MS, VAD_FRAME_SAMPLES,
+    build_mono_resampler, compute_rms_dbfs, decode_pcm_bytes, decode_pcm_to_mono_into,
+    downmix_to_mono,
 };
 use crate::wasapi::{AudioTelemetry, CaptureControl};
 pub use crate::wasapi::{
@@ -34,9 +35,6 @@ pub use crate::wasapi::{
 
 /// WASAPI stream flag required to open a render endpoint in loopback capture mode.
 pub const WASAPI_LOOPBACK_STREAM_FLAG: u32 = AUDCLNT_STREAMFLAGS_LOOPBACK;
-
-/// Duration of one `512`-sample `16 kHz` VAD frame in milliseconds.
-const VAD_FRAME_DURATION_MS: u64 = 32;
 
 /// In-memory stub implementing [`AudioCapture`] over a bounded channel.
 #[derive(Debug)]

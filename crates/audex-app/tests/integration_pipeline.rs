@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use audex_audio::{
-    AEC3_SAMPLE_RATE_HZ, DualAecProcessor, DualStubAudioCapture, VAD_FRAME_SAMPLES,
-    compute_rms_dbfs,
+    AEC3_SAMPLE_RATE_HZ, DualAecProcessor, DualStubAudioCapture, VAD_FRAME_DURATION_MS,
+    VAD_FRAME_SAMPLES, compute_rms_dbfs,
 };
 use audex_core::catalog::{
     ExecutionProvider, InstalledModelManifest, MANIFEST_FILE_NAME, ModelArtifactSpec,
@@ -857,8 +857,6 @@ const SYNTHETIC_DIARIZATION_FILES: &[ModelFileSpec] = &[
         size_bytes: SYNTHETIC_MODEL_BYTES.len() as u64,
     },
 ];
-
-const VAD_FRAME_DURATION_MS: u64 = 32;
 
 /// Deterministic speech-band broadband signal (`~250 Hz..2.8 kHz` shaped PRNG noise with
 /// syllable-rate amplitude modulation) for realistic WebRTC AEC3 convergence and double-talk tests.

@@ -43,6 +43,14 @@ impl AudioSource {
             Self::System => "System",
         }
     }
+
+    /// Returns the undiarized fallback [`SpeakerLabel`] corresponding to this audio source.
+    pub const fn default_speaker(self) -> SpeakerLabel {
+        match self {
+            Self::Mic => SpeakerLabel::Mic,
+            Self::System => SpeakerLabel::System,
+        }
+    }
 }
 
 impl fmt::Display for AudioSource {
@@ -462,6 +470,8 @@ mod tests {
     fn speaker_and_source_display_labels_and_serde_match_design() {
         assert_eq!(AudioSource::Mic.display_label(), "Mic");
         assert_eq!(AudioSource::System.display_label(), "System");
+        assert_eq!(AudioSource::Mic.default_speaker(), SpeakerLabel::Mic);
+        assert_eq!(AudioSource::System.default_speaker(), SpeakerLabel::System);
         assert_eq!(AudioSource::Mic.to_string(), "Mic");
         assert_eq!(AudioSource::System.to_string(), "System");
         assert_eq!(SpeakerLabel::Mic.to_string(), "Mic");

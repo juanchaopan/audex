@@ -15,7 +15,10 @@ use audex_core::ports::{AudioSource, DualAudioFrame};
 use thiserror::Error;
 use tracing::warn;
 
-use crate::resampler::{TARGET_SAMPLE_RATE_HZ, VAD_FRAME_SAMPLES, compute_rms_dbfs};
+use crate::resampler::{
+    TARGET_SAMPLE_RATE_HZ, VAD_FRAME_DURATION_MS, VAD_FRAME_SAMPLES, compute_rms_dbfs,
+    sanitize_sample,
+};
 
 /// Sample rate configured for Audex's mono WebRTC AEC3 pipeline (`16 kHz`).
 pub const AEC3_SAMPLE_RATE_HZ: u32 = TARGET_SAMPLE_RATE_HZ;
@@ -31,9 +34,6 @@ pub const IDLE_HANGOVER_SAMPLES: usize = AEC3_SAMPLE_RATE_HZ as usize;
 
 /// Hard upper bound on each internal streaming adaptation buffer (`1.0 s` at `16 kHz`).
 const MAX_BUFFERED_SAMPLES: usize = AEC3_SAMPLE_RATE_HZ as usize;
-
-/// Duration of one `512`-sample `16 kHz` VAD frame in milliseconds.
-const VAD_FRAME_DURATION_MS: u64 = 32;
 
 /// Errors returned while constructing or driving [`Aec3Processor`].
 #[derive(Debug, Error)]
@@ -128,11 +128,6 @@ const fn validate_frame_len(kind: &'static str, actual: usize) -> Result<(), Aec
     Ok(())
 }
 
-#[inline]
-fn sanitize_sample(sample: f32) -> f32 {
-    if sample.is_finite() { sample } else { 0.0 }
-}
-
 fn push_capped(buffer: &mut VecDeque<f32>, samples: &[f32]) {
     if samples.len() >= MAX_BUFFERED_SAMPLES {
         buffer.clear();
@@ -212,17 +207,20 @@ pub struct DualAecProcessor {
     render_in: VecDeque<f32>,
     mic_in: VecDeque<f32>,
     mic_out: VecDeque<f32>,
-    hangover_remaining_samples: usize,
+    aec_active: bool,
+    silent_system_samples: usize,
+    mic_samples_since_active_system: usize,
     last_mic_ts_ms: Option<u64>,
 }
 
 impl fmt::Debug for DualAecProcessor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DualAecProcessor")
-            .field("aec_active", &self.is_aec_active())
+            .field("aec_active", &self.aec_active)
+            .field("silent_system_samples", &self.silent_system_samples)
             .field(
-                "hangover_remaining_samples",
-                &self.hangover_remaining_samples,
+                "mic_samples_since_active_system",
+                &self.mic_samples_since_active_system,
             )
             .field("render_in_len", &self.render_in.len())
             .field("mic_in_len", &self.mic_in.len())
@@ -244,7 +242,9 @@ impl DualAecProcessor {
             render_in: VecDeque::with_capacity(VAD_FRAME_SAMPLES * 2),
             mic_in: VecDeque::with_capacity(VAD_FRAME_SAMPLES * 2),
             mic_out: VecDeque::with_capacity(VAD_FRAME_SAMPLES * 2),
-            hangover_remaining_samples: 0,
+            aec_active: false,
+            silent_system_samples: 0,
+            mic_samples_since_active_system: 0,
             last_mic_ts_ms: None,
         }
     }
@@ -256,7 +256,7 @@ impl DualAecProcessor {
 
     /// Returns `true` when `System` playback is active or within the `1.0 s` idle hangover window.
     pub const fn is_aec_active(&self) -> bool {
-        self.hangover_remaining_samples > 0
+        self.aec_active
     }
 
     /// Returns the total number of partial `Mic` samples currently queued across adaptation buffers.
@@ -292,25 +292,36 @@ impl DualAecProcessor {
         self.render_in.clear();
         self.mic_in.clear();
         self.mic_out.clear();
-        self.hangover_remaining_samples = 0;
+        self.aec_active = false;
+        self.silent_system_samples = 0;
+        self.mic_samples_since_active_system = 0;
         if let Err(err) = self.engine.reset() {
             warn!(error = %err, "AEC3 state reset failed; continuing");
         }
+    }
+
+    fn deactivate_aec(&mut self) {
+        self.aec_active = false;
+        self.silent_system_samples = 0;
+        self.mic_samples_since_active_system = 0;
+        self.render_in.clear();
     }
 
     fn process_system_frame(&mut self, frame: DualAudioFrame) -> Vec<DualAudioFrame> {
         let is_active =
             frame.rms_dbfs.is_finite() && frame.rms_dbfs >= SYSTEM_ACTIVE_THRESHOLD_DBFS;
         if is_active {
-            self.hangover_remaining_samples = IDLE_HANGOVER_SAMPLES;
+            self.aec_active = true;
+            self.silent_system_samples = 0;
+            self.mic_samples_since_active_system = 0;
             self.feed_render_samples(&frame.samples);
-        } else if self.hangover_remaining_samples > 0 {
+        } else if self.aec_active {
             self.feed_render_samples(&frame.samples);
-            self.hangover_remaining_samples = self
-                .hangover_remaining_samples
-                .saturating_sub(frame.samples.len());
-            if self.hangover_remaining_samples == 0 {
-                self.render_in.clear();
+            self.silent_system_samples = self
+                .silent_system_samples
+                .saturating_add(frame.samples.len());
+            if self.silent_system_samples >= IDLE_HANGOVER_SAMPLES {
+                self.deactivate_aec();
             }
         }
         vec![frame]
@@ -332,8 +343,16 @@ impl DualAecProcessor {
         }
     }
 
-    fn process_mic_frame(&mut self, mut frame: DualAudioFrame) -> Vec<DualAudioFrame> {
-        if !self.is_aec_active() {
+    fn process_mic_frame(&mut self, frame: DualAudioFrame) -> Vec<DualAudioFrame> {
+        if self.aec_active {
+            self.mic_samples_since_active_system = self
+                .mic_samples_since_active_system
+                .saturating_add(frame.samples.len());
+            if self.mic_samples_since_active_system >= IDLE_HANGOVER_SAMPLES {
+                self.deactivate_aec();
+            }
+        }
+        if !self.aec_active {
             return self.process_mic_idle(frame);
         }
 
@@ -361,32 +380,28 @@ impl DualAecProcessor {
 
         let mut out_frames = Vec::new();
         self.drain_mic_output_frames(frame.timestamp_ms, 0, &mut out_frames);
-        frame.samples.clear();
         out_frames
     }
 
     fn process_mic_idle(&mut self, mut frame: DualAudioFrame) -> Vec<DualAudioFrame> {
-        // Fast path: steady-state idle bypass with empty adaptation buffers -> pass through bit-for-bit.
-        if self.mic_in.is_empty()
-            && self.mic_out.is_empty()
-            && frame.samples.len() == VAD_FRAME_SAMPLES
-        {
-            frame.timestamp_ms = self.next_mic_timestamp(frame.timestamp_ms);
-            return vec![frame];
-        }
-
         // Stitch any leftover active-mode partial samples cleanly so zero samples are lost.
         if !self.mic_in.is_empty() {
-            let leftover: Vec<f32> = self.mic_in.drain(..).collect();
-            push_capped(&mut self.mic_out, &leftover);
+            let (front, back) = self.mic_in.as_slices();
+            if !front.is_empty() {
+                push_capped(&mut self.mic_out, front);
+            }
+            if !back.is_empty() {
+                push_capped(&mut self.mic_out, back);
+            }
+            self.mic_in.clear();
         }
 
         let mut out_frames = Vec::new();
         if self.mic_out.len().is_multiple_of(VAD_FRAME_SAMPLES)
             && frame.samples.len() == VAD_FRAME_SAMPLES
         {
-            // Buffered samples form exact complete 512-sample frame(s); drain them and then pass
-            // the new idle frame through bit-for-bit untouched.
+            // Buffered samples are empty or form exact complete 512-sample frame(s); drain them
+            // and then pass the new idle frame through bit-for-bit untouched.
             self.drain_mic_output_frames(frame.timestamp_ms, 1, &mut out_frames);
             frame.timestamp_ms = self.next_mic_timestamp(frame.timestamp_ms);
             out_frames.push(frame);
@@ -848,5 +863,71 @@ mod tests {
         let huge = vec![0.1_f32; MAX_BUFFERED_SAMPLES * 3];
         let _ = real.process_frame(make_frame(AudioSource::System, huge, 0));
         assert!(real.buffered_render_samples() < AEC3_FRAME_SAMPLES);
+    }
+
+    #[test]
+    fn dual_aec_decays_to_idle_bypass_on_mic_only_frames_after_system_stream_stops() {
+        let mut processor = DualAecProcessor::new().expect("construct DualAecProcessor");
+        let active_sys = generate_speech_like_signal(VAD_FRAME_SAMPLES, 0x8001, 0.45);
+        let _ = processor.process_frame(make_frame(AudioSource::System, active_sys, 0));
+        assert!(processor.is_aec_active());
+
+        let mut total_mic_in = 0_usize;
+        let mut total_mic_out = 0_usize;
+
+        // Feed 31 Mic-only frames (15,872 samples < 16,000) with ZERO further System frames.
+        for idx in 1..=31_u64 {
+            let samples = generate_speech_like_signal(VAD_FRAME_SAMPLES, 0x8100 + idx, 0.25);
+            total_mic_in += samples.len();
+            let emitted = processor.process_frame(make_frame(
+                AudioSource::Mic,
+                samples,
+                idx * VAD_FRAME_DURATION_MS,
+            ));
+            for f in emitted {
+                total_mic_out += f.samples.len();
+            }
+        }
+        assert!(
+            processor.is_aec_active(),
+            "AEC must stay active until Mic-only elapsed samples reach 1.0 s"
+        );
+
+        // 32nd Mic-only frame crosses 16,000 samples (> 1.0 s) -> decays cleanly to idle bypass
+        // and routes this frame through the idle-bypass path with zero sample loss.
+        let transition_samples = generate_speech_like_signal(VAD_FRAME_SAMPLES, 0x8200, 0.3);
+        total_mic_in += transition_samples.len();
+        let transition_frame = make_frame(
+            AudioSource::Mic,
+            transition_samples,
+            32 * VAD_FRAME_DURATION_MS,
+        );
+        let transition_out = processor.process_frame(transition_frame.clone());
+        assert!(
+            !processor.is_aec_active(),
+            "AEC must decay to idle bypass after > 1.0 s of Mic-only frames without System audio"
+        );
+        assert_eq!(processor.buffered_render_samples(), 0);
+        assert_eq!(processor.buffered_mic_samples(), 0);
+        for f in &transition_out {
+            total_mic_out += f.samples.len();
+        }
+        assert_eq!(
+            total_mic_out, total_mic_in,
+            "zero Mic samples may be lost during Mic-driven hangover decay"
+        );
+        assert_eq!(
+            transition_out.last(),
+            Some(&transition_frame),
+            "crossing frame itself must pass through bit-for-bit via idle bypass"
+        );
+
+        // Subsequent Mic frames pass through bit-for-bit untouched.
+        let follow_up = make_frame(
+            AudioSource::Mic,
+            generate_speech_like_signal(VAD_FRAME_SAMPLES, 0x8300, 0.35),
+            33 * VAD_FRAME_DURATION_MS,
+        );
+        assert_eq!(processor.process_frame(follow_up.clone()), vec![follow_up]);
     }
 }

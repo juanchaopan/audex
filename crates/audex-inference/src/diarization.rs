@@ -63,7 +63,9 @@ pub struct SpeakerSegment {
 /// Speaker overlap classification produced by a segmentation model for an audio window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlapState {
-    /// Zero or one speaker active across the window.
+    /// Zero active speech frames detected across the window (silence or non-speech noise).
+    NoSpeech,
+    /// One speaker active across the window.
     SingleSpeaker,
     /// Exactly two speakers overlap simultaneously.
     TwoSpeakerOverlap,
@@ -283,7 +285,7 @@ impl PyannoteCounts {
 
     fn classify(&self) -> OverlapState {
         if self.speech_frames == 0 {
-            return OverlapState::SingleSpeaker;
+            return OverlapState::NoSpeech;
         }
         if self.powerset_mode {
             let overlap_ratio = self.two_overlap_frames * 100 / self.speech_frames;
@@ -613,13 +615,6 @@ fn cross_dot(a: &[f32], b: &[f32]) -> f64 {
         .sum()
 }
 
-const fn fallback_speaker_for(source: AudioSource) -> SpeakerLabel {
-    match source {
-        AudioSource::Mic => SpeakerLabel::Mic,
-        AudioSource::System => SpeakerLabel::System,
-    }
-}
-
 /// Two-stage dual-channel speaker diarizer (`Mic` and `System`) with optional overlap-gated
 /// `Conv-TasNet` separation.
 pub struct SpeakerDiarizer {
@@ -770,6 +765,11 @@ impl SpeakerDiarizer {
         self.clusterer.reset();
     }
 
+    #[cfg(test)]
+    pub(crate) fn speaker_count(&self) -> usize {
+        self.clusterer.speaker_count()
+    }
+
     /// Processes a `Mic` or `System` 16 kHz speech window starting at `start_sample` and returns
     /// one or two attributed [`SpeakerSegment`]s.
     pub fn process_window(
@@ -782,7 +782,7 @@ impl SpeakerDiarizer {
             return Ok(Vec::new());
         }
 
-        let fallback = fallback_speaker_for(source);
+        let fallback = source.default_speaker();
         let end_sample = start_sample.saturating_add(audio_16k.len());
 
         if !self.is_diarization_active() {
@@ -802,6 +802,13 @@ impl SpeakerDiarizer {
             .detect_overlap(audio_16k)?;
 
         match overlap_state {
+            OverlapState::NoSpeech => Ok(vec![SpeakerSegment {
+                start_sample,
+                end_sample,
+                speaker: fallback,
+                overlap: false,
+                audio: audio_16k.to_vec(),
+            }]),
             OverlapState::SingleSpeaker => {
                 let speaker = self.identify_speaker(audio_16k, fallback);
                 Ok(vec![SpeakerSegment {
@@ -1373,6 +1380,63 @@ mod tests {
                 diarizer.clusterer.speaker_count(),
                 0,
                 "3+ speaker mixture on {source} must not pollute speaker centroids"
+            );
+        }
+    }
+
+    #[test]
+    fn no_speech_classification_returns_channel_fallback_without_mutating_clusterer() {
+        struct PanickingEmbedder;
+        impl SpeakerEmbedder for PanickingEmbedder {
+            fn extract_embedding(
+                &mut self,
+                _audio_16k: &[f32],
+            ) -> Result<Vec<f32>, InferenceError> {
+                panic!("embedder must not be called on OverlapState::NoSpeech windows");
+            }
+        }
+
+        // Powerset 7-class silence-only logits (class 0 wins every frame).
+        let mut powerset_counts = PyannoteCounts::default();
+        let mut silence_logits = Vec::with_capacity(20 * 7);
+        for _ in 0..20 {
+            silence_logits.extend_from_slice(&[10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        }
+        powerset_counts.accumulate(&[1, 20, 7], &silence_logits);
+        assert_eq!(powerset_counts.speech_frames, 0);
+        assert_eq!(powerset_counts.classify(), OverlapState::NoSpeech);
+
+        // Multi-label zero-activation logits also classify as NoSpeech.
+        let mut multilabel_counts = PyannoteCounts::default();
+        multilabel_counts.accumulate(&[1, 10, 3], &[0.1_f32; 30]);
+        assert_eq!(multilabel_counts.speech_frames, 0);
+        assert_eq!(multilabel_counts.classify(), OverlapState::NoSpeech);
+
+        // SpeakerDiarizer::process_window must return neutral channel fallback and never mutate
+        // SpeakerClusterer (or even invoke the embedder) on NoSpeech windows.
+        let mut diarizer = SpeakerDiarizer::with_components(
+            Some(Box::new(FixedSegmenter(OverlapState::NoSpeech))),
+            Some(Box::new(PanickingEmbedder)),
+            None,
+            SpeakerClusterer::default(),
+        );
+
+        for (source, expected_fallback) in [
+            (AudioSource::Mic, SpeakerLabel::Mic),
+            (AudioSource::System, SpeakerLabel::System),
+        ] {
+            let segs = diarizer
+                .process_window(source, 128, &vec![0.02_f32; 4_000])
+                .expect("process NoSpeech window");
+            assert_eq!(segs.len(), 1);
+            assert_eq!(segs[0].speaker, expected_fallback);
+            assert!(!segs[0].overlap);
+            assert_eq!(segs[0].start_sample, 128);
+            assert_eq!(segs[0].end_sample, 4_128);
+            assert_eq!(
+                diarizer.clusterer.speaker_count(),
+                0,
+                "NoSpeech window on {source} must leave SpeakerClusterer empty"
             );
         }
     }

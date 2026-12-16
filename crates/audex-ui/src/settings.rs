@@ -1709,14 +1709,8 @@ struct SettingsControls {
     mic_level_bar: HWND,
     system_level_label: HWND,
     system_level_bar: HWND,
-    #[cfg_attr(not(test), allow(dead_code))]
-    multi_speaker_section_label: HWND,
     enable_diarization: HWND,
-    #[cfg_attr(not(test), allow(dead_code))]
-    diarization_hint_label: HWND,
     enable_overlap: HWND,
-    #[cfg_attr(not(test), allow(dead_code))]
-    overlap_hint_label: HWND,
     font_slider: HWND,
     font_value_label: HWND,
     footer_status: HWND,
@@ -2381,11 +2375,8 @@ fn build_settings_controls(
         mic_level_bar: audio.mic_bar,
         system_level_label: audio.system_label,
         system_level_bar: audio.system_bar,
-        multi_speaker_section_label: audio.multi_speaker_section_label,
         enable_diarization: audio.enable_diarization,
-        diarization_hint_label: audio.diarization_hint_label,
         enable_overlap: audio.enable_overlap,
-        overlap_hint_label: audio.overlap_hint_label,
         font_slider: audio.font_slider,
         font_value_label: audio.font_value_label,
         footer_status,
@@ -2700,11 +2691,8 @@ struct AudioTabHandles {
     mic_bar: HWND,
     system_label: HWND,
     system_bar: HWND,
-    multi_speaker_section_label: HWND,
     enable_diarization: HWND,
-    diarization_hint_label: HWND,
     enable_overlap: HWND,
-    overlap_hint_label: HWND,
     font_slider: HWND,
     font_value_label: HWND,
 }
@@ -2796,11 +2784,8 @@ fn build_audio_tab(f: &mut ControlFactory) -> Result<AudioTabHandles, UiError> {
         mic_bar,
         system_label,
         system_bar,
-        multi_speaker_section_label,
         enable_diarization,
-        diarization_hint_label,
         enable_overlap,
-        overlap_hint_label,
         font_slider,
         font_value_label,
     })
@@ -5547,24 +5532,36 @@ mod tests {
                 .expect("create hidden Win32SettingsWindow");
         let controls = Rc::clone(&window.context.borrow().controls);
 
-        let section_text = get_window_text(controls.multi_speaker_section_label);
+        let audio_texts: Vec<String> = controls
+            .audio_controls
+            .iter()
+            .map(|&hwnd| get_window_text(hwnd))
+            .collect();
         let diarization_text = get_window_text(controls.enable_diarization);
-        let diarization_hint = get_window_text(controls.diarization_hint_label);
         let overlap_text = get_window_text(controls.enable_overlap);
-        let overlap_hint = get_window_text(controls.overlap_hint_label);
 
-        assert_eq!(section_text, "Multi-Speaker Handling");
+        assert!(
+            audio_texts.iter().any(|t| t == "Multi-Speaker Handling"),
+            "expected 'Multi-Speaker Handling' section label in audio_controls: {audio_texts:?}"
+        );
         assert_eq!(
             diarization_text,
             "Enable multi-speaker diarization (Speaker 1 / Speaker 2)"
         );
-        assert!(diarization_hint.contains("Mic") && diarization_hint.contains("System"));
-        assert!(diarization_hint.contains("0 MB VRAM"));
+        assert!(
+            audio_texts
+                .iter()
+                .any(|t| t.contains("Mic") && t.contains("System") && t.contains("0 MB VRAM")),
+            "expected diarization hint mentioning Mic, System, and 0 MB VRAM in audio_controls: {audio_texts:?}"
+        );
         assert_eq!(
             overlap_text,
             "Enable on-demand 2-speaker overlap separation (Conv-TasNet)"
         );
-        assert!(overlap_hint.contains("[Overlap]"));
+        assert!(
+            audio_texts.iter().any(|t| t.contains("[Overlap]")),
+            "expected overlap hint mentioning [Overlap] in audio_controls: {audio_texts:?}"
+        );
 
         // Switch to Audio & Subtitles tab and push live audio levels.
         switch_tab_via_notify(window.hwnd(), controls.tab, SettingsTab::AudioSubtitles);
@@ -5588,16 +5585,12 @@ mod tests {
             "Audio & Subtitles footer must mention Dual capture & AEC3, got '{footer}'"
         );
 
-        for text in [
-            section_text,
-            diarization_text,
-            diarization_hint,
-            overlap_text,
-            overlap_hint,
-            live_mic,
-            live_sys,
-            footer,
-        ] {
+        let updated_audio_texts = controls
+            .audio_controls
+            .iter()
+            .map(|&hwnd| get_window_text(hwnd))
+            .chain(std::iter::once(footer));
+        for text in updated_audio_texts {
             assert!(
                 !text.contains("(Me)") && !text.contains("Remote"),
                 "stale Me/Remote speaker copy found in Settings UI text: '{text}'"

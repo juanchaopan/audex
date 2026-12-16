@@ -15,6 +15,9 @@ pub const TARGET_SAMPLE_RATE_HZ: u32 = SAMPLE_RATE_16K_HZ;
 /// Exact frame size delivered to Silero VAD and inference workers (`32 ms` at `16 kHz`).
 pub const VAD_FRAME_SAMPLES: usize = 512;
 
+/// Duration of one `512`-sample `16 kHz` VAD frame in milliseconds.
+pub const VAD_FRAME_DURATION_MS: u64 = 32;
+
 /// Minimum native WASAPI capture rate accepted by [`MonoResampler`].
 pub const MIN_SUPPORTED_SAMPLE_RATE_HZ: u32 = 8_000;
 
@@ -71,7 +74,7 @@ pub enum ResamplerError {
 
 /// Replaces non-finite driver samples (`NaN`, `±inf`) with silence so downstream DSP stays finite.
 #[inline]
-fn sanitize_sample(sample: f32) -> f32 {
+pub(crate) fn sanitize_sample(sample: f32) -> f32 {
     if sample.is_finite() { sample } else { 0.0 }
 }
 

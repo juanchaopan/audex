@@ -225,10 +225,7 @@ impl SyntheticWorkerSession {
                 AudioSource::System => SpeakerLabel::Speaker(2),
             }
         } else {
-            match source {
-                AudioSource::Mic => SpeakerLabel::Mic,
-                AudioSource::System => SpeakerLabel::System,
-            }
+            source.default_speaker()
         }
     }
 
