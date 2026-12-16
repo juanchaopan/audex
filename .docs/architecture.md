@@ -10,7 +10,7 @@ flowchart TB
         subgraph Resident["audex.exe (Resident Tray + Capture + CPU Silero VAD)"]
             App["audex-app (CLI, Startup Migrations, HKCU Run Wiring)"]
             UI["audex-ui (Win32 Tray, Settings & Catalog Dialog, Direct2D/DirectWrite Overlay)"]
-            Audio["audex-audio (WASAPI Loopback + Mic, Hot-Plug Recovery, rubato 16 kHz)"]
+            Audio["audex-audio (WASAPI Loopback + Mic, Hot-Plug Recovery, rubato 16 kHz, AEC3)"]
             VadDl["audex-inference (CPU Silero VAD v6.3, Worker IPC, Model Downloader)"]
             Core["audex-core (Domain State Machine, Model Catalog, Summarizer, Config/Migrations, Storage)"]
 
@@ -78,11 +78,11 @@ No separate backend service, database server, cache, or message queue exists.
 ## Technology Choices and Decision Points
 
 - **UI & Windows Shell**: Pure Win32 + Direct2D / DirectWrite using Microsoft's official `windows` crate. Avoids third-party GUI runtimes for minimal resident RAM, tiny executable size, native Windows look and feel, and native multilingual/CJK system font fallback. Offscreen Direct2D tests use the Windows WARP software renderer (`D3D_DRIVER_TYPE_WARP`) for deterministic pixel baselines on headless CI runners.
-- **Audio Capture**: Direct Windows WASAPI calls via `windows` crate (system playback loopback + microphone capture + `IMMNotificationClient` hot-plug handling) paired with `rubato` for resampling to 16 kHz mono.
+- **Audio Capture & Echo Cancellation**: Direct Windows WASAPI calls via `windows` crate (shared-mode system playback loopback + microphone capture + `IMMNotificationClient` hot-plug handling) paired with `rubato` for resampling to 16 kHz mono and pure-Rust WebRTC AEC3 (`aec3`) inside `audex-audio` to align system playback (`System` render reference) with microphone capture (`Mic`), suppressing acoustic speaker-to-microphone bleed before Silero VAD and worker IPC while preserving genuine double-talk, passing microphone frames through when system playback is idle (`<= 2%` idle CPU, `0 MB` idle VRAM), and keeping full shared-mode microphone coexistence with other Windows voice apps.
 - **Local GPU Inference & Process Isolation**: `ort` (ONNX Runtime Rust bindings with `load-dynamic`) bundling **`onnxruntime-directml 1.24.4`** (`onnxruntime.dll` + `DirectML.dll`, ~23.9 MB) alongside `audex.exe`, with opt-in user-installed CUDA EP and automatic CPU fallback. Based on Spike `#3` findings:
   - **On-demand child worker (`audex.exe --inference-worker`)**: Because dropping an in-process `ort::Session` still retains ~84–203 MB of D3D12/CUDA driver context, active ASR, remote diarization, and overlap separation execute in an on-demand child worker spawned on speech onset (or while Always-on listening is active) and exited after idle timeout, guaranteeing **`0 MB` idle VRAM** and keeping the resident tray + CPU Silero VAD parent process at ~34 MB RAM.
   - **Per-profile EP routing**: Dynamic INT8 models (`Zipformer`, `Moonshine`, `SenseVoice`, `Whisper int8`, `Parakeet int8`) and lightweight models (`Silero VAD v6.3` with 1 thread and spin-wait disabled, `pyannote-segmentation-3-0` int8, `3dspeaker_eres2net_base`) run on `CPUExecutionProvider` (`0 MB` VRAM, avoiding DirectML INT8 corruption/crashes and CUDA Memcpy slowdowns). Standard FP32/FP16 graphs (`Conv-TasNet`) run on DirectML or opt-in CUDA with CPU fallback; FP32 `Whisper` runs on opt-in CUDA with CPU fallback.
-  - **Pinned model catalog & two-stage overlap handling**: Seven pinned ONNX ASR profiles across Ultra-light, Balanced, and High-accuracy tiers (Streaming Zipformer EN, Streaming Zipformer EN/ZH, Moonshine Base EN, SenseVoice CJK+EN, Whisper Base int8 99-lang, Parakeet-TDT 0.6B v3 int8, Whisper Base FP32 / optional Large-v3-Turbo); Silero VAD v6.3 (MIT) for auto-listen; CPU `pyannote-segmentation-3-0` (MIT) + `3dspeaker_eres2net_base` (Apache-2.0) for remote diarization (`Remote 1` / `Remote 2`) and overlap detection, gating optional on-demand 2-speaker `convtasnet-libri2mix-16k-onnx` (CC-BY-SA-4.0, user-downloaded with attribution in UI) during detected overlaps and degrading cleanly to `[Overlap]` when uninstalled or >2 remote speakers overlap.
+  - **Pinned model catalog & dual-channel diarization / overlap handling**: Seven pinned ONNX ASR profiles across Ultra-light, Balanced, and High-accuracy tiers (Streaming Zipformer EN, Streaming Zipformer EN/ZH, Moonshine Base EN, SenseVoice CJK+EN, Whisper Base int8 99-lang, Parakeet-TDT 0.6B v3 int8, Whisper Base FP32 / optional Large-v3-Turbo); Silero VAD v6.3 (MIT) for auto-listen; CPU `pyannote-segmentation-3-0` (MIT) + `3dspeaker_eres2net_base` (Apache-2.0) for **dual-channel speaker diarization** across both microphone and system playback channels using neutral speaker labels (falling back to neutral channel labels when disabled or uninstalled, never hardcoding `"Me"`), gating optional on-demand 2-speaker `convtasnet-libri2mix-16k-onnx` (CC-BY-SA-4.0, user-downloaded with attribution in UI) during detected system-playback overlaps and degrading cleanly to `[Overlap]` when uninstalled or >2 speakers overlap.
   - **Filename summarization**: Pure-Rust zero-VRAM extractive keyphrase summarizer in `audex-core` (Unicode + CJK bigram scoring, Windows filename sanitization, `"Transcript"` fallback; zero neural summarizer overhead).
   - **Model acquisition**: Isolated `audex-inference::downloader` module using synchronous `ureq` with `rustls` (`ring` crypto provider, zero CMake/NASM build requirement on Windows), `rustls-platform-verifier` (Windows OS root certificate store verification, including corporate root CAs), `socks-proxy`, and Windows system/environment proxy discovery (`Win32_Networking_WinHttp` + `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`/`NO_PROXY`), with streaming progress, cancellation, and SHA-256 verification into `%LOCALAPPDATA%\Audex\models\`, plus zero-network offline local directory import (including `Silero VAD v6.3`). Automatic background download is strictly limited to `Silero VAD v6.3` (1.2 MB, MIT) when `Auto-listen` is active and VAD is uninstalled; all ASR profiles and optional add-on packs require explicit user-initiated download. Audio capture and transcription paths never open network connections.
 - **Concurrency & Runtime Model**: Pure OS threads + `crossbeam-channel` bounded pipelines (no async runtime such as `tokio`). Dedicated threads isolate real-time WASAPI capture callbacks, CPU Silero VAD, parent↔worker stdio IPC, user-triggered model downloads, and the Win32 UI message loop.
@@ -107,6 +107,7 @@ Generated with `cargo init` / Cargo workspace manifests. Direct runtime and test
 - `directories` — Standard Windows `%APPDATA%` and `%LOCALAPPDATA%` directory resolution — MIT OR Apache-2.0
 - `sha2` — SHA-256 checksums for versioned local migration and model download verification — MIT OR Apache-2.0
 - `rubato` — High-quality audio resampling to 16 kHz mono in `audex-audio` — MIT
+- `aec3` — Pure-Rust WebRTC Acoustic Echo Canceller 3 (AEC3) for speaker-to-microphone echo/bleed suppression in `audex-audio` — MIT OR BSD-3-Clause
 - `ort` — ONNX Runtime Rust bindings (`load-dynamic`) with DirectML, opt-in CUDA, and CPU execution providers in `audex-inference` — MIT OR Apache-2.0
 - `rustfft` — Pure-Rust FFT for Mel filterbank and spectrogram feature extraction in `audex-inference` — MIT OR Apache-2.0
 - `serde_json` — JSON parsing and serialization for model tokenizers, catalog manifests, and worker IPC messages — MIT OR Apache-2.0
@@ -154,11 +155,11 @@ audex/
         catalog.rs               # Pinned model catalog metadata, VRAM tiers, SHA-256 manifests, licenses
         config.rs                # Config schema & validation (V1 -> V2)
         migrations/              # Versioned incremental local config/state migrations (V1, V2, ...)
-        pipeline/                # Listening state machine, VAD gating, utterance assembly, overlap tagging
+        pipeline/                # Listening state machine, VAD gating, per-channel partial tracking, utterance assembly, overlap tagging
         storage/                 # Plain-text transcript formatting, extractive filename summarizer, safe atomic writer
         ports.rs                 # Traits implemented by audio, inference, and UI adapters
-    audex-audio/                 # WASAPI loopback + mic capture, rubato resampling, hot-plug recovery, RMS meters; depends only on audex-core
-    audex-inference/             # CPU Silero VAD, --inference-worker IPC & ASR/diarization/Conv-TasNet runners, isolated model downloader (auto Silero VAD + explicit ASR/add-ons); depends only on audex-core
+    audex-audio/                 # WASAPI loopback + mic capture, rubato resampling, WebRTC AEC3 echo suppression, hot-plug recovery, RMS meters; depends only on audex-core
+    audex-inference/             # CPU Silero VAD, --inference-worker IPC & ASR/dual-channel diarization/Conv-TasNet runners, isolated model downloader (auto Silero VAD + explicit ASR/add-ons); depends only on audex-core
     audex-ui/                    # Win32 tray, Settings & Model Catalog dialog, Direct2D/DirectWrite overlay; depends only on audex-core
     audex-app/                   # Thin binary entrypoint wiring adapters, HKCU Run autostart, and CLI flags (--inference-worker, --smoke, etc.)
 ```
@@ -179,7 +180,7 @@ Audex is user-installed Windows desktop software with no server address, no clou
 
 ## Data Migration
 
-- **Incrementally migrated data**: Local user configuration and state files under `%APPDATA%\Audex\` (`V1` creates the initial `config.toml` and migration metadata record; `V2` upgrades `config.toml` with MVP settings including `active_model_profile`, `subtitle_font_size`, `launch_at_signin`, `enable_remote_diarization`, `enable_overlap_separation`, `preferred_execution_provider`, and `idle_timeout_secs` while preserving all existing `V1` preferences).
+- **Incrementally migrated data**: Local user configuration and state files under `%APPDATA%\Audex\` (`V1` creates the initial `config.toml` and migration metadata record; `V2` upgrades `config.toml` with MVP settings including `active_model_profile`, `subtitle_font_size`, `launch_at_signin`, `enable_remote_diarization` (reused as the dual-channel multi-speaker diarization toggle to preserve `V2` compatibility without schema churn), `enable_overlap_separation`, `preferred_execution_provider`, and `idle_timeout_secs` while preserving all existing `V1` preferences). Always-on AEC3 in `audex-audio` requires no schema version bump.
   - **Method**: Incremental, sequential versioned migrations (`V1`, `V2`, ...) compiled into `audex-core/src/migrations/`.
   - **Tool**: Project-owned lightweight Rust sequential migration runner in `audex-core`. It applies unapplied versions in ascending order (supporting version skips), persists applied version numbers and SHA-256 checksums, stops with an error if a previously applied migration definition changed, and supports migrating up to a specified target version for automated migration testing.
   - **Where it runs**: On the user's Windows device automatically at application startup after install or upgrade; in throwaway temporary directories during integration and migration tests (also invocable via `task migrate`).
@@ -224,7 +225,7 @@ Git hooks are managed via native Git `core.hooksPath` pointing to `.githooks/` (
 |---|---|---|---|
 | Unit | Enabled | `cargo-nextest`, `rstest`, `mockall`, `proptest`, `cargo-llvm-cov` | Pure domain logic in `audex-core` (state machine, VAD gating, utterance assembly, config validation, filename sanitization). |
 | Component | Enabled | Direct2D + WIC WARP offscreen renderer + pixel baseline comparison (`**/__screenshots__/**`) | UI states, English screen text, HiDPI layout, and pixel regression baselines for tray/settings/subtitle rendering using test doubles for audio and inference. |
-| Integration | Enabled | `cargo-nextest`, `tempfile` | Cross-crate pipeline (`audex-core` + `audex-audio` resampler + `audex-inference` CPU test double + transcript storage + config loading) in throwaway directories. |
+| Integration | Enabled | `cargo-nextest`, `tempfile` | Cross-crate pipeline (`audex-core` + `audex-audio` resampler and AEC3 bleed/double-talk processor + `audex-inference` CPU test double and dual-channel diarizer + transcript storage + config loading) in throwaway directories. |
 | Contract | Skipped | — | Not applicable: single standalone desktop executable with no separate services or external API callers. |
 | End-to-end (incl. Smoke) | Enabled | `assert_cmd` + real compiled `audex.exe` on Windows | Launches `audex.exe` in a throwaway profile directory, verifying startup migrations, initialization, user journeys, and clean exit (`--smoke` / desktop smoke check). |
 | Performance and load | Enabled | `criterion` + sustained audio-replay resource harness | Runs via `/perf-test` manual workflow on GitHub `windows-2025` (`$0`/month) for CPU latency, idle RAM, and idle CPU, plus local `task perf` on the developer's GPU for CUDA/DirectML VRAM and latency verification. |
@@ -305,4 +306,4 @@ No staging environment exists, so six timings are active. Public GitHub reposito
 - **Custom secrets**: None required (no CI AI reviewer API key, no cloud deployment credentials, no external test accounts). Built-in `GITHUB_TOKEN` with least-privilege job permissions handles PR risk labeling, `risk-gate`, CodeQL SARIF upload, and GitHub Releases asset publishing.
 - **External test accounts**: None.
 
-Last changed: #15 (2026-12-15)
+Last changed: #20 (2026-12-15)
