@@ -2954,4 +2954,128 @@ mod tests {
         let snaps = snapshots.lock().expect("read snapshots");
         assert_eq!(snaps.last(), Some(&after_empty_final));
     }
+
+    #[test]
+    fn repro_fallback_notification_strips_raw_ort_cpp_paths_and_fits_tray_limit() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = AppConfig {
+            output_dir: Some(temp.path().join("Transcripts")),
+            execution_provider: ExecutionProvider::Cuda,
+            ..AppConfig::default()
+        };
+
+        let vad = MockVoiceActivityDetector::new();
+        let inference = MockInferenceBackend::new();
+        let overlay = MockOverlayPresenter::new();
+
+        let tray_notes = Arc::new(Mutex::new(Vec::new()));
+        let note_log = Arc::clone(&tray_notes);
+        let mut tray = MockTrayNotifier::new();
+        tray.expect_notify().returning(move |note| {
+            note_log.lock().expect("lock tray notes").push(note.clone());
+            Ok(())
+        });
+
+        let mut coord = SessionCoordinator::new(
+            config,
+            test_paths(temp.path()),
+            vad,
+            inference,
+            overlay,
+            tray,
+        );
+
+        let raw_ort_error = r#"CUDA initialization failed for 'whisper-base-fp32-gpu' (E:\_work\1\s\onnxruntime\core\session\provider_bridge_ort.cc:1548 onnxruntime::ProviderLibrary::Get [ONNXRuntimeError] : 1 : FAIL : LoadLibrary failed with error 126 "" when trying to load "onnxruntime_providers_cuda.dll"); fell back to CPU"#;
+        coord
+            .report_worker_fallback(raw_ort_error)
+            .expect("report worker fallback");
+
+        let notes = tray_notes.lock().expect("read tray notes");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].level, NotificationLevel::Warning);
+        assert!(
+            !notes[0].body.contains("provider_bridge_ort"),
+            "notification body must strip raw C++ ORT source paths: {}",
+            notes[0].body
+        );
+        assert!(
+            !notes[0].body.contains(r"E:\_work"),
+            "notification body must strip raw Windows CI build paths: {}",
+            notes[0].body
+        );
+        assert!(
+            notes[0].body.contains("CPU"),
+            "notification body must mention CPU fallback: {}",
+            notes[0].body
+        );
+        assert!(
+            notes[0].body.chars().count() <= 180,
+            "notification body must fit 180-char tray limit (got {}): {}",
+            notes[0].body.chars().count(),
+            notes[0].body
+        );
+    }
+
+    #[test]
+    fn repro_fallback_notification_deduplicates_until_model_or_ep_changes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = AppConfig {
+            output_dir: Some(temp.path().join("Transcripts")),
+            execution_provider: ExecutionProvider::Cuda,
+            ..AppConfig::default()
+        };
+
+        let vad = MockVoiceActivityDetector::new();
+        let mut inference = MockInferenceBackend::new();
+        inference.expect_is_worker_running().returning(|| false);
+        let overlay = MockOverlayPresenter::new();
+
+        let tray_notes = Arc::new(Mutex::new(Vec::new()));
+        let note_log = Arc::clone(&tray_notes);
+        let mut tray = MockTrayNotifier::new();
+        tray.expect_notify().returning(move |note| {
+            note_log.lock().expect("lock tray notes").push(note.clone());
+            Ok(())
+        });
+
+        let mut coord = SessionCoordinator::new(
+            config.clone(),
+            test_paths(temp.path()),
+            vad,
+            inference,
+            overlay,
+            tray,
+        );
+
+        coord
+            .report_worker_fallback("CUDA provider unavailable")
+            .expect("first fallback report");
+        coord
+            .report_worker_fallback("CUDA provider unavailable")
+            .expect("duplicate fallback report");
+
+        assert_eq!(
+            tray_notes.lock().expect("read tray notes").len(),
+            1,
+            "repeated fallback for unchanged (model, EP) must deduplicate"
+        );
+
+        let updated_config = AppConfig {
+            execution_provider: ExecutionProvider::DirectMl,
+            ..config
+        };
+        coord
+            .apply_config_update(updated_config)
+            .expect("update execution provider");
+
+        coord
+            .report_worker_fallback("DirectML initialization failed")
+            .expect("fallback report after EP change");
+
+        assert_eq!(
+            tray_notes.lock().expect("read tray notes").len(),
+            2,
+            "changing execution_provider must reset fallback deduplication"
+        );
+    }
 }

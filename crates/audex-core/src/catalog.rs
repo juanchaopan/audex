@@ -1223,4 +1223,10 @@ mod tests {
             crate::pipeline::MISSING_MODELS_ERROR_REASON
         );
     }
+
+    #[test]
+    fn repro_whisper_fp32_catalog_defaults_to_directml() {
+        let profile = find_profile("whisper-base-fp32-gpu").expect("whisper-base-fp32-gpu profile");
+        assert_eq!(profile.default_ep, ExecutionProvider::DirectMl);
+    }
 }

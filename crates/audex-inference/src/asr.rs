@@ -2922,4 +2922,86 @@ mod tests {
             "redundant standalone chunked decode must not run when streaming text is empty"
         );
     }
+
+    #[test]
+    fn repro_whisper_prompt_does_not_hardcode_english_token() {
+        let json = serde_json::json!({
+            "model": {
+                "vocab": {
+                    "<|startoftranscript|>": 50258,
+                    "<|en|>": 50259,
+                    "<|zh|>": 50260,
+                    "<|transcribe|>": 50359,
+                    "<|notimestamps|>": 50363
+                }
+            }
+        })
+        .to_string();
+        let tok = TextTokenizer::from_hf_json_str(&json).expect("parse whisper vocab");
+        let prompt = build_whisper_prompt_tokens(&tok, None);
+        assert!(
+            !prompt.contains(&50_259),
+            "Whisper prompt must not hardcode <|en|> (50259): {prompt:?}"
+        );
+        assert_eq!(prompt.first(), Some(&50_258));
+    }
+
+    #[test]
+    fn repro_worker_gating_rejects_ambient_noise_floor_and_single_frame_spike() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut engine = make_stub_engine_with_options(
+            false,
+            false,
+            SpeakerDiarizer::disabled(),
+            Arc::clone(&calls),
+        );
+
+        let mut emitted = Vec::new();
+        let mut timestamp_ms = 0_u64;
+
+        // 60 chunks (~1.92 s) of ambient -52 dBFS noise floor.
+        for _ in 0..60 {
+            emitted.extend(
+                engine
+                    .process_audio(&constant_chunk(AudioSource::Mic, timestamp_ms, 0.0025, 512))
+                    .expect("process ambient noise chunk"),
+            );
+            timestamp_ms += 32;
+        }
+        // 30 silent chunks (~0.96 s).
+        for _ in 0..30 {
+            emitted.extend(
+                engine
+                    .process_audio(&constant_chunk(AudioSource::Mic, timestamp_ms, 0.0, 512))
+                    .expect("process silence chunk after ambient noise"),
+            );
+            timestamp_ms += 32;
+        }
+        // 1 single-frame spike chunk surrounded by silence.
+        emitted.extend(
+            engine
+                .process_audio(&constant_chunk(AudioSource::Mic, timestamp_ms, 0.02, 512))
+                .expect("process single-frame spike chunk"),
+        );
+        timestamp_ms += 32;
+        for _ in 0..30 {
+            emitted.extend(
+                engine
+                    .process_audio(&constant_chunk(AudioSource::Mic, timestamp_ms, 0.0, 512))
+                    .expect("process silence chunk after spike"),
+            );
+            timestamp_ms += 32;
+        }
+        emitted.extend(engine.flush_session().expect("flush session"));
+
+        assert!(
+            emitted.is_empty(),
+            "ambient noise floor and single-frame spike must emit zero Partial/Final events, got: {emitted:?}"
+        );
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            0,
+            "ambient noise floor and single-frame spike must not invoke chunked ASR decode"
+        );
+    }
 }

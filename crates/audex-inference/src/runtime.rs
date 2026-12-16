@@ -720,4 +720,13 @@ mod tests {
         assert!(matches!(err, InferenceError::ModelFileMissing { .. }));
         assert!(err.to_string().contains("Required model file not found"));
     }
+
+    #[test]
+    fn repro_whisper_fp32_directml_setting_routes_encoder_to_directml() {
+        let plan = resolve_execution_provider("whisper-base-fp32-gpu", ExecutionProvider::DirectMl);
+        assert_eq!(plan.primary_ep, ExecutionProvider::DirectMl);
+        assert!(plan.fallback_to_cpu);
+        assert!(plan.disable_mem_pattern);
+        assert!(plan.sequential_execution);
+    }
 }
