@@ -18,12 +18,12 @@ Audex must run local speech-to-text on Windows 10/11 x64 across NVIDIA CUDA and 
 
 ## Decision
 
-1. **Runtime & Per-Profile EP Routing**: Standardize on `ort` (`load-dynamic`) bundling **`onnxruntime-directml 1.24.4`** (~23.9 MB) with opt-in CUDA EP and automatic CPU fallback. Route dynamic INT8 models (`Zipformer`, `Moonshine`, `SenseVoice`, `Whisper int8`, `Parakeet int8`) and lightweight CPU models (`Silero VAD v6.3` with 1 thread and spin-wait disabled, `pyannote-segmentation-3-0`, `3dspeaker_eres2net_base`) to `CPUExecutionProvider`; route standard FP32/FP16 graphs (`Conv-TasNet`) to DirectML or opt-in CUDA with CPU fallback; route FP32 `Whisper` to opt-in CUDA with CPU fallback (`WhisperBeamSearch` is unsupported on DirectML).
+1. **Runtime & Per-Profile EP Routing**: Standardize on `ort` (`load-dynamic`) bundling **`onnxruntime-directml 1.24.4`** (~23.9 MB) with opt-in CUDA EP (guarded by the cached 5-step pre-flight check in ADR `0017`) and automatic CPU fallback. Route dynamic INT8 models (`Zipformer`, `Moonshine`, `SenseVoice`, `Whisper int8`, `Parakeet int8`) and lightweight CPU models (`Silero VAD v6.3` with 1 thread and spin-wait disabled, `pyannote-segmentation-3-0`, `3dspeaker_eres2net_base`) to `CPUExecutionProvider`; route standard FP32/FP16 graphs (`Conv-TasNet`) to DirectML or opt-in CUDA with CPU fallback; route FP32 `Whisper` (`whisper-base-fp32-gpu`) to Hybrid `DirectML (HighPerformance)` Encoder + `CPU` Decoder on bundled DirectML, or full `CUDA` Encoder + Decoder when CUDA pre-flight passes, with `CPU` fallback (see ADR `0017` and Spike `#21`).
 2. **Pinned VAD**: `snakers4/silero-vad` `v6.3` (`silero_vad_16k_op15.onnx`, 1.2 MB, MIT).
 3. **Pinned ASR Catalog** (all Hugging Face revisions pinned by commit SHA and verified by SHA-256 on download/import):
    - **Ultra-light (`<= 300 MB`)**: Streaming Zipformer EN (`Apache-2.0`), Streaming Zipformer EN/ZH (`Apache-2.0`), Moonshine Base EN (`MIT`), SenseVoice CJK+EN (`FunAudioLLM` with attribution), Whisper Base int8 99-lang (`Apache-2.0 / MIT`).
    - **Balanced (`<= 600 MB`)**: Parakeet-TDT 0.6B v3 int8 25-EU-lang (`CC-BY-4.0`).
-   - **High-accuracy (`<= 2 GB`)**: Whisper Base FP32 opt-in CUDA & optional Whisper Large-v3-Turbo (`Apache-2.0 / MIT`).
+   - **High-accuracy (`<= 2 GB`)**: Whisper Base FP32 (`Hybrid DirectML Encoder + CPU Decoder` / opt-in `CUDA` / `CPU` fallback) & optional Whisper Large-v3-Turbo (`Apache-2.0 / MIT`).
 4. **Overlapping Speech & Remote Diarization**: Adopt the two-stage overlap-gated pipeline (`pyannote-segmentation-3-0` + `3dspeaker_eres2net_base` on CPU; optional `Conv-TasNet` on DirectML/CUDA/CPU during detected 2-speaker overlaps; `[Overlap]` graceful degradation).
 
 ## Reasons
@@ -41,4 +41,4 @@ Audex must run local speech-to-text on Windows 10/11 x64 across NVIDIA CUDA and 
 
 - If a future `onnxruntime-directml` release fixes `DynamicQuantizeLinear` / `MatMulInteger` correctness and performance on GPU, or if ONNX Runtime provides a lightweight cross-driver CUDA distribution.
 
-Last changed: #4 (2026-12-14)
+Last changed: #22 (2026-12-15)
