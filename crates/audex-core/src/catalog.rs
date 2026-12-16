@@ -22,7 +22,8 @@ pub const SILERO_VAD_PROFILE_ID: &str = "silero-vad-v6.3";
 /// Default active ASR profile ID for new V2 configurations.
 pub const DEFAULT_ASR_PROFILE_ID: &str = "streaming-bilingual-zh-en";
 
-/// Pinned catalog ID for the optional remote multi-speaker diarization pack.
+/// Pinned catalog ID for the optional dual-channel multi-speaker diarization pack.
+/// Retained as `"remote-diarization-pack"` so existing local model caches remain valid.
 pub const REMOTE_DIARIZATION_PROFILE_ID: &str = "remote-diarization-pack";
 
 /// Pinned catalog ID for the optional 2-speaker overlap separation model.
@@ -36,7 +37,7 @@ pub enum ModelKind {
     Vad,
     /// Automatic speech recognition model.
     Asr,
-    /// Remote speaker segmentation and embedding pack.
+    /// Speaker segmentation and embedding pack.
     Diarization,
     /// Two-speaker overlapping speech separation model.
     OverlapSeparation,
@@ -50,7 +51,7 @@ pub enum SpeedMode {
     Streaming,
     /// Utterance-chunked inference running after speech pauses or window boundaries.
     Chunked,
-    /// Sliding-window inference (remote speaker diarization).
+    /// Sliding-window inference (speaker diarization).
     Windowed,
     /// On-demand inference gated by detected 2-speaker overlap windows.
     OverlapGated,
@@ -753,7 +754,7 @@ const CATALOG: &[ModelProfileSpec] = &[
     },
     ModelProfileSpec {
         id: REMOTE_DIARIZATION_PROFILE_ID,
-        display_name: "Remote Speaker Diarization (pyannote + 3dspeaker)",
+        display_name: "Speaker Diarization (pyannote + 3dspeaker)",
         kind: ModelKind::Diarization,
         tier: None,
         vram_label: "Add-on (0 MB VRAM)",
@@ -924,6 +925,12 @@ mod tests {
                 assert!(!file.relative_path.contains('\\'));
             }
         }
+        let diarization = find_profile(REMOTE_DIARIZATION_PROFILE_ID).expect("diarization profile");
+        assert_eq!(diarization.id, "remote-diarization-pack");
+        assert_eq!(
+            diarization.display_name,
+            "Speaker Diarization (pyannote + 3dspeaker)"
+        );
     }
 
     #[test]

@@ -2,13 +2,13 @@
 //! and overlap-gated 2-speaker speech separation (`Conv-TasNet`).
 //!
 //! Processing rules (`.docs/design/rules.md` Section 4):
-//! - Disabled/uninstalled diarization -> single `SpeakerLabel::Remote` segment (`overlap: false`).
+//! - Disabled/uninstalled diarization -> single `SpeakerLabel::System` segment (`overlap: false`).
 //! - Single active remote speaker -> 3dspeaker embedding clustered into `Remote 1`, `Remote 2`, ...
 //! - 2-speaker overlap + `Conv-TasNet` loaded -> separates 4 s (`64_000`-sample) overlap-add
 //!   chunks with cross-correlation permutation alignment into 2 streams, clusters each stream,
 //!   and returns both marked `overlap: true`.
 //! - 2-speaker overlap without `Conv-TasNet` (or if `Conv-TasNet` errors), OR >2 simultaneous
-//!   remote speakers -> degrades cleanly to a single `SpeakerLabel::Remote` segment marked
+//!   remote speakers -> degrades cleanly to a single `SpeakerLabel::System` segment marked
 //!   `overlap: true` (`[Overlap]`) without polluting speaker centroids.
 
 use std::path::Path;
@@ -177,10 +177,10 @@ impl SpeakerClusterer {
     }
 
     /// Assigns `embedding` to the closest matching speaker cluster or opens a new cluster,
-    /// returning `SpeakerLabel::RemoteSpeaker(1..=255)`.
+    /// returning `SpeakerLabel::Speaker(1..=255)`.
     pub fn assign_speaker(&mut self, embedding: &[f32]) -> SpeakerLabel {
         let Some(unit) = l2_normalize(embedding) else {
-            return SpeakerLabel::Remote;
+            return SpeakerLabel::System;
         };
 
         let mut best_idx: Option<usize> = None;
@@ -201,7 +201,7 @@ impl SpeakerClusterer {
         }
 
         if self.centroids.len() >= usize::from(u8::MAX) {
-            return best_idx.map_or(SpeakerLabel::Remote, speaker_label_from_index);
+            return best_idx.map_or(SpeakerLabel::System, speaker_label_from_index);
         }
 
         let new_idx = self.centroids.len();
@@ -226,7 +226,7 @@ impl SpeakerClusterer {
 
 fn speaker_label_from_index(idx: usize) -> SpeakerLabel {
     let id = u8::try_from(idx.saturating_add(1)).unwrap_or(u8::MAX);
-    SpeakerLabel::RemoteSpeaker(id)
+    SpeakerLabel::Speaker(id)
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -630,7 +630,7 @@ impl std::fmt::Debug for RemoteDiarizer {
 }
 
 impl RemoteDiarizer {
-    /// Creates a disabled diarizer that passes remote audio through as `SpeakerLabel::Remote`.
+    /// Creates a disabled diarizer that passes remote audio through as `SpeakerLabel::System`.
     pub fn disabled() -> Self {
         Self {
             segmenter: None,
@@ -772,7 +772,7 @@ impl RemoteDiarizer {
             return Ok(vec![RemoteSegment {
                 start_sample,
                 end_sample,
-                speaker: SpeakerLabel::Remote,
+                speaker: SpeakerLabel::System,
                 overlap: false,
                 audio: audio_16k.to_vec(),
             }]);
@@ -831,7 +831,7 @@ impl RemoteDiarizer {
                 Ok(vec![RemoteSegment {
                     start_sample,
                     end_sample,
-                    speaker: SpeakerLabel::Remote,
+                    speaker: SpeakerLabel::System,
                     overlap: true,
                     audio: audio_16k.to_vec(),
                 }])
@@ -839,7 +839,7 @@ impl RemoteDiarizer {
             OverlapState::MultiSpeakerOverlap => Ok(vec![RemoteSegment {
                 start_sample,
                 end_sample,
-                speaker: SpeakerLabel::Remote,
+                speaker: SpeakerLabel::System,
                 overlap: true,
                 audio: audio_16k.to_vec(),
             }]),
@@ -848,7 +848,7 @@ impl RemoteDiarizer {
 
     fn identify_speaker(&mut self, audio_16k: &[f32]) -> Result<SpeakerLabel, InferenceError> {
         let Some(embedder) = self.embedder.as_mut() else {
-            return Ok(SpeakerLabel::Remote);
+            return Ok(SpeakerLabel::System);
         };
         let emb = embedder.extract_embedding(audio_16k)?;
         Ok(self.clusterer.assign_speaker(&emb))
@@ -998,12 +998,12 @@ mod tests {
         let mut clusterer = SpeakerClusterer::new(f32::NAN);
         assert_eq!(
             clusterer.assign_speaker(&[f32::NAN, 1.0]),
-            SpeakerLabel::Remote
+            SpeakerLabel::System
         );
         assert_eq!(clusterer.speaker_count(), 0);
         assert_eq!(
             clusterer.assign_speaker(&[1.0, 0.0]),
-            SpeakerLabel::RemoteSpeaker(1)
+            SpeakerLabel::Speaker(1)
         );
 
         let norm = peak_normalize(vec![f32::NAN, f32::INFINITY, -0.25, 0.5]);
@@ -1070,19 +1070,19 @@ mod tests {
         let mut clusterer = SpeakerClusterer::new(0.75);
         assert_eq!(
             clusterer.assign_speaker(&[1.0, 0.0, 0.0]),
-            SpeakerLabel::RemoteSpeaker(1)
+            SpeakerLabel::Speaker(1)
         );
         assert_eq!(
             clusterer.assign_speaker(&[0.0, 1.0, 0.0]),
-            SpeakerLabel::RemoteSpeaker(2)
+            SpeakerLabel::Speaker(2)
         );
         assert_eq!(
             clusterer.assign_speaker(&[0.98, 0.05, 0.0]),
-            SpeakerLabel::RemoteSpeaker(1)
+            SpeakerLabel::Speaker(1)
         );
         assert_eq!(
             clusterer.assign_speaker(&[0.05, 0.99, 0.0]),
-            SpeakerLabel::RemoteSpeaker(2)
+            SpeakerLabel::Speaker(2)
         );
         assert_eq!(clusterer.speaker_count(), 2);
 
@@ -1101,7 +1101,7 @@ mod tests {
         assert_eq!(segs.len(), 1);
         assert_eq!(segs[0].start_sample, 1_000);
         assert_eq!(segs[0].end_sample, 4_200);
-        assert_eq!(segs[0].speaker, SpeakerLabel::Remote);
+        assert_eq!(segs[0].speaker, SpeakerLabel::System);
         assert!(!segs[0].overlap);
     }
 
@@ -1126,11 +1126,11 @@ mod tests {
             .process_window(8_000, &vec![0.3_f32; 4_000])
             .expect("spk1 again");
 
-        assert_eq!(spk1[0].speaker, SpeakerLabel::RemoteSpeaker(1));
+        assert_eq!(spk1[0].speaker, SpeakerLabel::Speaker(1));
         assert!(!spk1[0].overlap);
-        assert_eq!(spk2[0].speaker, SpeakerLabel::RemoteSpeaker(2));
+        assert_eq!(spk2[0].speaker, SpeakerLabel::Speaker(2));
         assert!(!spk2[0].overlap);
-        assert_eq!(spk1_again[0].speaker, SpeakerLabel::RemoteSpeaker(1));
+        assert_eq!(spk1_again[0].speaker, SpeakerLabel::Speaker(1));
     }
 
     #[test]
@@ -1154,8 +1154,8 @@ mod tests {
             .expect("separate 2-speaker overlap");
 
         assert_eq!(segs.len(), 2);
-        assert_eq!(segs[0].speaker, SpeakerLabel::RemoteSpeaker(1));
-        assert_eq!(segs[1].speaker, SpeakerLabel::RemoteSpeaker(2));
+        assert_eq!(segs[0].speaker, SpeakerLabel::Speaker(1));
+        assert_eq!(segs[1].speaker, SpeakerLabel::Speaker(2));
         assert!(segs[0].overlap);
         assert!(segs[1].overlap);
         assert_eq!(segs[0].audio.len(), 80_000);
@@ -1191,7 +1191,7 @@ mod tests {
                 .expect("degrade 2-speaker overlap cleanly");
             assert_eq!(segs.len(), 1);
             assert!(segs[0].overlap);
-            assert_eq!(segs[0].speaker, SpeakerLabel::Remote);
+            assert_eq!(segs[0].speaker, SpeakerLabel::System);
             assert_eq!(
                 diarizer.clusterer.speaker_count(),
                 0,
@@ -1217,6 +1217,6 @@ mod tests {
             .expect("degrade 3+ speaker overlap");
         assert_eq!(segs.len(), 1);
         assert!(segs[0].overlap);
-        assert_eq!(segs[0].speaker, SpeakerLabel::Remote);
+        assert_eq!(segs[0].speaker, SpeakerLabel::System);
     }
 }

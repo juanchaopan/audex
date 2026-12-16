@@ -244,8 +244,8 @@ pub fn write_audio_samples<W: Write + ?Sized>(
     frame.extend_from_slice(&len_u32.to_le_bytes());
     frame.push(FRAME_KIND_PCM_AUDIO);
     frame.push(match source {
-        AudioSource::Me => AUDIO_SOURCE_ME,
-        AudioSource::Remote => AUDIO_SOURCE_REMOTE,
+        AudioSource::Mic => AUDIO_SOURCE_ME,
+        AudioSource::System => AUDIO_SOURCE_REMOTE,
     });
     frame.extend_from_slice(&timestamp_ms.to_le_bytes());
     frame.extend_from_slice(&sample_count.to_le_bytes());
@@ -400,8 +400,8 @@ fn decode_audio_chunk(body: &[u8]) -> Result<IpcAudioChunk, IpcError> {
     }
 
     let source = match body[0] {
-        AUDIO_SOURCE_ME => AudioSource::Me,
-        AUDIO_SOURCE_REMOTE => AudioSource::Remote,
+        AUDIO_SOURCE_ME => AudioSource::Mic,
+        AUDIO_SOURCE_REMOTE => AudioSource::System,
         tag => return Err(IpcError::InvalidAudioSource { tag }),
     };
 
@@ -483,17 +483,17 @@ mod tests {
 
         let chunks = vec![
             IpcAudioChunk {
-                source: AudioSource::Me,
+                source: AudioSource::Mic,
                 timestamp_ms: 1_234,
                 samples: vec![0.0_f32, -0.5, 0.25, 1.0],
             },
             IpcAudioChunk {
-                source: AudioSource::Remote,
+                source: AudioSource::System,
                 timestamp_ms: 5_678,
                 samples: vec![-1.0_f32, 0.125, -0.75],
             },
             IpcAudioChunk {
-                source: AudioSource::Remote,
+                source: AudioSource::System,
                 timestamp_ms: 9_000,
                 samples: Vec::new(),
             },
@@ -537,15 +537,15 @@ mod tests {
                 fallback_reason: Some("CUDA unavailable; fell back to CPU".to_owned()),
             },
             WorkerResponse::Partial {
-                source: AudioSource::Me,
-                speaker_label: SpeakerLabel::Me,
+                source: AudioSource::Mic,
+                speaker_label: SpeakerLabel::Mic,
                 text: "Hello".to_owned(),
                 timestamp_ms: 500,
                 overlap: false,
             },
             WorkerResponse::Final {
-                source: AudioSource::Remote,
-                speaker_label: SpeakerLabel::RemoteSpeaker(2),
+                source: AudioSource::System,
+                speaker_label: SpeakerLabel::Speaker(2),
                 text: "Confirmed".to_owned(),
                 timestamp_ms: 1_250,
                 overlap: true,
@@ -617,7 +617,7 @@ mod tests {
         ));
 
         let mut audio_wire = Vec::new();
-        write_audio_samples(&mut audio_wire, AudioSource::Me, 1, &[0.0]).expect("write audio");
+        write_audio_samples(&mut audio_wire, AudioSource::Mic, 1, &[0.0]).expect("write audio");
         assert!(matches!(
             read_worker_response(&mut Cursor::new(audio_wire)),
             Err(IpcError::UnexpectedFrameKind {

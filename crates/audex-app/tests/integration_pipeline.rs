@@ -198,34 +198,34 @@ impl InferenceBackend for RecordingInferenceBackend {
         self.seen_frames.push((frame.source, frame.timestamp_ms));
 
         let events = match (frame.source, frame.timestamp_ms) {
-            (AudioSource::Me, 1_500) => vec![UtteranceEvent {
-                source: AudioSource::Me,
-                speaker: SpeakerLabel::Me,
+            (AudioSource::Mic, 1_500) => vec![UtteranceEvent {
+                source: AudioSource::Mic,
+                speaker: SpeakerLabel::Mic,
                 text: "Let's confirm the Q4 release checklist before wrapping up.".to_owned(),
                 is_final: true,
                 overlap: false,
                 timestamp_ms: 1_500,
             }],
-            (AudioSource::Remote, 1_532) => vec![UtteranceEvent {
-                source: AudioSource::Remote,
-                speaker: SpeakerLabel::RemoteSpeaker(1),
+            (AudioSource::System, 1_532) => vec![UtteranceEvent {
+                source: AudioSource::System,
+                speaker: SpeakerLabel::Speaker(1),
                 text: "DirectML idle VRAM stays at 0 MB after worker shutdown.".to_owned(),
                 is_final: true,
                 overlap: false,
                 timestamp_ms: 1_532,
             }],
-            (AudioSource::Remote, 1_564) => vec![
+            (AudioSource::System, 1_564) => vec![
                 UtteranceEvent {
-                    source: AudioSource::Remote,
-                    speaker: SpeakerLabel::RemoteSpeaker(2),
+                    source: AudioSource::System,
+                    speaker: SpeakerLabel::Speaker(2),
                     text: "Windows installer upgrade verification is complete.".to_owned(),
                     is_final: true,
                     overlap: true,
                     timestamp_ms: 1_564,
                 },
                 UtteranceEvent {
-                    source: AudioSource::Me,
-                    speaker: SpeakerLabel::Me,
+                    source: AudioSource::Mic,
+                    speaker: SpeakerLabel::Mic,
                     text: "Shipping the build tonight".to_owned(),
                     is_final: false,
                     overlap: false,
@@ -239,8 +239,8 @@ impl InferenceBackend for RecordingInferenceBackend {
 
     fn flush_session(&mut self) -> Result<Vec<UtteranceEvent>, PortError> {
         Ok(vec![UtteranceEvent {
-            source: AudioSource::Me,
-            speaker: SpeakerLabel::Me,
+            source: AudioSource::Mic,
+            speaker: SpeakerLabel::Mic,
             text: "Shipping the build tonight.".to_owned(),
             is_final: true,
             overlap: false,
@@ -312,11 +312,11 @@ fn full_mvp_cross_crate_pipeline_migrates_replays_renders_saves_and_releases_wor
 
     // Step 2: Queue 1.5 s pre-speech silent frames followed by Me + Remote speech onset.
     let capture = DualStubAudioCapture::with_defaults();
-    capture.push_silence(AudioSource::Me, 1, 100);
-    capture.push_silence(AudioSource::Remote, 1, 200);
-    capture.push_silence(AudioSource::Me, 1, 900);
-    capture.push_tone(AudioSource::Me, 440.0, 0.5, 1, 1_500);
-    capture.push_tone(AudioSource::Remote, 520.0, 0.5, 2, 1_532);
+    capture.push_silence(AudioSource::Mic, 1, 100);
+    capture.push_silence(AudioSource::System, 1, 200);
+    capture.push_silence(AudioSource::Mic, 1, 900);
+    capture.push_tone(AudioSource::Mic, 440.0, 0.5, 1, 1_500);
+    capture.push_tone(AudioSource::System, 520.0, 0.5, 2, 1_532);
 
     let vad = EnergyVad::default();
     let backend = RecordingInferenceBackend::default();
@@ -362,7 +362,7 @@ fn full_mvp_cross_crate_pipeline_migrates_replays_renders_saves_and_releases_wor
         "expected YYYYMMDDHHMM <summary>.txt, got {file_name}"
     );
     let after_first = fs::read_to_string(&transcript_path).expect("read after first sentence");
-    assert!(after_first.contains("[20:31] Me: Let's confirm the Q4 release checklist"));
+    assert!(after_first.contains("[20:31] Mic: Let's confirm the Q4 release checklist"));
 
     // Feed remaining Remote frames producing Remote 1, Remote 2 [Overlap], and a live partial
     // (totaling 4 live subtitle lines).
@@ -373,17 +373,17 @@ fn full_mvp_cross_crate_pipeline_migrates_replays_renders_saves_and_releases_wor
     let snapshot = coordinator.subtitle_snapshot();
     assert!(snapshot.visible);
     assert_eq!(snapshot.lines.len(), 4);
-    assert_eq!(snapshot.lines[0].speaker, SpeakerLabel::Me);
-    assert_eq!(snapshot.lines[1].speaker, SpeakerLabel::RemoteSpeaker(1));
-    assert_eq!(snapshot.lines[2].speaker, SpeakerLabel::RemoteSpeaker(2));
+    assert_eq!(snapshot.lines[0].speaker, SpeakerLabel::Mic);
+    assert_eq!(snapshot.lines[1].speaker, SpeakerLabel::Speaker(1));
+    assert_eq!(snapshot.lines[2].speaker, SpeakerLabel::Speaker(2));
     assert!(snapshot.lines[2].overlap);
     assert!(!snapshot.lines[3].is_final);
 
     // Verify per-sentence flush persisted Remote 1 and Remote 2 [Overlap] already.
     let mid_session = fs::read_to_string(&transcript_path).expect("read mid-session");
-    assert!(mid_session.contains("[20:31] Remote 1: DirectML idle VRAM stays at 0 MB"));
+    assert!(mid_session.contains("[20:31] Speaker 1: DirectML idle VRAM stays at 0 MB"));
     assert!(mid_session.contains(
-        "[20:31] Remote 2 [Overlap]: Windows installer upgrade verification is complete."
+        "[20:31] Speaker 2 [Overlap]: Windows installer upgrade verification is complete."
     ));
 
     // Step 3: Advance 30 s silence -> session ends, flushes partial, hides overlay, worker stays warm.
@@ -398,7 +398,7 @@ fn full_mvp_cross_crate_pipeline_migrates_replays_renders_saves_and_releases_wor
 
     let final_body = fs::read_to_string(&transcript_path).expect("read final transcript");
     assert!(final_body.contains("# Audex Transcript"));
-    assert!(final_body.contains("[20:31] Me: Shipping the build tonight."));
+    assert!(final_body.contains("[20:31] Mic: Shipping the build tonight."));
 
     // Step 4: Advance 60 s idle -> worker shuts down cleanly to release VRAM to 0 MB.
     let idle_actions = coordinator.on_tick(1_564 + 60_000).expect("60 s idle tick");
@@ -414,10 +414,10 @@ fn full_mvp_cross_crate_pipeline_migrates_replays_renders_saves_and_releases_wor
     assert_eq!(
         &backend.seen_frames[..4],
         &[
-            (AudioSource::Me, 100),
-            (AudioSource::Remote, 200),
-            (AudioSource::Me, 900),
-            (AudioSource::Me, 1_500),
+            (AudioSource::Mic, 100),
+            (AudioSource::System, 200),
+            (AudioSource::Mic, 900),
+            (AudioSource::Mic, 1_500),
         ]
     );
 
@@ -465,8 +465,8 @@ fn real_inference_worker_subprocess_round_trips_via_child_worker_backend() {
     assert_eq!(info.active_ep, ExecutionProvider::Cpu);
 
     let stub = DualStubAudioCapture::with_defaults();
-    stub.push_tone(AudioSource::Me, 440.0, 0.35, 3, 100);
-    stub.push_tone(AudioSource::Remote, 520.0, 0.35, 3, 200);
+    stub.push_tone(AudioSource::Mic, 440.0, 0.35, 3, 100);
+    stub.push_tone(AudioSource::System, 520.0, 0.35, 3, 200);
 
     let mut all_events = Vec::new();
     while let Ok(frame) = stub.frames_receiver().try_recv() {
@@ -484,13 +484,13 @@ fn real_inference_worker_subprocess_round_trips_via_child_worker_backend() {
     assert!(
         all_events
             .iter()
-            .any(|e| e.source == AudioSource::Me && e.is_final && !e.text.is_empty()),
+            .any(|e| e.source == AudioSource::Mic && e.is_final && !e.text.is_empty()),
         "expected finalized Me utterance from real worker, got: {all_events:?}"
     );
     assert!(
         all_events
             .iter()
-            .any(|e| e.source == AudioSource::Remote && e.is_final && !e.text.is_empty()),
+            .any(|e| e.source == AudioSource::System && e.is_final && !e.text.is_empty()),
         "expected finalized Remote utterance from real worker, got: {all_events:?}"
     );
 
@@ -615,8 +615,8 @@ fn assert_persisted_transcript(transcript_path: &Path, output_dir: &Path) {
     );
     let persisted = fs::read_to_string(transcript_path).expect("read persisted transcript");
     assert!(persisted.contains("# Audex Transcript"));
-    assert!(persisted.contains("[20:31] Me: Let's confirm the Q4 release checklist"));
-    assert!(persisted.contains("[20:31] Remote 1: DirectML idle VRAM stays at 0 MB"));
+    assert!(persisted.contains("[20:31] Mic: Let's confirm the Q4 release checklist"));
+    assert!(persisted.contains("[20:31] Speaker 1: DirectML idle VRAM stays at 0 MB"));
 }
 
 #[test]
@@ -699,10 +699,10 @@ fn missing_models_startup_offline_import_auto_starts_and_persists_transcript() {
 
     // Feed dual-source Me + Remote speech through EnergyVad + SessionCoordinator.
     let capture = DualStubAudioCapture::with_defaults();
-    capture.push_silence(AudioSource::Me, 1, 100);
-    capture.push_silence(AudioSource::Remote, 1, 200);
-    capture.push_tone(AudioSource::Me, 440.0, 0.5, 1, 1_500);
-    capture.push_tone(AudioSource::Remote, 520.0, 0.5, 2, 1_532);
+    capture.push_silence(AudioSource::Mic, 1, 100);
+    capture.push_silence(AudioSource::System, 1, 200);
+    capture.push_tone(AudioSource::Mic, 440.0, 0.5, 1, 1_500);
+    capture.push_tone(AudioSource::System, 520.0, 0.5, 2, 1_532);
     while let Ok(frame) = capture.frames_receiver().try_recv() {
         coordinator
             .on_audio_frame(frame)

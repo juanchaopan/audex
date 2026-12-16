@@ -270,7 +270,7 @@ fn run_silero_frame(
 
 impl VoiceActivityDetector for SileroVad {
     fn speech_probability(&mut self, samples_16k: &[f32]) -> Result<f32, PortError> {
-        self.speech_probability_for(AudioSource::Me, samples_16k)
+        self.speech_probability_for(AudioSource::Mic, samples_16k)
     }
 
     fn speech_probability_for(
@@ -279,8 +279,8 @@ impl VoiceActivityDetector for SileroVad {
         samples_16k: &[f32],
     ) -> Result<f32, PortError> {
         let channel = match source {
-            AudioSource::Me => &mut self.me,
-            AudioSource::Remote => &mut self.remote,
+            AudioSource::Mic => &mut self.me,
+            AudioSource::System => &mut self.remote,
         };
         Self::run_channel(&mut self.session, self.sr_input, channel, samples_16k)
             .map_err(PortError::from)
@@ -336,15 +336,15 @@ impl EnergyVad {
 
     fn channel_index(source: AudioSource) -> usize {
         match source {
-            AudioSource::Me => 0,
-            AudioSource::Remote => 1,
+            AudioSource::Mic => 0,
+            AudioSource::System => 1,
         }
     }
 }
 
 impl VoiceActivityDetector for EnergyVad {
     fn speech_probability(&mut self, samples_16k: &[f32]) -> Result<f32, PortError> {
-        self.speech_probability_for(AudioSource::Me, samples_16k)
+        self.speech_probability_for(AudioSource::Mic, samples_16k)
     }
 
     fn speech_probability_for(
@@ -453,7 +453,7 @@ impl RuntimeVad {
 
 impl VoiceActivityDetector for RuntimeVad {
     fn speech_probability(&mut self, samples_16k: &[f32]) -> Result<f32, PortError> {
-        self.speech_probability_for(AudioSource::Me, samples_16k)
+        self.speech_probability_for(AudioSource::Mic, samples_16k)
     }
 
     fn speech_probability_for(
@@ -522,7 +522,7 @@ mod tests {
 
         let silence = vec![0.0_f32; SILERO_FRAME_SAMPLES];
         let quiet_prob = vad
-            .speech_probability_for(AudioSource::Me, &silence)
+            .speech_probability_for(AudioSource::Mic, &silence)
             .expect("silence frame");
         assert!(
             quiet_prob < 0.1,
@@ -531,10 +531,10 @@ mod tests {
 
         let loud_speech = sine_frame(0.25);
         let me_prob = vad
-            .speech_probability_for(AudioSource::Me, &loud_speech)
+            .speech_probability_for(AudioSource::Mic, &loud_speech)
             .expect("me speech");
         let remote_prob = vad
-            .speech_probability_for(AudioSource::Remote, &silence)
+            .speech_probability_for(AudioSource::System, &silence)
             .expect("remote silence");
         assert!(
             me_prob > 0.5,
@@ -609,10 +609,10 @@ mod tests {
         let speech = sine_frame(0.25);
         let silence = vec![0.0_f32; SILERO_FRAME_SAMPLES];
         let me_p = vad
-            .speech_probability_for(AudioSource::Me, &speech)
+            .speech_probability_for(AudioSource::Mic, &speech)
             .expect("me fallback");
         let rem_p = vad
-            .speech_probability_for(AudioSource::Remote, &silence)
+            .speech_probability_for(AudioSource::System, &silence)
             .expect("remote fallback");
         assert!(me_p > 0.5);
         assert!(rem_p < 0.01);

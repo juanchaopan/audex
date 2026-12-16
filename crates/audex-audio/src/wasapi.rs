@@ -135,8 +135,8 @@ impl AudioTelemetry {
     pub(crate) fn set_rms_dbfs(&self, source: AudioSource, dbfs: f32) {
         let bits = dbfs.to_bits();
         match source {
-            AudioSource::Me => self.me_dbfs_bits.store(bits, Ordering::Relaxed),
-            AudioSource::Remote => self.remote_dbfs_bits.store(bits, Ordering::Relaxed),
+            AudioSource::Mic => self.me_dbfs_bits.store(bits, Ordering::Relaxed),
+            AudioSource::System => self.remote_dbfs_bits.store(bits, Ordering::Relaxed),
         }
     }
 
@@ -144,16 +144,16 @@ impl AudioTelemetry {
     #[inline]
     pub(crate) fn dropped_counter(&self, source: AudioSource) -> &AtomicU64 {
         match source {
-            AudioSource::Me => &self.me_dropped_frames,
-            AudioSource::Remote => &self.remote_dropped_frames,
+            AudioSource::Mic => &self.me_dropped_frames,
+            AudioSource::System => &self.remote_dropped_frames,
         }
     }
 
     /// Updates the active device display name on cold open/close transitions.
     pub(crate) fn set_device_name(&self, source: AudioSource, name: Option<String>) {
         let lock = match source {
-            AudioSource::Me => &self.me_device,
-            AudioSource::Remote => &self.remote_device,
+            AudioSource::Mic => &self.me_device,
+            AudioSource::System => &self.remote_device,
         };
         if let Ok(mut guard) = lock.write() {
             *guard = name;
@@ -235,29 +235,29 @@ impl CaptureControl {
 
     pub(crate) fn request_rebind(&self, source: AudioSource) {
         match source {
-            AudioSource::Me => self.me_rebind.store(true, Ordering::Release),
-            AudioSource::Remote => self.remote_rebind.store(true, Ordering::Release),
+            AudioSource::Mic => self.me_rebind.store(true, Ordering::Release),
+            AudioSource::System => self.remote_rebind.store(true, Ordering::Release),
         }
     }
 
     fn take_rebind(&self, source: AudioSource) -> bool {
         match source {
-            AudioSource::Me => self.me_rebind.swap(false, Ordering::AcqRel),
-            AudioSource::Remote => self.remote_rebind.swap(false, Ordering::AcqRel),
+            AudioSource::Mic => self.me_rebind.swap(false, Ordering::AcqRel),
+            AudioSource::System => self.remote_rebind.swap(false, Ordering::AcqRel),
         }
     }
 
     fn has_rebind(&self, source: AudioSource) -> bool {
         match source {
-            AudioSource::Me => self.me_rebind.load(Ordering::Acquire),
-            AudioSource::Remote => self.remote_rebind.load(Ordering::Acquire),
+            AudioSource::Mic => self.me_rebind.load(Ordering::Acquire),
+            AudioSource::System => self.remote_rebind.load(Ordering::Acquire),
         }
     }
 
     fn take_wake_recovery(&self, source: AudioSource) -> bool {
         match source {
-            AudioSource::Me => self.me_wake_recovery.swap(false, Ordering::AcqRel),
-            AudioSource::Remote => self.remote_wake_recovery.swap(false, Ordering::AcqRel),
+            AudioSource::Mic => self.me_wake_recovery.swap(false, Ordering::AcqRel),
+            AudioSource::System => self.remote_wake_recovery.swap(false, Ordering::AcqRel),
         }
     }
 
@@ -301,8 +301,8 @@ impl CaptureControl {
             );
             self.me_wake_recovery.store(true, Ordering::Release);
             self.remote_wake_recovery.store(true, Ordering::Release);
-            self.request_rebind(AudioSource::Me);
-            self.request_rebind(AudioSource::Remote);
+            self.request_rebind(AudioSource::Mic);
+            self.request_rebind(AudioSource::System);
             self.bump_topology_epoch();
             self.emit_event(AudioDeviceEvent::SystemResumed);
         }
@@ -440,7 +440,7 @@ fn open_endpoint_with_resampler<S: EndpointSession>(
     }
 }
 
-/// Runs one dedicated capture thread for either [`AudioSource::Me`] or [`AudioSource::Remote`].
+/// Runs one dedicated capture thread for either [`AudioSource::Mic`] or [`AudioSource::System`].
 fn run_source_worker<F: EndpointFactory>(
     source: AudioSource,
     mut factory: F,
@@ -668,7 +668,7 @@ fn pump_endpoint_loop<S: EndpointSession>(
                 if last_packet_at.elapsed() >= Duration::from_millis(IDLE_METER_RESET_MS) {
                     telemetry.set_rms_dbfs(source, SILENCE_DBFS);
 
-                    if source == AudioSource::Remote && had_recent_audio {
+                    if source == AudioSource::System && had_recent_audio {
                         produced_frames.clear();
                         resampler.flush_tail_zero_padded(produced_frames)?;
                         if !produced_frames.is_empty() {
@@ -848,7 +848,7 @@ impl DualWasapiCapture {
                 let frame_tx = frame_tx.clone();
                 move || {
                     run_source_worker(
-                        AudioSource::Me,
+                        AudioSource::Mic,
                         me_factory,
                         true,
                         config,
@@ -867,7 +867,7 @@ impl DualWasapiCapture {
                 let telemetry = Arc::clone(&telemetry);
                 move || {
                     run_source_worker(
-                        AudioSource::Remote,
+                        AudioSource::System,
                         remote_factory,
                         false,
                         config,
@@ -1130,12 +1130,12 @@ mod notification_client {
         ) -> windows_core::Result<()> {
             if role == eConsole {
                 if flow == eCapture {
-                    self.control.request_rebind(AudioSource::Me);
+                    self.control.request_rebind(AudioSource::Mic);
                 } else if flow == eRender {
-                    self.control.request_rebind(AudioSource::Remote);
+                    self.control.request_rebind(AudioSource::System);
                 } else if flow == eAll {
-                    self.control.request_rebind(AudioSource::Me);
-                    self.control.request_rebind(AudioSource::Remote);
+                    self.control.request_rebind(AudioSource::Mic);
+                    self.control.request_rebind(AudioSource::System);
                 }
                 self.control.bump_topology_epoch();
             } else if role == eCommunications {
@@ -1297,8 +1297,8 @@ fn read_device_id(device: &IMMDevice) -> Result<String, EndpointError> {
 
 fn read_device_friendly_name(device: &IMMDevice, source: AudioSource) -> String {
     let fallback = match source {
-        AudioSource::Me => "Default Microphone",
-        AudioSource::Remote => "Default System Audio",
+        AudioSource::Mic => "Default Microphone",
+        AudioSource::System => "Default System Audio",
     };
 
     // SAFETY: `device` is a valid COM `IMMDevice`; `STGM_READ` requests read-only property access.
@@ -1330,8 +1330,8 @@ fn get_default_endpoint(
     source: AudioSource,
 ) -> Result<IMMDevice, EndpointError> {
     let flow = match source {
-        AudioSource::Me => eCapture,
-        AudioSource::Remote => eRender,
+        AudioSource::Mic => eCapture,
+        AudioSource::System => eRender,
     };
     // SAFETY: `enumerator` is a valid COM `IMMDeviceEnumerator` on an initialized MTA thread.
     let console_res = unsafe { enumerator.GetDefaultAudioEndpoint(flow, eConsole) };
@@ -1535,8 +1535,8 @@ impl EndpointSession for WasapiSession {
         let mix_format = unsafe { parse_wave_format(format_guard.as_ptr()) }?;
 
         let stream_flags = match source {
-            AudioSource::Me => 0,
-            AudioSource::Remote => AUDCLNT_STREAMFLAGS_LOOPBACK,
+            AudioSource::Mic => 0,
+            AudioSource::System => AUDCLNT_STREAMFLAGS_LOOPBACK,
         };
         // SAFETY: `format_guard.as_ptr()` is the exact shared-mode mix format returned by WASAPI.
         unsafe {
@@ -1844,7 +1844,7 @@ mod tests {
                     matches!(
                         e,
                         AudioDeviceEvent::DeviceChanged {
-                            source: AudioSource::Remote,
+                            source: AudioSource::System,
                             ..
                         }
                     )
@@ -1852,7 +1852,7 @@ mod tests {
                     matches!(
                         e,
                         AudioDeviceEvent::DeviceLost {
-                            source: AudioSource::Me,
+                            source: AudioSource::Mic,
                             ..
                         }
                     )
@@ -1861,13 +1861,13 @@ mod tests {
         assert!(initial.iter().any(|e| matches!(
             e,
             AudioDeviceEvent::DeviceLost {
-                source: AudioSource::Me,
+                source: AudioSource::Mic,
                 ..
             }
         )));
         let remote_frame = wait_for_source_frame(
             capture.frames_receiver(),
-            AudioSource::Remote,
+            AudioSource::System,
             Duration::from_secs(1),
         )
         .expect("remote loopback frame must arrive even without mic");
@@ -1877,14 +1877,14 @@ mod tests {
 
         // 2. Hot-plug microphone -> Me auto-recovers and emits DeviceRecovered.
         me_state.lock().expect("lock me").present = true;
-        capture.request_rebind(AudioSource::Me);
+        capture.request_rebind(AudioSource::Mic);
         let recovered =
             collect_events_until(capture.events_receiver(), Duration::from_secs(2), |evs| {
                 evs.iter().any(|e| {
                     matches!(
                         e,
                         AudioDeviceEvent::DeviceRecovered {
-                            source: AudioSource::Me,
+                            source: AudioSource::Mic,
                             device_name,
                         } if device_name == "USB Studio Mic"
                     )
@@ -1893,14 +1893,14 @@ mod tests {
         assert!(recovered.iter().any(|e| matches!(
             e,
             AudioDeviceEvent::DeviceRecovered {
-                source: AudioSource::Me,
+                source: AudioSource::Mic,
                 ..
             }
         )));
         assert!(
             wait_for_source_frame(
                 capture.frames_receiver(),
-                AudioSource::Me,
+                AudioSource::Mic,
                 Duration::from_secs(1),
             )
             .is_some(),
@@ -1916,14 +1916,14 @@ mod tests {
             guard.device_id = "spk-2".to_owned();
             guard.device_name = "Bluetooth Headset".to_owned();
         }
-        capture.request_rebind(AudioSource::Remote);
+        capture.request_rebind(AudioSource::System);
         let switched =
             collect_events_until(capture.events_receiver(), Duration::from_secs(2), |evs| {
                 evs.iter().any(|e| {
                     matches!(
                         e,
                         AudioDeviceEvent::DeviceChanged {
-                            source: AudioSource::Remote,
+                            source: AudioSource::System,
                             device_name,
                         } if device_name == "Bluetooth Headset"
                     )
@@ -1932,7 +1932,7 @@ mod tests {
         assert!(switched.iter().any(|e| matches!(
             e,
             AudioDeviceEvent::DeviceChanged {
-                source: AudioSource::Remote,
+                source: AudioSource::System,
                 ..
             }
         )));
@@ -1959,7 +1959,7 @@ mod tests {
         assert!(
             wait_for_source_frame(
                 capture.frames_receiver(),
-                AudioSource::Me,
+                AudioSource::Mic,
                 Duration::from_secs(1),
             )
             .is_some()
@@ -1978,7 +1978,7 @@ mod tests {
         assert!(
             wait_for_source_frame(
                 capture.frames_receiver(),
-                AudioSource::Remote,
+                AudioSource::System,
                 Duration::from_secs(1),
             )
             .is_some()
@@ -2014,7 +2014,7 @@ mod tests {
                     matches!(
                         e,
                         AudioDeviceEvent::DeviceLost {
-                            source: AudioSource::Me,
+                            source: AudioSource::Mic,
                             ..
                         }
                     )
@@ -2024,7 +2024,7 @@ mod tests {
         assert!(lost_events.iter().any(|e| matches!(
             e,
             AudioDeviceEvent::DeviceLost {
-                source: AudioSource::Me,
+                source: AudioSource::Mic,
                 ..
             }
         )));
@@ -2036,7 +2036,7 @@ mod tests {
             guard.device_id = "mic-b".to_owned();
             guard.device_name = "Fallback Array Mic".to_owned();
         }
-        capture.request_rebind(AudioSource::Me);
+        capture.request_rebind(AudioSource::Mic);
 
         let recovered_events = collect_events_until(
             capture.events_receiver(),
@@ -2046,7 +2046,7 @@ mod tests {
                     matches!(
                         e,
                         AudioDeviceEvent::DeviceRecovered {
-                            source: AudioSource::Me,
+                            source: AudioSource::Mic,
                             device_name,
                         } if device_name == "Fallback Array Mic"
                     )
@@ -2056,7 +2056,7 @@ mod tests {
         assert!(recovered_events.iter().any(|e| matches!(
             e,
             AudioDeviceEvent::DeviceRecovered {
-                source: AudioSource::Me,
+                source: AudioSource::Mic,
                 ..
             }
         )));
@@ -2067,7 +2067,7 @@ mod tests {
                 .any(|e| matches!(
                     e,
                     AudioDeviceEvent::DeviceLost {
-                        source: AudioSource::Remote,
+                        source: AudioSource::System,
                         ..
                     }
                 )),
@@ -2092,8 +2092,8 @@ mod tests {
                 .OnDefaultDeviceChanged(eCapture, eConsole, PCWSTR::null())
                 .expect("capture default change");
         }
-        assert!(control.take_rebind(AudioSource::Me));
-        assert!(!control.take_rebind(AudioSource::Remote));
+        assert!(control.take_rebind(AudioSource::Mic));
+        assert!(!control.take_rebind(AudioSource::System));
 
         // SAFETY: Invoking COM notification callbacks directly on our in-process object with null PCWSTR.
         unsafe {
@@ -2101,8 +2101,8 @@ mod tests {
                 .OnDefaultDeviceChanged(eRender, eConsole, PCWSTR::null())
                 .expect("render default change");
         }
-        assert!(!control.take_rebind(AudioSource::Me));
-        assert!(control.take_rebind(AudioSource::Remote));
+        assert!(!control.take_rebind(AudioSource::Mic));
+        assert!(control.take_rebind(AudioSource::System));
 
         // eCommunications-only default switches must bump topology_epoch without forcing rebind.
         let epoch_before_comm = control.topology_epoch();
@@ -2112,8 +2112,8 @@ mod tests {
                 .OnDefaultDeviceChanged(eCapture, eCommunications, PCWSTR::null())
                 .expect("communications default change");
         }
-        assert!(!control.take_rebind(AudioSource::Me));
-        assert!(!control.take_rebind(AudioSource::Remote));
+        assert!(!control.take_rebind(AudioSource::Mic));
+        assert!(!control.take_rebind(AudioSource::System));
         assert_eq!(control.topology_epoch(), epoch_before_comm + 1);
 
         let before = control.topology_epoch();
@@ -2198,9 +2198,9 @@ mod tests {
         let (event_tx, _event_rx) = bounded(8);
         let control = Arc::new(CaptureControl::new(event_tx));
         control.notify_power_event(true);
-        control.request_rebind(AudioSource::Me);
+        control.request_rebind(AudioSource::Mic);
         assert!(control.is_suspended());
-        assert!(control.has_rebind(AudioSource::Me));
+        assert!(control.has_rebind(AudioSource::Mic));
 
         let control_bg = Arc::clone(&control);
         let start = Instant::now();
@@ -2240,7 +2240,7 @@ mod tests {
                     matches!(
                         e,
                         AudioDeviceEvent::DeviceRecovered {
-                            source: AudioSource::Me,
+                            source: AudioSource::Mic,
                             device_name,
                         } if device_name == "USB Mic"
                     )
@@ -2249,14 +2249,14 @@ mod tests {
         assert!(startup.iter().any(|e| matches!(
             e,
             AudioDeviceEvent::DeviceLost {
-                source: AudioSource::Me,
+                source: AudioSource::Mic,
                 ..
             }
         )));
         assert!(startup.iter().any(|e| matches!(
             e,
             AudioDeviceEvent::DeviceRecovered {
-                source: AudioSource::Me,
+                source: AudioSource::Mic,
                 ..
             }
         )));
@@ -2271,7 +2271,7 @@ mod tests {
                         matches!(
                             e,
                             AudioDeviceEvent::DeviceRecovered {
-                                source: AudioSource::Remote,
+                                source: AudioSource::System,
                                 device_name,
                             } if device_name == "Desk Speakers"
                         )
@@ -2281,7 +2281,7 @@ mod tests {
         assert!(wake_events.iter().any(|e| matches!(
             e,
             AudioDeviceEvent::DeviceRecovered {
-                source: AudioSource::Remote,
+                source: AudioSource::System,
                 ..
             }
         )));
@@ -2312,7 +2312,7 @@ mod tests {
             if let Ok(frame) = capture
                 .frames_receiver()
                 .recv_timeout(Duration::from_millis(50))
-                && frame.source == AudioSource::Remote
+                && frame.source == AudioSource::System
             {
                 remote_frames.push(frame);
             }

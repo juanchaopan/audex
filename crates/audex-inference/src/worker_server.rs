@@ -220,17 +220,17 @@ struct SyntheticWorkerSession {
 impl SyntheticWorkerSession {
     fn speaker_for(&self, source: AudioSource) -> SpeakerLabel {
         match source {
-            AudioSource::Me => SpeakerLabel::Me,
-            AudioSource::Remote if self.diarization_active => SpeakerLabel::RemoteSpeaker(1),
-            AudioSource::Remote => SpeakerLabel::Remote,
+            AudioSource::Mic => SpeakerLabel::Mic,
+            AudioSource::System if self.diarization_active => SpeakerLabel::Speaker(1),
+            AudioSource::System => SpeakerLabel::System,
         }
     }
 
     fn flush_source(&mut self, source: AudioSource) -> Option<WorkerResponse> {
         let speaker_label = self.speaker_for(source);
         let state = match source {
-            AudioSource::Me => &mut self.me_state,
-            AudioSource::Remote => &mut self.remote_state,
+            AudioSource::Mic => &mut self.me_state,
+            AudioSource::System => &mut self.remote_state,
         };
         if state.speech_chunks == 0 {
             return None;
@@ -244,8 +244,8 @@ impl SyntheticWorkerSession {
         state.silent_chunks = 0;
 
         let text = match source {
-            AudioSource::Me => format!("Synthetic local utterance {idx} ({chunks} chunks)."),
-            AudioSource::Remote => format!("Synthetic remote utterance {idx} ({chunks} chunks)."),
+            AudioSource::Mic => format!("Synthetic local utterance {idx} ({chunks} chunks)."),
+            AudioSource::System => format!("Synthetic remote utterance {idx} ({chunks} chunks)."),
         };
 
         Some(WorkerResponse::Final {
@@ -286,8 +286,8 @@ impl WorkerSession for SyntheticWorkerSession {
         let mut responses = Vec::new();
         let should_finalize = {
             let state = match chunk.source {
-                AudioSource::Me => &mut self.me_state,
-                AudioSource::Remote => &mut self.remote_state,
+                AudioSource::Mic => &mut self.me_state,
+                AudioSource::System => &mut self.remote_state,
             };
             if is_speech {
                 if state.speech_chunks == 0 {
@@ -296,8 +296,10 @@ impl WorkerSession for SyntheticWorkerSession {
                 state.speech_chunks += 1;
                 state.silent_chunks = 0;
                 let partial_text = match chunk.source {
-                    AudioSource::Me => format!("Synthetic local partial ({})", state.speech_chunks),
-                    AudioSource::Remote => {
+                    AudioSource::Mic => {
+                        format!("Synthetic local partial ({})", state.speech_chunks)
+                    }
+                    AudioSource::System => {
                         format!("Synthetic remote partial ({})", state.speech_chunks)
                     }
                 };
@@ -326,10 +328,10 @@ impl WorkerSession for SyntheticWorkerSession {
 
     fn flush(&mut self) -> Result<Vec<WorkerResponse>, InferenceError> {
         let mut responses = Vec::new();
-        if let Some(me) = self.flush_source(AudioSource::Me) {
+        if let Some(me) = self.flush_source(AudioSource::Mic) {
             responses.push(me);
         }
-        if let Some(remote) = self.flush_source(AudioSource::Remote) {
+        if let Some(remote) = self.flush_source(AudioSource::System) {
             responses.push(remote);
         }
         Ok(responses)
@@ -598,8 +600,8 @@ mod tests {
         )
         .expect("write init");
 
-        write_audio_chunk(&mut stdin_wire, &tone_chunk(AudioSource::Me, 100)).expect("me audio");
-        write_audio_chunk(&mut stdin_wire, &tone_chunk(AudioSource::Remote, 200))
+        write_audio_chunk(&mut stdin_wire, &tone_chunk(AudioSource::Mic, 100)).expect("me audio");
+        write_audio_chunk(&mut stdin_wire, &tone_chunk(AudioSource::System, 200))
             .expect("remote audio");
         write_request(&mut stdin_wire, &WorkerRequest::FlushSession).expect("write flush");
         write_request(&mut stdin_wire, &WorkerRequest::Shutdown).expect("write shutdown");
@@ -624,32 +626,32 @@ mod tests {
         assert!(responses.iter().any(|r| matches!(
             r,
             WorkerResponse::Partial {
-                source: AudioSource::Me,
-                speaker_label: SpeakerLabel::Me,
+                source: AudioSource::Mic,
+                speaker_label: SpeakerLabel::Mic,
                 ..
             }
         )));
         assert!(responses.iter().any(|r| matches!(
             r,
             WorkerResponse::Partial {
-                source: AudioSource::Remote,
-                speaker_label: SpeakerLabel::RemoteSpeaker(1),
+                source: AudioSource::System,
+                speaker_label: SpeakerLabel::Speaker(1),
                 ..
             }
         )));
         assert!(responses.iter().any(|r| matches!(
             r,
             WorkerResponse::Final {
-                source: AudioSource::Me,
-                speaker_label: SpeakerLabel::Me,
+                source: AudioSource::Mic,
+                speaker_label: SpeakerLabel::Mic,
                 ..
             }
         )));
         assert!(responses.iter().any(|r| matches!(
             r,
             WorkerResponse::Final {
-                source: AudioSource::Remote,
-                speaker_label: SpeakerLabel::RemoteSpeaker(1),
+                source: AudioSource::System,
+                speaker_label: SpeakerLabel::Speaker(1),
                 ..
             }
         )));
@@ -760,7 +762,7 @@ mod tests {
     #[test]
     fn stdio_loop_reports_structured_error_on_invalid_init_and_audio_before_init() {
         let mut stdin_wire = Vec::new();
-        write_audio_chunk(&mut stdin_wire, &tone_chunk(AudioSource::Me, 10)).expect("audio");
+        write_audio_chunk(&mut stdin_wire, &tone_chunk(AudioSource::Mic, 10)).expect("audio");
         write_request(
             &mut stdin_wire,
             &WorkerRequest::Init(WorkerInitConfig {

@@ -251,9 +251,10 @@ struct OverlayResources {
     card_bg: ID2D1SolidColorBrush,
     card_border: ID2D1SolidColorBrush,
     timestamp_text: ID2D1SolidColorBrush,
-    pill_me: ID2D1SolidColorBrush,
-    pill_remote_primary: ID2D1SolidColorBrush,
-    pill_remote_secondary: ID2D1SolidColorBrush,
+    pill_blue: ID2D1SolidColorBrush,
+    pill_amber: ID2D1SolidColorBrush,
+    pill_teal: ID2D1SolidColorBrush,
+    pill_purple: ID2D1SolidColorBrush,
     pill_text: ID2D1SolidColorBrush,
     overlap_bg: ID2D1SolidColorBrush,
     overlap_border: ID2D1SolidColorBrush,
@@ -277,16 +278,13 @@ impl OverlayResources {
                 rgba_u8(156, 163, 175, 1.0),
                 "timestamp_text",
             )?,
-            pill_me: create_solid_brush(render_target, rgba_u8(29, 78, 216, 1.0), "pill_me")?,
-            pill_remote_primary: create_solid_brush(
+            pill_blue: create_solid_brush(render_target, rgba_u8(29, 78, 216, 1.0), "pill_blue")?,
+            pill_amber: create_solid_brush(render_target, rgba_u8(180, 83, 9, 1.0), "pill_amber")?,
+            pill_teal: create_solid_brush(render_target, rgba_u8(15, 118, 110, 1.0), "pill_teal")?,
+            pill_purple: create_solid_brush(
                 render_target,
-                rgba_u8(180, 83, 9, 1.0),
-                "pill_remote_primary",
-            )?,
-            pill_remote_secondary: create_solid_brush(
-                render_target,
-                rgba_u8(15, 118, 110, 1.0),
-                "pill_remote_secondary",
+                rgba_u8(109, 40, 217, 1.0),
+                "pill_purple",
             )?,
             pill_text: create_solid_brush(render_target, rgba_u8(255, 255, 255, 1.0), "pill_text")?,
             overlap_bg: create_solid_brush(
@@ -324,9 +322,14 @@ impl OverlayResources {
 
     fn speaker_brush(&self, speaker: SpeakerLabel) -> &ID2D1SolidColorBrush {
         match speaker {
-            SpeakerLabel::Me => &self.pill_me,
-            SpeakerLabel::Remote | SpeakerLabel::RemoteSpeaker(1) => &self.pill_remote_primary,
-            SpeakerLabel::RemoteSpeaker(_) => &self.pill_remote_secondary,
+            SpeakerLabel::Mic => &self.pill_blue,
+            SpeakerLabel::System => &self.pill_amber,
+            SpeakerLabel::Speaker(id) => match id.saturating_sub(1) % 4 {
+                0 => &self.pill_blue,
+                1 => &self.pill_amber,
+                2 => &self.pill_teal,
+                _ => &self.pill_purple,
+            },
         }
     }
 }
@@ -1645,7 +1648,7 @@ mod tests {
     fn sample_line(idx: usize, overlap: bool) -> SubtitleLine {
         SubtitleLine {
             timestamp_hhmm: format!("14:{idx:02}"),
-            speaker: SpeakerLabel::RemoteSpeaker(1),
+            speaker: SpeakerLabel::Speaker(1),
             text: format!("Line {idx}"),
             is_final: true,
             overlap,
@@ -1697,7 +1700,7 @@ mod tests {
             font_size_pt: 32,
             lines: vec![SubtitleLine {
                 timestamp_hhmm: "2026-12-25 14:32:59.999".to_owned(),
-                speaker: SpeakerLabel::RemoteSpeaker(2),
+                speaker: SpeakerLabel::Speaker(2),
                 text: "Narrow surface test".to_owned(),
                 is_final: false,
                 overlap: true,
@@ -1891,28 +1894,28 @@ mod tests {
             lines: vec![
                 SubtitleLine {
                     timestamp_hhmm: "14:30".to_owned(),
-                    speaker: SpeakerLabel::Me,
+                    speaker: SpeakerLabel::Mic,
                     text: "First utterance wraps across several visual lines inside the compact 420 DIP overlay card to consume vertical budget quickly.".to_owned(),
                     is_final: true,
                     overlap: false,
                 },
                 SubtitleLine {
                     timestamp_hhmm: "14:31".to_owned(),
-                    speaker: SpeakerLabel::RemoteSpeaker(1),
+                    speaker: SpeakerLabel::Speaker(1),
                     text: "Second utterance also wraps across multiple lines so that all four utterances together definitely exceed the 132 DIP ceiling.".to_owned(),
                     is_final: true,
                     overlap: false,
                 },
                 SubtitleLine {
                     timestamp_hhmm: "14:32".to_owned(),
-                    speaker: SpeakerLabel::RemoteSpeaker(2),
+                    speaker: SpeakerLabel::Speaker(2),
                     text: "Third utterance continues the conversation with more wrapped content before the active partial arrives.".to_owned(),
                     is_final: true,
                     overlap: true,
                 },
                 SubtitleLine {
                     timestamp_hhmm: "14:33".to_owned(),
-                    speaker: SpeakerLabel::Me,
+                    speaker: SpeakerLabel::Mic,
                     text: "Newest streaming partial must remain completely visible at the bottom with its cyan indicator dot.".to_owned(),
                     is_final: false,
                     overlap: false,
@@ -1985,7 +1988,7 @@ mod tests {
             font_size_pt: 12,
             lines: vec![SubtitleLine {
                 timestamp_hhmm: "14:35".to_owned(),
-                speaker: SpeakerLabel::RemoteSpeaker(1),
+                speaker: SpeakerLabel::System,
                 text: huge_text,
                 is_final: false,
                 overlap: false,

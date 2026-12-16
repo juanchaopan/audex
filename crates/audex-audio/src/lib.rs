@@ -101,8 +101,8 @@ impl DualStubAudioCapture {
         let (event_tx, events_rx) = bounded(event_capacity.max(1));
         let control = Arc::new(CaptureControl::new(event_tx.clone()));
         let telemetry = Arc::new(AudioTelemetry::default());
-        telemetry.set_device_name(AudioSource::Me, Some("Stub Microphone".to_owned()));
-        telemetry.set_device_name(AudioSource::Remote, Some("Stub System Audio".to_owned()));
+        telemetry.set_device_name(AudioSource::Mic, Some("Stub Microphone".to_owned()));
+        telemetry.set_device_name(AudioSource::System, Some("Stub System Audio".to_owned()));
 
         Self {
             frame_tx,
@@ -264,10 +264,10 @@ mod tests {
     #[test]
     fn dual_stub_generates_deterministic_me_and_remote_frames_and_events() {
         let stub = DualStubAudioCapture::new(4, 8);
-        assert_eq!(stub.push_tone(AudioSource::Me, 440.0, 0.5, 2, 0), 2);
-        assert_eq!(stub.push_silence(AudioSource::Remote, 2, 64), 2);
+        assert_eq!(stub.push_tone(AudioSource::Mic, 440.0, 0.5, 2, 0), 2);
+        assert_eq!(stub.push_silence(AudioSource::System, 2, 64), 2);
         // Channel capacity is 4, so pushing one more frame must drop cleanly without blocking.
-        assert_eq!(stub.push_silence(AudioSource::Remote, 1, 128), 0);
+        assert_eq!(stub.push_silence(AudioSource::System, 1, 128), 0);
         assert_eq!(
             stub.dropped_frames(),
             DroppedFrameCounts { me: 0, remote: 1 }
@@ -280,12 +280,12 @@ mod tests {
         assert_eq!(levels.remote_device.as_deref(), Some("Stub System Audio"));
 
         let f0 = stub.frames_receiver().try_recv().expect("frame 0");
-        assert_eq!(f0.source, AudioSource::Me);
+        assert_eq!(f0.source, AudioSource::Mic);
         assert_eq!(f0.samples.len(), VAD_FRAME_SAMPLES);
         assert_eq!(f0.timestamp_ms, 0);
 
         let f1 = stub.frames_receiver().try_recv().expect("frame 1");
-        assert_eq!(f1.source, AudioSource::Me);
+        assert_eq!(f1.source, AudioSource::Mic);
         assert_eq!(f1.timestamp_ms, 32);
 
         stub.notify_power_event(true);

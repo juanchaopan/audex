@@ -1699,8 +1699,8 @@ impl SourceChannelState {
 
     fn default_speaker(&self) -> SpeakerLabel {
         match self.source {
-            AudioSource::Me => SpeakerLabel::Me,
-            AudioSource::Remote => SpeakerLabel::Remote,
+            AudioSource::Mic => SpeakerLabel::Mic,
+            AudioSource::System => SpeakerLabel::System,
         }
     }
 
@@ -1819,8 +1819,8 @@ impl ProfileAsrEngine {
             profile_id: profile_id.to_owned(),
             model,
             diarizer,
-            me_channel: SourceChannelState::new(AudioSource::Me, me_zip),
-            remote_channel: SourceChannelState::new(AudioSource::Remote, remote_zip),
+            me_channel: SourceChannelState::new(AudioSource::Mic, me_zip),
+            remote_channel: SourceChannelState::new(AudioSource::System, remote_zip),
             fallback_reason,
         })
     }
@@ -1852,7 +1852,7 @@ impl ProfileAsrEngine {
 
     fn needs_audio_buffer(&self, source: AudioSource) -> bool {
         !self.model.is_streaming()
-            || (source == AudioSource::Remote && self.diarizer.is_diarization_active())
+            || (source == AudioSource::System && self.diarizer.is_diarization_active())
     }
 
     /// Processes a single tagged 16 kHz mono audio chunk and returns any `Partial` or `Final` events.
@@ -1869,8 +1869,8 @@ impl ProfileAsrEngine {
         let active_speech = compute_rms(&chunk.samples) >= SPEECH_ACTIVITY_RMS_THRESHOLD;
 
         let channel = match chunk.source {
-            AudioSource::Me => &mut self.me_channel,
-            AudioSource::Remote => &mut self.remote_channel,
+            AudioSource::Mic => &mut self.me_channel,
+            AudioSource::System => &mut self.remote_channel,
         };
 
         if active_speech {
@@ -1919,8 +1919,8 @@ impl ProfileAsrEngine {
         let mut events = Vec::new();
         let model = &mut self.model;
         let channel = match chunk.source {
-            AudioSource::Me => &mut self.me_channel,
-            AudioSource::Remote => &mut self.remote_channel,
+            AudioSource::Mic => &mut self.me_channel,
+            AudioSource::System => &mut self.remote_channel,
         };
 
         if is_streaming {
@@ -1991,11 +1991,11 @@ impl ProfileAsrEngine {
         let mut events = Vec::new();
         let mut first_err: Option<InferenceError> = None;
 
-        match self.finalize_source(AudioSource::Me) {
+        match self.finalize_source(AudioSource::Mic) {
             Ok(mut me_events) => events.append(&mut me_events),
             Err(err) => first_err = Some(err),
         }
-        match self.finalize_source(AudioSource::Remote) {
+        match self.finalize_source(AudioSource::System) {
             Ok(mut remote_events) => events.append(&mut remote_events),
             Err(err) => {
                 if first_err.is_none() {
@@ -2020,8 +2020,8 @@ impl ProfileAsrEngine {
         let (audio, start_sample, timestamp_ms, streaming_text) = {
             let model = &mut self.model;
             let ch = match source {
-                AudioSource::Me => &mut self.me_channel,
-                AudioSource::Remote => &mut self.remote_channel,
+                AudioSource::Mic => &mut self.me_channel,
+                AudioSource::System => &mut self.remote_channel,
             };
             if !ch.has_speech || ch.utterance_samples == 0 {
                 ch.reset_utterance(model);
@@ -2051,7 +2051,7 @@ impl ProfileAsrEngine {
             (audio, start_sample, timestamp_ms, final_stream_text)
         };
 
-        if source == AudioSource::Remote && self.diarizer.is_diarization_active() {
+        if source == AudioSource::System && self.diarizer.is_diarization_active() {
             let segments = self.diarizer.process_window(start_sample, &audio)?;
             let mut out = Vec::with_capacity(segments.len());
             for seg in segments {
@@ -2064,7 +2064,7 @@ impl ProfileAsrEngine {
                 };
                 if !text.is_empty() {
                     out.push(WorkerResponse::Final {
-                        source: AudioSource::Remote,
+                        source: AudioSource::System,
                         speaker_label: seg.speaker,
                         text,
                         timestamp_ms,
@@ -2088,8 +2088,8 @@ impl ProfileAsrEngine {
         }
 
         let speaker_label = match source {
-            AudioSource::Me => SpeakerLabel::Me,
-            AudioSource::Remote => SpeakerLabel::Remote,
+            AudioSource::Mic => SpeakerLabel::Mic,
+            AudioSource::System => SpeakerLabel::System,
         };
         Ok(vec![WorkerResponse::Final {
             source,

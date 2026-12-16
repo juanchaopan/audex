@@ -63,15 +63,15 @@ impl SourceQueue {
 }
 
 /// Strictly in-memory FIFO ring buffer retaining up to `1.5 s` (`24_000` samples at 16 kHz)
-/// of recent audio per [`AudioSource`] (`Me` and `Remote`).
+/// of recent audio per [`AudioSource`] (`Mic` and `System`).
 ///
 /// Used while monitoring for speech onset so opening words captured during inference worker
 /// cold start are replayed without losing audio and without ever writing raw PCM to disk.
 #[derive(Debug)]
 pub struct PreSpeechRingBuffer {
     max_samples_per_source: usize,
-    me: SourceQueue,
-    remote: SourceQueue,
+    mic: SourceQueue,
+    system: SourceQueue,
 }
 
 impl Default for PreSpeechRingBuffer {
@@ -91,8 +91,8 @@ impl PreSpeechRingBuffer {
     pub fn with_max_samples_per_source(max_samples_per_source: usize) -> Self {
         Self {
             max_samples_per_source,
-            me: SourceQueue::default(),
-            remote: SourceQueue::default(),
+            mic: SourceQueue::default(),
+            system: SourceQueue::default(),
         }
     }
 
@@ -104,43 +104,43 @@ impl PreSpeechRingBuffer {
     /// Returns the number of currently buffered samples for `source`.
     pub const fn buffered_samples(&self, source: AudioSource) -> usize {
         match source {
-            AudioSource::Me => self.me.total_samples,
-            AudioSource::Remote => self.remote.total_samples,
+            AudioSource::Mic => self.mic.total_samples,
+            AudioSource::System => self.system.total_samples,
         }
     }
 
     /// Returns the total number of frames currently buffered across both sources.
     pub fn len(&self) -> usize {
-        self.me.frames.len() + self.remote.frames.len()
+        self.mic.frames.len() + self.system.frames.len()
     }
 
     /// Returns `true` when neither source has any buffered frames.
     pub fn is_empty(&self) -> bool {
-        self.me.frames.is_empty() && self.remote.frames.is_empty()
+        self.mic.frames.is_empty() && self.system.frames.is_empty()
     }
 
     /// Appends a frame to its source queue, evicting oldest frames if the source cap is exceeded.
     pub fn push(&mut self, frame: DualAudioFrame) {
         let cap = self.max_samples_per_source;
         match frame.source {
-            AudioSource::Me => self.me.push(frame, cap),
-            AudioSource::Remote => self.remote.push(frame, cap),
+            AudioSource::Mic => self.mic.push(frame, cap),
+            AudioSource::System => self.system.push(frame, cap),
         }
     }
 
     /// Drains all buffered frames from both sources, ordered stably by `timestamp_ms`.
     pub fn drain_ordered(&mut self) -> Vec<DualAudioFrame> {
         let mut drained = Vec::with_capacity(self.len());
-        self.me.drain_into(&mut drained);
-        self.remote.drain_into(&mut drained);
+        self.mic.drain_into(&mut drained);
+        self.system.drain_into(&mut drained);
         drained.sort_by_key(|frame| frame.timestamp_ms);
         drained
     }
 
     /// Clears all buffered frames from memory.
     pub fn clear(&mut self) {
-        self.me.clear();
-        self.remote.clear();
+        self.mic.clear();
+        self.system.clear();
     }
 }
 
@@ -172,62 +172,62 @@ mod tests {
         // 50 frames * 480 samples = exactly 24,000 samples (1.5 s at 16 kHz).
         for idx in 0_u16..50 {
             let ts = u64::from(idx) * 30;
-            buf.push(make_frame(AudioSource::Me, ts, 480, f32::from(idx)));
+            buf.push(make_frame(AudioSource::Mic, ts, 480, f32::from(idx)));
             buf.push(make_frame(
-                AudioSource::Remote,
+                AudioSource::System,
                 ts + 10,
                 480,
                 100.0 + f32::from(idx),
             ));
         }
 
-        assert_eq!(buf.buffered_samples(AudioSource::Me), 24_000);
-        assert_eq!(buf.buffered_samples(AudioSource::Remote), 24_000);
+        assert_eq!(buf.buffered_samples(AudioSource::Mic), 24_000);
+        assert_eq!(buf.buffered_samples(AudioSource::System), 24_000);
         assert_eq!(buf.len(), 100);
 
-        // Pushing 3 more frames on Me evicts the 3 oldest Me frames (timestamps 0, 30, 60)
-        // without touching Remote.
+        // Pushing 3 more frames on Mic evicts the 3 oldest Mic frames (timestamps 0, 30, 60)
+        // without touching System.
         for idx in 50_u16..53 {
             buf.push(make_frame(
-                AudioSource::Me,
+                AudioSource::Mic,
                 u64::from(idx) * 30,
                 480,
                 f32::from(idx),
             ));
         }
-        assert_eq!(buf.buffered_samples(AudioSource::Me), 24_000);
-        assert_eq!(buf.buffered_samples(AudioSource::Remote), 24_000);
+        assert_eq!(buf.buffered_samples(AudioSource::Mic), 24_000);
+        assert_eq!(buf.buffered_samples(AudioSource::System), 24_000);
 
         let drained = buf.drain_ordered();
         assert!(buf.is_empty());
-        assert_eq!(buf.buffered_samples(AudioSource::Me), 0);
-        assert_eq!(buf.buffered_samples(AudioSource::Remote), 0);
+        assert_eq!(buf.buffered_samples(AudioSource::Mic), 0);
+        assert_eq!(buf.buffered_samples(AudioSource::System), 0);
 
-        let me_timestamps: Vec<u64> = drained
+        let mic_timestamps: Vec<u64> = drained
             .iter()
-            .filter(|f| f.source == AudioSource::Me)
+            .filter(|f| f.source == AudioSource::Mic)
             .map(|f| f.timestamp_ms)
             .collect();
-        assert_eq!(me_timestamps.len(), 50);
-        assert_eq!(me_timestamps.first(), Some(&90));
-        assert_eq!(me_timestamps.last(), Some(&(52 * 30)));
+        assert_eq!(mic_timestamps.len(), 50);
+        assert_eq!(mic_timestamps.first(), Some(&90));
+        assert_eq!(mic_timestamps.last(), Some(&(52 * 30)));
 
-        let remote_timestamps: Vec<u64> = drained
+        let system_timestamps: Vec<u64> = drained
             .iter()
-            .filter(|f| f.source == AudioSource::Remote)
+            .filter(|f| f.source == AudioSource::System)
             .map(|f| f.timestamp_ms)
             .collect();
-        assert_eq!(remote_timestamps.len(), 50);
-        assert_eq!(remote_timestamps.first(), Some(&10));
+        assert_eq!(system_timestamps.len(), 50);
+        assert_eq!(system_timestamps.first(), Some(&10));
     }
 
     #[test]
     fn drain_ordered_sorts_interleaved_sources_by_timestamp_and_handles_oversized_frames() {
         let mut buf = PreSpeechRingBuffer::new();
-        buf.push(make_frame(AudioSource::Remote, 300, 512, 3.0));
-        buf.push(make_frame(AudioSource::Me, 100, 512, 1.0));
-        buf.push(make_frame(AudioSource::Remote, 200, 512, 2.0));
-        buf.push(make_frame(AudioSource::Me, 400, 512, 4.0));
+        buf.push(make_frame(AudioSource::System, 300, 512, 3.0));
+        buf.push(make_frame(AudioSource::Mic, 100, 512, 1.0));
+        buf.push(make_frame(AudioSource::System, 200, 512, 2.0));
+        buf.push(make_frame(AudioSource::Mic, 400, 512, 4.0));
 
         let ordered = buf.drain_ordered();
         let summary: Vec<(AudioSource, u64)> =
@@ -235,10 +235,10 @@ mod tests {
         assert_eq!(
             summary,
             vec![
-                (AudioSource::Me, 100),
-                (AudioSource::Remote, 200),
-                (AudioSource::Remote, 300),
-                (AudioSource::Me, 400),
+                (AudioSource::Mic, 100),
+                (AudioSource::System, 200),
+                (AudioSource::System, 300),
+                (AudioSource::Mic, 400),
             ]
         );
 
@@ -249,13 +249,13 @@ mod tests {
             samples.push(f32::from(i));
         }
         buf.push(DualAudioFrame {
-            source: AudioSource::Me,
+            source: AudioSource::Mic,
             samples,
             sample_rate_hz: SAMPLE_RATE_16K_HZ,
             rms_dbfs: -18.0,
             timestamp_ms: 1_000,
         });
-        assert_eq!(buf.buffered_samples(AudioSource::Me), 24_000);
+        assert_eq!(buf.buffered_samples(AudioSource::Mic), 24_000);
         let trimmed = buf.drain_ordered();
         assert_eq!(trimmed.len(), 1);
         assert_eq!(trimmed[0].samples.len(), 24_000);

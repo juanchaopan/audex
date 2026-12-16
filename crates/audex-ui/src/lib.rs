@@ -633,7 +633,7 @@ mod tests {
             font_size_pt: 18,
             lines: vec![SubtitleLine {
                 timestamp_hhmm: "14:32".to_owned(),
-                speaker: SpeakerLabel::Me,
+                speaker: SpeakerLabel::Mic,
                 text: "Hello".to_owned(),
                 is_final: true,
                 overlap: false,
@@ -683,7 +683,7 @@ mod tests {
                     font_size_pt: 18,
                     lines: vec![SubtitleLine {
                         timestamp_hhmm: "14:32".to_owned(),
-                        speaker: SpeakerLabel::Me,
+                        speaker: SpeakerLabel::Mic,
                         text: format!("utterance {i}"),
                         is_final: false,
                         overlap: false,

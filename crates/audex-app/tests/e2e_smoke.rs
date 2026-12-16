@@ -278,7 +278,7 @@ fn inference_worker_flag_round_trips_binary_ipc_and_exits_cleanly() {
     write_audio_chunk(
         &mut stdin,
         &IpcAudioChunk {
-            source: AudioSource::Me,
+            source: AudioSource::Mic,
             timestamp_ms: 100,
             samples,
         },
@@ -311,7 +311,7 @@ fn inference_worker_flag_round_trips_binary_ipc_and_exits_cleanly() {
         responses.iter().any(|r| matches!(
             r,
             WorkerResponse::Final {
-                source: AudioSource::Me,
+                source: AudioSource::Mic,
                 ..
             }
         )),

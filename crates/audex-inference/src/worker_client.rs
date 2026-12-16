@@ -1269,8 +1269,8 @@ mod tests {
                                 break;
                             }
                             let speaker = match chunk.source {
-                                AudioSource::Me => SpeakerLabel::Me,
-                                AudioSource::Remote => SpeakerLabel::RemoteSpeaker(1),
+                                AudioSource::Mic => SpeakerLabel::Mic,
+                                AudioSource::System => SpeakerLabel::Speaker(1),
                             };
                             buffered_text = Some(format!("samples={}", chunk.samples.len()));
                             let _ = write_response(
@@ -1296,8 +1296,8 @@ mod tests {
                                 let _ = write_response(
                                     &mut worker_tx,
                                     &WorkerResponse::Final {
-                                        source: AudioSource::Me,
-                                        speaker_label: SpeakerLabel::Me,
+                                        source: AudioSource::Mic,
+                                        speaker_label: SpeakerLabel::Mic,
                                         text,
                                         timestamp_ms: 999,
                                         overlap: false,
@@ -1368,18 +1368,18 @@ mod tests {
         assert_eq!(spawns.load(Ordering::SeqCst), 1);
 
         let mut collected = backend
-            .process_frame(&test_frame(AudioSource::Remote, 120))
+            .process_frame(&test_frame(AudioSource::System, 120))
             .expect("process_frame 1");
         thread::sleep(Duration::from_millis(20));
         collected.extend(
             backend
-                .process_frame(&test_frame(AudioSource::Me, 240))
+                .process_frame(&test_frame(AudioSource::Mic, 240))
                 .expect("process_frame 2"),
         );
         assert!(
             collected
                 .iter()
-                .any(|e| !e.is_final && e.speaker == SpeakerLabel::RemoteSpeaker(1))
+                .any(|e| !e.is_final && e.speaker == SpeakerLabel::Speaker(1))
         );
 
         let flushed = backend.flush_session().expect("flush_session");
@@ -1410,7 +1410,7 @@ mod tests {
             .ensure_started(&AppConfig::default())
             .expect("start");
         let _ = slow_backend
-            .process_frame(&test_frame(AudioSource::Me, 100))
+            .process_frame(&test_frame(AudioSource::Mic, 100))
             .expect("frame");
         let flushed = slow_backend
             .flush_session()
@@ -1534,11 +1534,11 @@ mod tests {
         assert_eq!(spawns.load(Ordering::SeqCst), 1);
 
         let _ = backend
-            .process_frame(&test_frame(AudioSource::Me, 10))
+            .process_frame(&test_frame(AudioSource::Mic, 10))
             .expect("frame 1");
         thread::sleep(Duration::from_millis(25));
         let _ = backend
-            .process_frame(&test_frame(AudioSource::Me, 20))
+            .process_frame(&test_frame(AudioSource::Mic, 20))
             .expect("recovery frame 2");
 
         assert_eq!(spawns.load(Ordering::SeqCst), 2);
