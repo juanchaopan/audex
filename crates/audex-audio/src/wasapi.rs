@@ -950,16 +950,10 @@ fn handle_aec_message(
         AecWorkerMessage::Frame { epoch, frame } => {
             let current_source_epoch = control.source_epoch(frame.source);
             if epoch < current_source_epoch {
-                apply_aec_reset(
-                    current_aec_epoch.max(control.aec_reset_epoch()),
-                    last_reset_epoch,
-                    processor,
-                );
+                apply_aec_reset(control.aec_reset_epoch(), last_reset_epoch, processor);
                 return;
             }
-            if current_aec_epoch > *last_reset_epoch {
-                apply_aec_reset(current_aec_epoch, last_reset_epoch, processor);
-            }
+            apply_aec_reset(current_aec_epoch, last_reset_epoch, processor);
             if let Some(proc) = processor.as_mut() {
                 for processed in proc.process_frame(frame) {
                     emit_processed_frame(processed, telemetry, out_frame_tx);
@@ -2804,67 +2798,6 @@ mod tests {
         assert!(out_rx.try_recv().is_err());
     }
 
-    #[test]
-    fn aec_worker_preserves_healthy_system_frames_when_mic_device_loss_bumps_aec_epoch() {
-        let (raw_tx, raw_rx) = bounded::<AecWorkerMessage>(16);
-        let (out_tx, out_rx) = bounded::<DualAudioFrame>(16);
-        let (event_tx, _event_rx) = bounded::<AudioDeviceEvent>(8);
-        let control = CaptureControl::with_start_instant_and_aec(
-            event_tx,
-            Instant::now(),
-            Some(raw_tx.clone()),
-        );
-        let telemetry = AudioTelemetry::default();
-        let mut processor = Some(DualAecProcessor::new().expect("construct DualAecProcessor"));
-        let mut last_reset_epoch = control.aec_reset_epoch();
-        assert_eq!(last_reset_epoch, 0);
-
-        let system_burst = make_aec_test_frame(AudioSource::System, 0.4, 0);
-        raw_tx
-            .try_send(AecWorkerMessage::Frame {
-                epoch: 0,
-                frame: system_burst.clone(),
-            })
-            .expect("enqueue healthy System burst frame");
-
-        let mut mic_lost = false;
-        handle_device_loss(
-            AudioSource::Mic,
-            "no microphone attached",
-            &mut mic_lost,
-            &control,
-            &telemetry,
-        );
-
-        drain_aec_test_messages(
-            &raw_rx,
-            &control,
-            &mut last_reset_epoch,
-            &mut processor,
-            &telemetry,
-            &out_tx,
-        );
-
-        assert!(mic_lost, "Mic device loss must mark mic_lost = true");
-        assert_eq!(
-            last_reset_epoch, 1,
-            "AEC3 must still reset when Mic device loss occurs"
-        );
-        let emitted = out_rx
-            .try_recv()
-            .expect("healthy System burst frame must not be dropped by unrelated Mic device loss");
-        assert_eq!(emitted, system_burst);
-        assert!(
-            emitted.rms_dbfs > -12.0,
-            "expected healthy System burst energy > -12.0 dBFS, got {}",
-            emitted.rms_dbfs
-        );
-        assert!(
-            out_rx.try_recv().is_err(),
-            "no extra frames should remain in out_rx"
-        );
-    }
-
     struct AecWorkerHarness {
         raw_tx: Sender<AecWorkerMessage>,
         raw_rx: Receiver<AecWorkerMessage>,
@@ -2925,6 +2858,46 @@ mod tests {
         fn processor(&self) -> &DualAecProcessor {
             self.processor.as_ref().expect("processor")
         }
+    }
+
+    #[test]
+    fn aec_worker_preserves_healthy_system_frames_when_mic_device_loss_bumps_aec_epoch() {
+        let mut h = AecWorkerHarness::new();
+        assert_eq!(h.last_reset_epoch, 0);
+
+        let system_burst = make_aec_test_frame(AudioSource::System, 0.4, 0);
+        h.send_frame(0, system_burst.clone());
+
+        let mut mic_lost = false;
+        handle_device_loss(
+            AudioSource::Mic,
+            "no microphone attached",
+            &mut mic_lost,
+            &h.control,
+            &h.telemetry,
+        );
+
+        h.drain();
+
+        assert!(mic_lost, "Mic device loss must mark mic_lost = true");
+        assert_eq!(
+            h.last_reset_epoch, 1,
+            "AEC3 must still reset when Mic device loss occurs"
+        );
+        let emitted = h
+            .out_rx
+            .try_recv()
+            .expect("healthy System burst frame must not be dropped by unrelated Mic device loss");
+        assert_eq!(emitted, system_burst);
+        assert!(
+            emitted.rms_dbfs > -12.0,
+            "expected healthy System burst energy > -12.0 dBFS, got {}",
+            emitted.rms_dbfs
+        );
+        assert!(
+            h.out_rx.try_recv().is_err(),
+            "no extra frames should remain in out_rx"
+        );
     }
 
     #[test]
