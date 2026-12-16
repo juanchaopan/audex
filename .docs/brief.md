@@ -16,7 +16,7 @@ A primary motivating scenario is automatically capturing online meetings (such a
 ### In Scope
 
 - **Resident background service with system tray icon**: Runs continuously in the Windows system tray (bottom-right corner) with a menu/settings panel.
-- **Dual-source audio capture**: Simultaneously captures Windows system playback audio (remote voices) and microphone input (local user's voice), naturally separating local speech ("Me") from remote audio ("Remote").
+- **Dual-source audio capture with echo/bleed suppression**: Simultaneously captures Windows system playback audio (`System`) and microphone input (`Mic`), suppressing speaker-to-microphone acoustic bleed so system playback is not duplicated onto the microphone channel while keeping neutral source attribution rather than assuming microphone speech is always `"Me"`.
 - **Listening toggle and operating modes**:
   - Master on/off switch.
   - **Always-on mode**: Continuously listens and transcribes.
@@ -28,14 +28,15 @@ A primary motivating scenario is automatically capturing online meetings (such a
   - Saves transcripts only (no raw audio files are retained, minimizing disk space and privacy exposure).
   - User-configurable output directory via the system tray menu.
   - Output filenames follow the pattern `<date> <time> <summary>`, where the brief summary is also generated locally within the low-VRAM hardware budget.
-- **Overlapping speech and multi-speaker handling (early technical validation required)**:
-  - Local microphone vs. system playback are separated as distinct sources.
-  - An early technical spike will evaluate whether lightweight local models can reliably extract readable utterances when multiple remote speakers talk at the same time (overlapping speech), and whether multi-speaker labeling (e.g., Speaker A / Speaker B) is feasible within the hardware budget.
-  - If remote speaker diarization is not feasible on modest hardware, clean utterance extraction without remote speaker labels is acceptable. If overlapping speech cannot be extracted into coherent utterances at all, the approach must be reconsidered.
+- **Overlapping speech and multi-speaker handling**:
+  - Microphone input and system playback are captured as distinct sources with speaker-to-microphone acoustic echo/bleed suppression.
+  - Lightweight local speaker diarization distinguishes multiple speakers across **both** microphone and system playback channels using neutral speaker labels (never falsely labeling an unidentified microphone speaker as `"Me"`), falling back to neutral channel labels (`Mic` / `System`) when diarization is disabled or uninstalled.
+  - Optional local 2-speaker overlap separation extracts overlapping remote utterances within the low-VRAM hardware budget, degrading cleanly to `[Overlap]` annotation when uninstalled or when more than two speakers overlap.
 
 ### Out of Scope
 
 - Saving raw audio recordings.
+- Personal voiceprint enrollment (recording or enrolling a user's voice to recognize `"Me"`).
 - Non-Windows platforms (macOS, Linux, mobile, tablet) and touch-first interfaces.
 - Requiring cloud transcription services or high-end GPUs (3B+ LLM VRAM class).
 
@@ -64,4 +65,4 @@ A primary motivating scenario is automatically capturing online meetings (such a
 - **Repository**: `juanchaopan/audex` (Public)
 - **Default branch**: `main`
 
-Last changed: initial commit (2026-12-13)
+Last changed: #20 (2026-12-15)
