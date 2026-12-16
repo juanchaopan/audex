@@ -3765,4 +3765,214 @@ mod tests {
                 .ends_with("Continuing with DirectML encoder + CPU decoder.")
         );
     }
+
+    fn count_txt_files(dir: &Path) -> usize {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+            })
+            .count()
+    }
+
+    fn mock_empty_then_real_inference() -> MockInferenceBackend {
+        let mut inference = MockInferenceBackend::new();
+        let mut seq = Sequence::new();
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| Ok(()));
+        inference
+            .expect_process_frame()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| Ok(Vec::new()));
+        inference
+            .expect_process_frame()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| {
+                Ok(vec![utterance(
+                    AudioSource::Mic,
+                    SpeakerLabel::Mic,
+                    "   ",
+                    true,
+                    false,
+                    1_100,
+                )])
+            });
+        inference
+            .expect_flush_session()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|| Ok(Vec::new()));
+        inference
+            .expect_shutdown_worker()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|| Ok(()));
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| Ok(()));
+        inference
+            .expect_process_frame()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| {
+                Ok(vec![utterance(
+                    AudioSource::Mic,
+                    SpeakerLabel::Mic,
+                    "Quarterly engineering sync confirmed.",
+                    true,
+                    false,
+                    70_000,
+                )])
+            });
+        inference
+            .expect_flush_session()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|| Ok(Vec::new()));
+        inference
+    }
+
+    #[test]
+    fn auto_listen_empty_filtered_session_creates_zero_files_and_toasts_then_subsequent_session_saves()
+     {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let output_dir = temp.path().join("Transcripts");
+        fs::create_dir_all(&output_dir).expect("create primary output dir");
+        let paths = test_paths(temp.path());
+        let fallback_dir = paths.fallback_output_dir.clone();
+
+        let config = AppConfig {
+            listening_mode: crate::config::ListeningMode::VoiceActivated,
+            output_dir: Some(output_dir.clone()),
+            session_silence_timeout_secs: 30,
+            worker_idle_timeout_secs: 60,
+            ..AppConfig::default()
+        };
+
+        let mut vad = MockVoiceActivityDetector::new();
+        vad.expect_reset().times(1).return_const(());
+        vad.expect_speech_probability_for()
+            .times(3)
+            .returning(|_, _| Ok(0.95));
+
+        let overlay_snapshots = Arc::new(Mutex::new(Vec::new()));
+        let snap_log = Arc::clone(&overlay_snapshots);
+        let mut overlay = MockOverlayPresenter::new();
+        overlay.expect_present().returning(move |snap| {
+            snap_log.lock().expect("lock snapshots").push(snap.clone());
+            Ok(())
+        });
+
+        let tray_notes = Arc::new(Mutex::new(Vec::new()));
+        let note_log = Arc::clone(&tray_notes);
+        let mut tray = MockTrayNotifier::new();
+        tray.expect_set_state().returning(|_, _| Ok(()));
+        tray.expect_notify().returning(move |note| {
+            note_log.lock().expect("lock tray notes").push(note.clone());
+            Ok(())
+        });
+
+        let mut coord = SessionCoordinator::new(
+            config,
+            paths,
+            vad,
+            mock_empty_then_real_inference(),
+            overlay,
+            tray,
+        )
+        .with_clock(fixed_clock(FIXED_UTC));
+
+        coord.start_listening(true).expect("start Auto-listen");
+        assert_eq!(coord.state(), &ListeningState::Monitoring);
+
+        // Session 1: speech onset followed only by filtered/empty inference outputs.
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Mic, 1_000, 0.4))
+            .expect("onset frame 1");
+        assert_eq!(coord.state(), &ListeningState::Transcribing);
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Mic, 1_100, 0.3))
+            .expect("empty/filtered frame 2");
+        assert!(coord.current_transcript_path().is_none());
+
+        // 30 s silence closes empty session and auto-hides overlay with zero files or toasts.
+        let close_empty = coord.on_tick(1_100 + 30_000).expect("empty session close");
+        assert!(close_empty.close_session && close_empty.hide_overlay);
+        assert!(!close_empty.shutdown_worker);
+        assert_eq!(coord.state(), &ListeningState::Monitoring);
+        assert!(!coord.subtitle_snapshot().visible);
+        assert!(
+            overlay_snapshots
+                .lock()
+                .expect("read snapshots")
+                .last()
+                .is_some_and(|snap| !snap.visible)
+        );
+        assert_eq!(count_txt_files(&output_dir), 0);
+        assert_eq!(count_txt_files(&fallback_dir), 0);
+        assert!(
+            tray_notes
+                .lock()
+                .expect("read notes")
+                .iter()
+                .all(|n| n.title != "Transcript Saved")
+        );
+
+        // 60 s idle shuts down the inference worker cleanly.
+        assert!(
+            coord
+                .on_tick(1_100 + 60_000)
+                .expect("empty worker idle")
+                .shutdown_worker
+        );
+
+        // Session 2: real spoken utterance respawns worker, creates 1 .txt file, and emits 1 toast.
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Mic, 70_000, 0.4))
+            .expect("real speech onset");
+        let saved_path = coord
+            .current_transcript_path()
+            .expect("real utterance must create transcript file")
+            .to_path_buf();
+        assert!(coord.subtitle_snapshot().visible);
+
+        let close_real = coord.on_tick(70_000 + 30_000).expect("real session close");
+        assert!(close_real.close_session && close_real.hide_overlay);
+        assert_eq!(coord.state(), &ListeningState::Monitoring);
+        assert!(!coord.subtitle_snapshot().visible);
+
+        assert_eq!(count_txt_files(&output_dir), 1);
+        assert_eq!(count_txt_files(&fallback_dir), 0);
+        assert!(
+            fs::read_to_string(&saved_path)
+                .expect("read saved transcript")
+                .contains("Quarterly engineering sync confirmed.")
+        );
+
+        let notes = tray_notes.lock().expect("read notes");
+        let saved_toasts: Vec<_> = notes
+            .iter()
+            .filter(|n| n.title == "Transcript Saved")
+            .collect();
+        assert_eq!(saved_toasts.len(), 1);
+        assert_eq!(
+            saved_toasts[0].action,
+            Some(NotificationAction::RevealTranscript(
+                normalize_reveal_transcript_path(&saved_path)
+            ))
+        );
+    }
 }

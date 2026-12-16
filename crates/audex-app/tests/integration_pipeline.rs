@@ -26,19 +26,20 @@ use audex_core::catalog::{
 use audex_core::config::{AppConfig, CONFIG_FILE_NAME, ListeningMode};
 use audex_core::migrations::MigrationRunner;
 use audex_core::pipeline::{
-    AUTO_START_LISTENING_NOTE, AutoStartPolicy, ListeningState, SessionCoordinator, SessionPaths,
-    append_auto_start_note,
+    AUTO_START_LISTENING_NOTE, AutoStartPolicy, ListeningState, MAX_GPU_FALLBACK_BODY_CHARS,
+    SessionCoordinator, SessionPaths, append_auto_start_note,
 };
 use audex_core::ports::{
-    AudioSource, DualAudioFrame, InferenceBackend, PortError, SpeakerLabel, TrayNotification,
-    TrayNotifier, TrayState, UtteranceEvent, VoiceActivityDetector,
+    AudioSource, DualAudioFrame, InferenceBackend, NotificationLevel, PortError, SpeakerLabel,
+    TrayNotification, TrayNotifier, TrayState, UtteranceEvent, VoiceActivityDetector,
 };
 use audex_core::storage::summarize_for_filename;
 use audex_inference::{
     ChildWorkerBackend, DownloadError, ENV_SYNTHETIC_WORKER, EnergyVad, IpcAudioChunk,
     SyntheticWorkerFactory, WorkerEngineFactory, WorkerInitConfig, WorkerLaunchSpec, WorkerSession,
     delete_installed_profile, import_offline_profile, is_profile_installed,
-    is_profile_spec_installed, verify_installed_profile,
+    is_profile_spec_installed, is_whisper_non_speech_hallucination, resolve_whisper_fp32_ep_plan,
+    sanitize_ort_error_summary, verify_installed_profile,
 };
 use audex_ui::{PNG_MAGIC, WarpOverlayPresenter};
 use jiff::ZonedDateTime;
@@ -1449,4 +1450,381 @@ fn dual_channel_neutral_speaker_attribution_diarization_on_vs_off_and_summarizer
         "summarizer must strip standalone Mic:/System: prefixes, got: {prefix_only_summary}"
     );
     assert!(!contains_raw_audio_files(temp.path()));
+}
+
+fn list_txt_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+        })
+        .collect()
+}
+
+/// Cross-crate test backend combining worker hysteresis RMS gating (`>= 0.008` for 3 onset frames)
+/// with [`is_whisper_non_speech_hallucination`] from `audex-inference`.
+struct WhisperFilteredHysteresisBackend {
+    running: bool,
+    start_count: usize,
+    shutdown_count: usize,
+    onset_frames: usize,
+    filtered_hallucinations: usize,
+    scripted_decodes: std::collections::VecDeque<String>,
+}
+
+impl WhisperFilteredHysteresisBackend {
+    fn new(decodes: &[&str]) -> Self {
+        Self {
+            running: false,
+            start_count: 0,
+            shutdown_count: 0,
+            onset_frames: 0,
+            filtered_hallucinations: 0,
+            scripted_decodes: decodes.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+}
+
+impl InferenceBackend for WhisperFilteredHysteresisBackend {
+    fn ensure_started(&mut self, _config: &AppConfig) -> Result<(), PortError> {
+        if !self.running {
+            self.running = true;
+            self.start_count += 1;
+            self.onset_frames = 0;
+        }
+        Ok(())
+    }
+
+    fn process_frame(&mut self, frame: &DualAudioFrame) -> Result<Vec<UtteranceEvent>, PortError> {
+        if !self.running {
+            return Err(PortError::Inference("worker not running".to_owned()));
+        }
+        let rms = if frame.samples.is_empty() {
+            0.0
+        } else {
+            #[allow(clippy::cast_precision_loss)]
+            let mean_sq =
+                frame.samples.iter().map(|&s| s * s).sum::<f32>() / (frame.samples.len() as f32);
+            mean_sq.sqrt()
+        };
+        if rms < 0.008 {
+            self.onset_frames = 0;
+            return Ok(Vec::new());
+        }
+        self.onset_frames += 1;
+        if self.onset_frames < 3 {
+            return Ok(Vec::new());
+        }
+        self.onset_frames = 0;
+
+        let Some(raw_text) = self.scripted_decodes.pop_front() else {
+            return Ok(Vec::new());
+        };
+        if is_whisper_non_speech_hallucination(&raw_text) {
+            self.filtered_hallucinations += 1;
+            return Ok(Vec::new());
+        }
+        Ok(vec![UtteranceEvent {
+            source: frame.source,
+            speaker: frame.source.default_speaker(),
+            text: raw_text,
+            is_final: true,
+            overlap: false,
+            timestamp_ms: frame.timestamp_ms,
+        }])
+    }
+
+    fn flush_session(&mut self) -> Result<Vec<UtteranceEvent>, PortError> {
+        self.onset_frames = 0;
+        Ok(Vec::new())
+    }
+
+    fn shutdown_worker(&mut self) -> Result<(), PortError> {
+        if self.running {
+            self.running = false;
+            self.shutdown_count += 1;
+            self.onset_frames = 0;
+        }
+        Ok(())
+    }
+
+    fn is_worker_running(&self) -> bool {
+        self.running
+    }
+}
+
+fn feed_constant_mic_frames<I: InferenceBackend>(
+    coordinator: &mut SessionCoordinator<EnergyVad, I, WarpOverlayPresenter, RecordingTrayNotifier>,
+    amplitude: f32,
+    count: usize,
+    ts: &mut u64,
+) {
+    for _ in 0..count {
+        let frame = make_audio_frame(AudioSource::Mic, vec![amplitude; VAD_FRAME_SAMPLES], *ts);
+        coordinator.on_audio_frame(frame).expect("process frame");
+        *ts += VAD_FRAME_DURATION_MS;
+    }
+}
+
+#[test]
+fn auto_listen_ambient_noise_and_filtered_whisper_hallucinations_emit_zero_files_and_toasts() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let config_dir = temp.path().join("config");
+    let output_dir = temp.path().join("transcripts");
+    fs::create_dir_all(&output_dir).expect("create primary output dir");
+    let paths = SessionPaths::from_app_dirs(temp.path().join("Documents"), &config_dir);
+    let fallback_dir = paths.fallback_output_dir.clone();
+
+    let mut config = AppConfig {
+        listening_mode: ListeningMode::VoiceActivated,
+        output_dir: Some(output_dir.clone()),
+        session_silence_timeout_secs: 30,
+        worker_idle_timeout_secs: 60,
+        ..AppConfig::default()
+    };
+    config
+        .set_active_model_profile("whisper-base-fp32-gpu")
+        .expect("select Whisper FP32");
+
+    let backend = WhisperFilteredHysteresisBackend::new(&[
+        "[MUSIC]",
+        "(gentle music)",
+        "[BLANK_AUDIO]",
+        "Let's review the Whisper multilingual test plan.",
+    ]);
+    let mut coordinator = SessionCoordinator::new(
+        config,
+        paths,
+        EnergyVad::default(),
+        backend,
+        WarpOverlayPresenter::new(420, 132, 96.0),
+        RecordingTrayNotifier::default(),
+    )
+    .with_clock(fixed_clock);
+
+    coordinator
+        .start_listening(true)
+        .expect("start Auto-listen");
+    assert_eq!(coordinator.state(), &ListeningState::Monitoring);
+
+    // 1. Ambient -54 dBFS noise floor (amplitude ~0.002) stays Monitoring with 0 worker starts.
+    let ambient_dbfs = compute_rms_dbfs(&vec![0.002_f32; VAD_FRAME_SAMPLES]);
+    assert!((-55.0..=-53.0).contains(&ambient_dbfs));
+    let mut ts = 100_u64;
+    feed_constant_mic_frames(&mut coordinator, 0.002, 20, &mut ts);
+    assert_eq!(coordinator.state(), &ListeningState::Monitoring);
+    assert_eq!(coordinator.inference_mut().start_count, 0);
+
+    // 2. Speech onset starts worker; 3 Whisper hallucinations + ambient frames produce zero finals.
+    feed_constant_mic_frames(&mut coordinator, 0.12, 9, &mut ts);
+    assert_eq!(coordinator.state(), &ListeningState::Transcribing);
+    assert_eq!(coordinator.inference_mut().start_count, 1);
+    assert_eq!(coordinator.inference_mut().filtered_hallucinations, 3);
+    assert!(coordinator.current_transcript_path().is_none());
+    feed_constant_mic_frames(&mut coordinator, 0.002, 10, &mut ts);
+
+    // 3. Session silence timeout closes empty session with zero files/toasts; idle timeout stops worker.
+    let close_empty = coordinator.on_tick(ts + 30_000).expect("empty close");
+    assert!(close_empty.close_session && close_empty.hide_overlay);
+    assert_eq!(coordinator.state(), &ListeningState::Monitoring);
+    assert!(!coordinator.subtitle_snapshot().visible);
+    assert_eq!(list_txt_files(&output_dir), Vec::<PathBuf>::new());
+    assert_eq!(list_txt_files(&fallback_dir), Vec::<PathBuf>::new());
+
+    assert!(
+        coordinator
+            .on_tick(ts + 60_000)
+            .expect("empty idle")
+            .shutdown_worker
+    );
+    assert!(!coordinator.inference_mut().is_worker_running());
+    assert_eq!(coordinator.inference_mut().shutdown_count, 1);
+
+    // 4. Subsequent real session respawns worker, creates 1 .txt file, and emits 1 Transcript Saved toast.
+    let mut ts2 = ts + 70_000;
+    feed_constant_mic_frames(&mut coordinator, 0.15, 3, &mut ts2);
+    assert_eq!(coordinator.inference_mut().start_count, 2);
+    assert!(coordinator.subtitle_snapshot().visible);
+    let saved_path = coordinator
+        .current_transcript_path()
+        .expect("real utterance must create transcript file")
+        .to_path_buf();
+
+    let close_real = coordinator.on_tick(ts2 + 30_000).expect("real close");
+    assert!(close_real.close_session && close_real.hide_overlay);
+    assert!(!coordinator.subtitle_snapshot().visible);
+
+    assert_eq!(list_txt_files(&output_dir).len(), 1);
+    assert_eq!(list_txt_files(&fallback_dir), Vec::<PathBuf>::new());
+    let persisted = fs::read_to_string(&saved_path).expect("read persisted transcript");
+    assert!(persisted.contains("Let's review the Whisper multilingual test plan."));
+    assert!(
+        !persisted.contains("[MUSIC]")
+            && !persisted.contains("gentle music")
+            && !persisted.contains("[BLANK_AUDIO]")
+    );
+
+    let (_vad, backend, overlay, tray) = coordinator.into_parts();
+    assert_eq!(backend.filtered_hallucinations, 3);
+    assert!(
+        overlay
+            .last_png()
+            .expect("WARP overlay PNG")
+            .starts_with(&PNG_MAGIC)
+    );
+    let saved_toasts: Vec<_> = tray
+        .notifications
+        .iter()
+        .filter(|n| n.title == "Transcript Saved")
+        .collect();
+    assert_eq!(saved_toasts.len(), 1);
+    assert!(!contains_raw_audio_files(temp.path()));
+}
+
+#[test]
+fn explicit_cuda_whisper_fp32_fallback_notice_is_concise_and_deduplicated_across_idle_respawns() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let config_dir = temp.path().join("config");
+    let output_dir = temp.path().join("transcripts");
+
+    // 1. Auto mode with missing CUDA and DirectML available must select Hybrid DirectML+CPU silently.
+    let auto_plan = resolve_whisper_fp32_ep_plan(
+        ExecutionProvider::Auto,
+        Err("CUDA provider requires missing runtime libraries: cudnn64_9.dll"),
+        true,
+    );
+    assert_eq!(auto_plan.encoder.primary_ep, ExecutionProvider::DirectMl);
+    assert_eq!(auto_plan.decoder.primary_ep, ExecutionProvider::Cpu);
+    assert!(
+        auto_plan.preflight_notice.is_none(),
+        "Auto mode must not emit a spurious CUDA-missing toast on DirectML installs"
+    );
+
+    // 2. Explicit CUDA mode with missing cudnn64_9.dll falls back to Hybrid DirectML+CPU with a notice.
+    let cuda_plan = resolve_whisper_fp32_ep_plan(
+        ExecutionProvider::Cuda,
+        Err("CUDA provider requires missing runtime libraries: cudnn64_9.dll"),
+        true,
+    );
+    assert_eq!(cuda_plan.encoder.primary_ep, ExecutionProvider::DirectMl);
+    assert_eq!(cuda_plan.decoder.primary_ep, ExecutionProvider::Cpu);
+    let preflight_notice = cuda_plan
+        .preflight_notice
+        .expect("explicit CUDA pre-flight failure must produce fallback notice");
+
+    let mut config = AppConfig {
+        listening_mode: ListeningMode::VoiceActivated,
+        execution_provider: ExecutionProvider::Cuda,
+        output_dir: Some(output_dir),
+        session_silence_timeout_secs: 30,
+        worker_idle_timeout_secs: 60,
+        ..AppConfig::default()
+    };
+    config
+        .set_active_model_profile("whisper-base-fp32-gpu")
+        .expect("select Whisper FP32");
+
+    let mut coordinator = build_test_coordinator(config.clone(), temp.path(), &config_dir);
+    coordinator
+        .start_listening(true)
+        .expect("start Auto-listen");
+
+    // Session 1 onset spawns worker and reports the explicit CUDA fallback once.
+    coordinator
+        .on_audio_frame(make_audio_frame(
+            AudioSource::Mic,
+            vec![0.35_f32; VAD_FRAME_SAMPLES],
+            1_000,
+        ))
+        .expect("speech onset 1");
+    coordinator
+        .report_worker_fallback(&preflight_notice)
+        .expect("report explicit CUDA fallback");
+
+    // 30 s silence closes session; 60 s idle shuts down worker.
+    assert!(
+        coordinator
+            .on_tick(32_000)
+            .expect("close session 1")
+            .close_session
+    );
+    assert!(
+        coordinator
+            .on_tick(65_000)
+            .expect("idle worker shutdown")
+            .shutdown_worker
+    );
+    assert!(!coordinator.inference_mut().is_worker_running());
+
+    // Session 2 onset respawns worker -> identical (model, EP) fallback must deduplicate.
+    coordinator
+        .on_audio_frame(make_audio_frame(
+            AudioSource::Mic,
+            vec![0.35_f32; VAD_FRAME_SAMPLES],
+            70_000,
+        ))
+        .expect("speech onset 2");
+    assert_eq!(coordinator.inference_mut().start_count, 2);
+    coordinator
+        .report_worker_fallback(&preflight_notice)
+        .expect("duplicate explicit CUDA fallback after respawn");
+
+    // Switching execution_provider to DirectML resets deduplication; a raw ORT C++ failure
+    // sanitized via `audex_inference::sanitize_ort_error_summary` emits 1 concise CPU notice.
+    let updated_config = AppConfig {
+        execution_provider: ExecutionProvider::DirectMl,
+        ..config
+    };
+    coordinator
+        .apply_config_update(updated_config)
+        .expect("switch execution provider to DirectML");
+
+    let raw_ort_err = r#"E:\_work\1\s\onnxruntime\core\session\provider_bridge_ort.cc:1548 onnxruntime::ProviderLibrary::Get [ONNXRuntimeError] : 1 : FAIL : LoadLibrary failed with error 126 "" when trying to load "DirectML.dll""#;
+    let sanitized = sanitize_ort_error_summary(raw_ort_err);
+    assert!(!sanitized.contains("provider_bridge_ort"));
+    assert!(!sanitized.contains(r"E:\_work"));
+    coordinator
+        .report_worker_fallback(&format!(
+            "DirectML unavailable ({sanitized}); fell back to CPU"
+        ))
+        .expect("report DirectML fallback after EP change");
+
+    let (_vad, _backend, _overlay, tray) = coordinator.into_parts();
+    let warnings: Vec<_> = tray
+        .notifications
+        .iter()
+        .filter(|n| n.level == NotificationLevel::Warning)
+        .collect();
+    assert_eq!(
+        warnings.len(),
+        2,
+        "expected 1 deduplicated CUDA->DirectML warning + 1 post-EP-change DirectML->CPU warning, got: {warnings:?}"
+    );
+
+    // Warning 1: concise CUDA -> Hybrid DirectML + CPU notice.
+    assert!(warnings[0].body.chars().count() <= MAX_GPU_FALLBACK_BODY_CHARS);
+    assert!(warnings[0].body.contains("cudnn64_9.dll"));
+    assert!(
+        warnings[0]
+            .body
+            .ends_with("Continuing with DirectML encoder + CPU decoder."),
+        "unexpected CUDA fallback notice: {}",
+        warnings[0].body
+    );
+    assert!(!warnings[0].body.contains("provider_bridge_ort"));
+
+    // Warning 2: concise sanitized DirectML -> CPU notice.
+    assert!(warnings[1].body.chars().count() <= MAX_GPU_FALLBACK_BODY_CHARS);
+    assert!(
+        warnings[1].body.ends_with("Continuing on CPU."),
+        "unexpected DirectML fallback notice: {}",
+        warnings[1].body
+    );
+    assert!(!warnings[1].body.contains("provider_bridge_ort"));
+    assert!(!warnings[1].body.contains(r"E:\_work"));
 }
