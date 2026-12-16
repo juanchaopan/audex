@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-16
+
+### Added
+
+- feat(audio): suppress speaker-to-mic echo bleed and use neutral multi-speaker labels (#20)
+- feat(ui): polish overlay, Zipformer casing, CJK summaries, tray icon, and save click (#19)
+
+### Fixed
+
+- fix(audio): track per-source AEC epochs to eliminate loopback test flake (#25)
+- fix(inference): Whisper hybrid DirectML, auto-lang, fallback notices, and noise filter (#22)
+
 ## [0.4.0] - 2026-12-15
 
 ### Added
