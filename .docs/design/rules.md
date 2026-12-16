@@ -56,12 +56,13 @@ stateDiagram-v2
   - On any `Mic` or `System` device hot-plug switch, reconnection, or OS wake event, `audex-audio` resets AEC3's adaptive filter state so stale acoustic delay or room impulse estimates never carry over to a different microphone/speaker pair.
   - WASAPI microphone capture remains strictly in shared mode (`AUDCLNT_SHAREMODE_SHARED`), preserving full coexistence with other Windows voice applications (`#16`).
 - **Pre-speech ring buffer**: While in `Monitoring`, the parent retains the latest `1.5 s` of 16 kHz PCM in RAM (zero disk writes) for both `Mic` (post-AEC) and `System`. Upon Silero VAD speech onset (`prob >= 0.5`), the parent spawns `audex.exe --inference-worker` and replays the buffered `1.5 s` audio first so opening words during worker cold start are never lost.
-- **Session end**: When continuous silence across both sources reaches `session_silence_timeout_secs` (default `30 s`), the session closes cleanly, the floating subtitle overlay auto-hides, and a clickable `Transcript Saved` tray notification confirms the saved transcript filename.
+- **Session end**: When continuous silence across both sources reaches `session_silence_timeout_secs` (default `30 s`), the session closes cleanly and the floating subtitle overlay auto-hides. A clickable `Transcript Saved` tray notification fires **only** when at least one valid finalized utterance was written during the session; if all segments were filtered out as non-speech or hallucinations, no `.txt` file is created and no `Transcript Saved` notification is emitted.
 - **Worker idle VRAM release**: In `Auto-listen` mode, if no new speech arrives within `worker_idle_timeout_secs` (default `60 s`) after the last speech activity, the parent sends `Shutdown` to `--inference-worker` and waits for process exit, releasing GPU VRAM to `0 MB`. In `Always-on` mode, the worker stays running until listening is turned off.
 
 ## 2. Crash-Safe Per-Sentence Transcript Saving
 
 - When an active session emits its **first finalized utterance**, `audex-core` generates `<summary>` immediately using the pure-Rust extractive keyphrase summarizer, resolves collisions (`" (2)"`, `" (3)"`), creates `YYYYMMDDHHMM <summary>.txt` directly (no intermediate filename), writes the metadata header and first `[HH:MM] Speaker: text` line, and flushes to disk.
+- If a session receives zero valid finalized utterances (for example, brief noise or filtered Whisper non-speech hallucinations), no transcript file is created and no `Transcript Saved` notification is posted.
 - Every subsequent finalized utterance is appended and flushed (`sync_data`) immediately at sentence granularity so a system crash or power loss during a continuous meeting loses at most the unfinished partial phrase.
 - Turning listening off or exiting Audex sends `FlushSession`, persists any final utterance, and exits the worker cleanly.
 
@@ -74,14 +75,35 @@ stateDiagram-v2
 - Scores unigrams and bigrams by positional boost, term frequency, and token length; selects top non-overlapping keyphrases up to `48` characters.
 - Sanitizes through `sanitize_filename_segment` (forbidding path separators, control chars, `<>:"/\|?*`, `..`, trailing dots/spaces, and Windows reserved device names) with `"Transcript"` fallback when no meaningful tokens remain.
 
-## 4. Per-Profile EP Routing, Zipformer Casing & Dual-Channel Neutral Multi-Speaker Rules
+## 4. Per-Profile EP Routing, Whisper Multilingual & Hallucination Suppression, Worker Speech Gating, Zipformer Casing & Dual-Channel Neutral Multi-Speaker Rules
 
-- **Execution provider routing**:
+- **Execution provider routing & cached 5-step CUDA pre-flight**:
   - Silero VAD v6.3: always CPU (`intra_threads = 1`, `inter_threads = 1`, spinning disabled).
   - Dynamic INT8 ASR profiles (`Zipformer`, `Moonshine`, `SenseVoice`, `Whisper int8`) and `pyannote`/`3dspeaker`: always `CPUExecutionProvider` (`0 MB` VRAM).
   - `Parakeet-TDT 0.6B v3 int8`: `CPUExecutionProvider` in `Auto` mode; honors explicit user override (`CUDA` / `DirectML`) with automatic CPU fallback on error.
-  - `Conv-TasNet` (FP32): `DirectML` (or opt-in `CUDA` if selected and available), falling back to `CPU`.
-  - `Whisper Base FP32`: opt-in `CUDA` when compatible user DLLs exist, falling back to `CPU` (never routed to DirectML because `WhisperBeamSearch` fails on DirectML).
+  - `Conv-TasNet` (FP32): `DirectML` (`PerformancePreference::HighPerformance`, `memory_pattern = false`, `parallel_execution = false`) or opt-in `CUDA` if selected and pre-flight passes, falling back to `CPU`.
+  - **Cached 5-step CUDA pre-flight (`audex-inference`)**: Before any profile registers `CUDAExecutionProvider`, `audex-inference` runs a `OnceLock`-cached check: (1) `ort::ep::CUDA::is_available()`, (2) sibling `onnxruntime_providers_shared.dll` + `onnxruntime_providers_cuda.dll` next to the resolved `onnxruntime.dll`, (3) `nvcuda.dll` presence, (4) pure-Rust seek-based (~4 KB) PE Import Directory scan verifying imported `cudart*`/`cublas*`/`cufft*`/`cudnn*`/`nvrtc*` DLLs exist in `[ort_dir, %CUDA_PATH%\bin, %PATH%, System32]`, and (5) Win32 `LoadLibraryExW(..., LOAD_WITH_ALTERED_SEARCH_PATH)` + `FreeLibrary`. Missing provider/runtime DLLs fail fast with a concise English reason and never invoke raw C++ `provider_bridge_ort` load errors.
+  - **`Whisper Base FP32` (`whisper-base-fp32-gpu`) per-setting routing (from Spike `#21`)**:
+
+| User EP Setting | Encoder (`encoder_model.onnx`) | Decoder (`decoder_model_merged.onnx`) | Fallback / Notification Behavior |
+|---|---|---|---|
+| `Auto` | `CUDA` if CUDA pre-flight passes; else `DirectML (HighPerformance)` if `DirectML::is_available()`; else `CPU` | `CUDA` if CUDA pre-flight passes; else `CPU` | Silent best-provider selection on default DirectML installs (no spurious CUDA-missing toast). Emit a concise deduplicated fallback notice only if an attempted active GPU EP unexpectedly fails. |
+| `DirectML` | `DirectML (HighPerformance)` (`memory_pattern = false`, `parallel_execution = false`; fallback to `CPU` on failure) | `CPU` (never route merged KV-cache decoder to DirectML) | Concise deduplicated fallback notice only if DirectML encoder fails and falls back to CPU. |
+| `CUDA` | `CUDA` if CUDA pre-flight passes | `CUDA` if CUDA pre-flight passes | If CUDA pre-flight or init fails, emit one concise deduplicated notice naming the missing provider/DLL and fall back to Hybrid `DirectML` Encoder + `CPU` Decoder (if `DirectML::is_available()`) or `CPU` + `CPU`. |
+| `CPU` | `CPU` | `CPU` | `0 MiB` VRAM, no fallback notice. |
+
+- **Whisper 99-language auto-detection (`whisper-base-int8` and `whisper-base-fp32-gpu`)**:
+  - `build_whisper_prompt_tokens` never hardcodes `<|en|>`.
+  - For each Whisper transcription, step 0 feeds `[<|startoftranscript|>]` to obtain first-step logits over the vocabulary:
+    - Computes the softmax probability of `<|nospeech|>`. If `nospeech_prob >= 0.60`, decoding aborts immediately and returns empty text (zero hallucination emitted).
+    - Otherwise selects the highest-scoring language token across Whisper's 99 supported language tokens (`<|en|>`..`<|su|>`, all language tokens between `<|startoftranscript|> + 1` and `<|translate|>`/`<|transcribe|>`) and continues decoding with `[<detected_lang>, <|transcribe|>, <|notimestamps|>]` (preserving the step-0 KV cache) so English, Mandarin, Japanese, and all other supported languages transcribe natively without forcing English.
+- **Whisper non-speech hallucination text filtering**:
+  - After Whisper token decoding, if the entire trimmed output consists solely of standalone non-speech hallucination artifacts—bracketed or parenthesized tags such as `[MUSIC]`, `[Music]`, `(gentle music)`, `[BLANK_AUDIO]`, `[APPLAUSE]`, `(applause)`, `(laughter)`, `[SILENCE]`, `(upbeat music)`, or musical note characters (`♪`, `♫`) and whitespace/punctuation (including multiple adjacent tags like `[Music] [Applause]`)—the utterance is suppressed (dropped as empty) so it emits neither live subtitles nor saved transcript lines.
+  - Real spoken utterances (even if they contain normal punctuation) pass through intact.
+- **Worker-side hysteresis speech gating (`audex-inference`)**:
+  - Each audio channel (`Mic` and `System` independently) applies a hysteresis RMS gate before opening or extending an utterance in the worker:
+    - **Onset**: requires `RMS >= 0.008` (`~-42 dBFS`) for at least `3` consecutive `32 ms` chunks (`>= 1,536` samples, `~96 ms`) before marking the channel as having active speech (buffering those candidate onset chunks so opening phonemes are preserved when confirmed, and discarding them if RMS drops before 3 frames).
+    - **Sustain**: once active speech is open on a channel, chunks with `RMS >= 0.004` (`~-48 dBFS`) sustain speech and reset `trailing_silence_samples`, preventing clipping of quiet trailing syllables while rejecting `-54 dBFS` (`0.002`) ambient noise floors and isolated clicks/pops.
 - **Zipformer English sentence-casing normalization**:
   - Applies exclusively to the streaming Zipformer profiles (`streaming-bilingual-zh-en` and `streaming-en`), whose BPE vocabularies emit all-uppercase English tokens.
   - Normalizes all-uppercase English text into natural sentence case: capitalizes the first alphabetic character at utterance start and after sentence-ending punctuation (`.`, `!`, `?`, `。`, `！`, `？`), capitalizes standalone pronoun `I` and contractions (`I'm`, `I'll`, `I've`, `I'd`), and lowercases ordinary all-caps English words while leaving CJK characters, digits, and punctuation intact.
@@ -109,6 +131,9 @@ stateDiagram-v2
   - `Win32TrayHost` tracks at most one active clickable notification target (the latest notification shown).
   - Posting a `Transcript Saved` notification sets the click target to that saved `.txt` path; posting any subsequent non-transcript notification (error, device event, download status) clears the click target so clicking another notification never reveals a stale transcript.
   - Posting a newer `Transcript Saved` notification replaces the previous click target with the newer file.
+- **GPU fallback notification deduplication & config-change reset**:
+  - Fallback notifications are deduplicated per `(active_model_profile, execution_provider)` so `Auto-listen` worker idle exits and subsequent speech-onset respawns do not repeatedly spam the same warning toast.
+  - Switching `active_model_profile` (via `Set Active`) or `execution_provider` (via `Save`) resets the deduplication key so the newly chosen GPU configuration reports any fallback once.
 - **Duplicate app launch**: Startup acquires a per-user Windows named mutex (`Local\AudexSingleInstance`). A second launch signals the existing instance to bring its Settings window to the foreground and exits immediately without opening duplicate audio streams.
 - **Graceful OS shutdown & zero-zombie guarantee**:
   - Receiving `WM_CLOSE`, `WM_ENDSESSION` (`wparam != 0`), or an external `WM_DESTROY` on `Win32TrayHost` triggers graceful application shutdown (`UiEvent::ExitRequested` with `PostQuitMessage(0)` fallback), flushing any active transcript, stopping WASAPI capture and `--inference-worker`, removing the tray icon (`NIM_DELETE`), and releasing `Local\AudexSingleInstance`.
@@ -141,7 +166,7 @@ stateDiagram-v2
   - Parallel model downloads evaluate readiness against the latest persisted config as each download completes and auto-start only once every required model is installed.
 - **Live Settings edits (`Save`)**:
   - `subtitle_font_size`, `output_dir`, `launch_at_signin`, `session_silence_timeout_secs`, `worker_idle_timeout_secs`, `execution_provider`, and diarization/overlap toggles apply immediately upon clicking `Save`.
-  - Changing `active_model_profile` (via `Set Active`) or `execution_provider` (via `Save`) while transcribing flushes the current utterance, restarts `--inference-worker` with the new profile/EP, and keeps the active transcript session uninterrupted.
+  - Changing `active_model_profile` (via `Set Active`) or `execution_provider` (via `Save`) while transcribing flushes the current utterance, restarts `--inference-worker` with the new profile/EP, resets GPU fallback notification deduplication, and keeps the active transcript session uninterrupted.
 - **External `config.toml` edits**: `Save` validates all fields and writes atomically (last-write-wins) via temp-file rename.
 
 ## 6. Error Handling Matrix
@@ -162,7 +187,7 @@ stateDiagram-v2
 | Unexpected AEC3 frame processing error in `audex-audio` | Warning logged locally; no modal or crash | Raw `Mic` frame passes through cleanly so transcription never stalls or drops audio |
 | User-initiated model download network drop, TLS/certificate or proxy error, HTTP error, SHA-256 mismatch, or Cancel | Clear, actionable English diagnostic in Available Models Catalog with `Retry` (never exposing proxy credentials); notification on failure | Partial `.part` file deleted immediately; TLS verification is never bypassed; previously installed models untouched |
 | `Set Active` fails because profile is no longer installed on disk or `config.toml` cannot be written | Concise English error notification; Installed and Available lists refresh install statuses | Previous valid `config.toml` and active model remain unchanged |
-| Worker crash / DirectML or CUDA GPU error | Tray notification naming fallback reason | Finalized utterances already flushed on disk; parent stays alive and restarts worker on CPU fallback |
+| Worker crash / DirectML or CUDA GPU error (or explicit `CUDA` pre-flight failure) | Concise, untruncated English tray notification (`<= 180` chars, never exposing raw C++ `provider_bridge_ort` paths) naming the missing DLL/reason and the active fallback mode (`DirectML Encoder + CPU Decoder` or `CPU`), deduplicated per `(active_model_profile, execution_provider)` across `Auto-listen` idle respawns | Finalized utterances already flushed on disk; parent stays alive and continues on Hybrid DirectML+CPU (when available) or CPU fallback |
 | Output folder missing or unwritable during transcript write | Tray warning naming the fallback path under `%APPDATA%\Audex\unsaved-transcripts\` | Transcript is atomically written to the fallback folder instead of being lost |
 | Unexpected internal bug | Concise English error dialog/tray alert + structured local log | Active transcript lines already flushed to disk |
 
@@ -171,11 +196,11 @@ stateDiagram-v2
 - **Permissions**:
   - **Runtime (`audex.exe`)**: Runs strictly under the signed-in Windows user account with zero elevation/admin requirements (including when launched from the MSI Completion page via `WixShellExec`). Writes only inside `%APPDATA%\Audex\`, `%LOCALAPPDATA%\Audex\models\`, `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Audex` (only when `launch_at_signin` is enabled), and the user-configured output folder. Windows system proxy discovery reads the current user's WinHTTP/Internet Settings only.
   - **Installer (`audex-*.msi`)**: Uses `perMachine` scope and requests UAC elevation only during installation/upgrade/uninstall to write `C:\Program Files\Audex\` and shortcuts.
-- **Notifications**: Tray tooltip always shows current state and active model (or `Downloading Silero VAD v6.3...` while waiting for initial auto-VAD download), with the 5-state tray icon using healthy cool/green tones (`Idle` gray, `Monitoring` blue `#0067C0`, `Listening` green `#0F7B0F`, `Transcribing` cyan `#0891B2`) and reserving red (`#C42B1C`) strictly for `Error`. Launching with required models installed auto-starts listening silently (tray icon and tooltip update without a startup balloon). Non-blocking Windows tray balloon/toast notifications fire for: clickable `Transcript Saved` (session end; clicking opens File Explorer maximized selecting the saved `.txt` file or its parent directory), neutral `Mic` / `System` audio device lost/recovered/changed events, model download finished/failed (including automatic `Silero VAD v6.3` failures and completions noting when listening started automatically), offline import finished/failed (noting when listening started automatically), explicit `Models Required` prompt naming every missing required model (on startup or manual start), and worker/storage/Explorer-launch errors.
+- **Notifications**: Tray tooltip always shows current state and active model (or `Downloading Silero VAD v6.3...` while waiting for initial auto-VAD download), with the 5-state tray icon using healthy cool/green tones (`Idle` gray, `Monitoring` blue `#0067C0`, `Listening` green `#0F7B0F`, `Transcribing` cyan `#0891B2`) and reserving red (`#C42B1C`) strictly for `Error`. Launching with required models installed auto-starts listening silently (tray icon and tooltip update without a startup balloon). Non-blocking Windows tray balloon/toast notifications fire for: clickable `Transcript Saved` (session end only when at least one valid finalized utterance was persisted; clicking opens File Explorer maximized selecting the saved `.txt` file or its parent directory), neutral `Mic` / `System` audio device lost/recovered/changed events, model download finished/failed (including automatic `Silero VAD v6.3` failures and completions noting when listening started automatically), offline import finished/failed (noting when listening started automatically), explicit `Models Required` prompt naming every missing required model (on startup or manual start), concise untruncated GPU fallback notices (`<= 180` chars, zero raw C++ ORT paths, deduplicated per `(active_model_profile, execution_provider)`), and worker/storage/Explorer-launch errors.
 
 ## 8. Animations
 
 - Floating subtitle overlay fade-in / fade-out on idle auto-hide and live WASAPI audio meter smoothing are lightweight visual polish only.
 - Because Direct2D WARP offscreen component tests render deterministic static frames, screenshot baselines capture **start and end states only** (overlay visible with sample utterances vs. idle auto-hidden state; static meter levels), not intermediate animation frames.
 
-Last changed: #20 (2026-12-15)
+Last changed: #22 (2026-12-15)

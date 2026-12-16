@@ -749,7 +749,7 @@ const CATALOG: &[ModelProfileSpec] = &[
         hf_revision: "27a07b4b52b3a4c5886134bb4320e93e1a4bbc7c",
         license: "Apache-2.0 / MIT",
         attribution_note: None,
-        default_ep: ExecutionProvider::Cuda,
+        default_ep: ExecutionProvider::DirectMl,
         files: WHISPER_BASE_FP32_FILES,
     },
     ModelProfileSpec {
@@ -1222,5 +1222,11 @@ mod tests {
             format_missing_models_reason(&["", "   "]),
             crate::pipeline::MISSING_MODELS_ERROR_REASON
         );
+    }
+
+    #[test]
+    fn repro_whisper_fp32_catalog_defaults_to_directml() {
+        let profile = find_profile("whisper-base-fp32-gpu").expect("whisper-base-fp32-gpu profile");
+        assert_eq!(profile.default_ep, ExecutionProvider::DirectMl);
     }
 }

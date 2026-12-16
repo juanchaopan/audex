@@ -28,6 +28,17 @@ pub const VAD_SPEECH_THRESHOLD: f32 = 0.5;
 /// Subdirectory under `%APPDATA%\Audex\` used when the user's primary output directory is unwritable.
 pub const FALLBACK_TRANSCRIPTS_SUBDIR: &str = "unsaved-transcripts";
 
+/// Maximum character length for GPU fallback tray notification bodies so they fit comfortably
+/// within Windows `NOTIFYICONDATAW::szInfo` (255 UTF-16 code units) and toast widths without
+/// truncating the trailing fallback explanation.
+pub const MAX_GPU_FALLBACK_BODY_CHARS: usize = 180;
+
+const CPU_FALLBACK_TITLE: &str = "Switched Inference to CPU";
+const DIRECTML_FALLBACK_TITLE: &str = "Switched Inference to DirectML";
+const CPU_FALLBACK_SUFFIX: &str = "Continuing on CPU.";
+const DIRECTML_HYBRID_FALLBACK_SUFFIX: &str = "Continuing with DirectML encoder + CPU decoder.";
+const DIRECTML_FALLBACK_SUFFIX: &str = "Continuing with DirectML.";
+
 /// Errors returned by [`SessionCoordinator`] operations.
 #[derive(Debug, Error)]
 pub enum PipelineError {
@@ -87,6 +98,483 @@ pub fn format_tray_tooltip_downloading_vad(config: &AppConfig) -> String {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FallbackTarget {
+    Cpu,
+    DirectMlHybrid,
+    DirectMl,
+}
+
+fn detect_fallback_target(collapsed: &str) -> FallbackTarget {
+    let lower = collapsed.to_ascii_lowercase();
+    let explicitly_cpu = lower.contains("continuing on cpu")
+        || lower.contains("fell back to cpu")
+        || lower.contains("falling back to cpu")
+        || lower.contains("restarted inference worker on cpu")
+        || lower.contains("directml also unavailable");
+
+    if !explicitly_cpu {
+        if lower.contains("directml encoder") && lower.contains("cpu decoder") {
+            return FallbackTarget::DirectMlHybrid;
+        }
+        if lower.contains("continuing with directml")
+            || lower.contains("fell back to directml")
+            || lower.contains("falling back to directml")
+        {
+            return FallbackTarget::DirectMl;
+        }
+    }
+    FallbackTarget::Cpu
+}
+
+fn strip_trailing_fallback_clauses(input: &str) -> String {
+    const TRAILING_CLAUSES: &[&str] = &[
+        "continuing with directml encoder + cpu decoder",
+        "falling back to directml encoder + cpu decoder",
+        "fell back to directml encoder + cpu decoder",
+        "continuing with directml",
+        "falling back to directml",
+        "fell back to directml",
+        "continuing transcription on cpu fallback",
+        "continuing on cpu fallback",
+        "continuing on cpu",
+        "restarted inference worker on cpu fallback",
+        "restarted inference worker on cpu",
+        "falling back to cpu",
+        "fell back to cpu",
+    ];
+
+    let mut current = input.trim();
+    loop {
+        let trimmed_end = current
+            .trim_end_matches(|ch: char| ch.is_whitespace() || matches!(ch, '.' | ';' | ',' | ':'));
+        let lower = trimmed_end.to_ascii_lowercase();
+        let mut stripped_any = false;
+
+        for clause in TRAILING_CLAUSES {
+            let parenthesized = format!("({clause})");
+            if lower.ends_with(&parenthesized) {
+                let cut = trimmed_end.len() - parenthesized.len();
+                current = trimmed_end[..cut].trim_end_matches(|ch: char| {
+                    ch.is_whitespace() || matches!(ch, ';' | ',' | '.' | ':' | '-')
+                });
+                stripped_any = true;
+                break;
+            }
+            if lower.ends_with(clause) {
+                let cut = trimmed_end.len() - clause.len();
+                let at_boundary = cut == 0
+                    || trimmed_end[..cut].ends_with(|ch: char| {
+                        ch.is_whitespace() || matches!(ch, ';' | ',' | '.' | ':' | '(' | '-')
+                    });
+                if at_boundary {
+                    current = trimmed_end[..cut].trim_end_matches(|ch: char| {
+                        ch.is_whitespace() || matches!(ch, ';' | ',' | '.' | ':' | '-')
+                    });
+                    stripped_any = true;
+                    break;
+                }
+            }
+        }
+
+        if !stripped_any {
+            return trimmed_end.to_owned();
+        }
+    }
+}
+
+fn has_any_extension_ci(path: &str, exts: &[&str]) -> bool {
+    Path::new(path)
+        .extension()
+        .is_some_and(|ext| exts.iter().any(|target| ext.eq_ignore_ascii_case(target)))
+}
+
+fn extract_dll_basename(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_matches(|ch: char| {
+        matches!(
+            ch,
+            '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | ':' | '.'
+        )
+    });
+    if trimmed.len() <= 4 || !has_any_extension_ci(trimmed, &["dll"]) {
+        return None;
+    }
+    let basename = trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim_matches(|ch: char| matches!(ch, '"' | '\'' | '(' | ')' | '[' | ']'));
+    if basename.len() <= 4 || !has_any_extension_ci(basename, &["dll"]) {
+        return None;
+    }
+    Some(basename.to_owned())
+}
+
+fn detect_load_library_dll_summary(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains("loadlibrary failed") {
+        return None;
+    }
+
+    let mut found_dll = None;
+    for quote in ['"', '\''] {
+        let mut rest = text;
+        while let Some(start) = rest.find(quote) {
+            let after_start = &rest[start + 1..];
+            let Some(end) = after_start.find(quote) else {
+                break;
+            };
+            if let Some(dll) = extract_dll_basename(&after_start[..end]) {
+                found_dll = Some(dll);
+                break;
+            }
+            rest = &after_start[end + 1..];
+        }
+        if found_dll.is_some() {
+            break;
+        }
+    }
+
+    if found_dll.is_none() {
+        found_dll = text.split_whitespace().find_map(extract_dll_basename);
+    }
+
+    if let Some(dll) = found_dll {
+        let dll_lower = dll.to_ascii_lowercase();
+        let prefix = if dll_lower.contains("cuda")
+            || dll_lower.contains("cudnn")
+            || dll_lower.contains("cublas")
+            || dll_lower.contains("cudart")
+            || dll_lower.contains("cufft")
+            || dll_lower.contains("nvrtc")
+            || lower.contains("cuda")
+        {
+            "CUDA provider DLL"
+        } else if dll_lower.contains("dml")
+            || dll_lower.contains("directml")
+            || lower.contains("directml")
+        {
+            "DirectML provider DLL"
+        } else {
+            "Provider DLL"
+        };
+        return Some(format!("{prefix} ({dll}) unavailable"));
+    }
+
+    if lower.contains("cuda") {
+        Some("CUDA provider DLL unavailable".to_owned())
+    } else if lower.contains("directml") {
+        Some("DirectML provider DLL unavailable".to_owned())
+    } else {
+        Some("GPU provider DLL unavailable".to_owned())
+    }
+}
+
+/// Strips `[ONNXRuntimeError]` tags and their leading `: <code> : <severity> :` segments
+/// (case-insensitively) from an ONNX Runtime error message while preserving the readable text
+/// before and after each tag.
+pub fn strip_onnxruntime_error_tags(input: &str) -> String {
+    const TAG: &str = "[onnxruntimeerror]";
+    let mut current = input.to_owned();
+    while let Some(pos) = current.to_ascii_lowercase().find(TAG) {
+        let before = current[..pos].trim_end().to_owned();
+        let mut after = current[pos + TAG.len()..].trim_start();
+        for _ in 0..3 {
+            let Some(after_colon) = after.strip_prefix(':') else {
+                break;
+            };
+            let rest = after_colon.trim_start();
+            let Some(next_colon) = rest.find(':') else {
+                after = rest;
+                break;
+            };
+            let seg = rest[..next_colon].trim();
+            let is_code_or_severity =
+                !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            if is_code_or_severity {
+                after = &rest[next_colon..];
+            } else {
+                after = rest;
+                break;
+            }
+        }
+        if let Some(after_colon) = after.strip_prefix(':') {
+            after = after_colon.trim_start();
+        }
+        current = if before.is_empty() {
+            after.to_owned()
+        } else if after.is_empty() {
+            before
+        } else {
+            format!("{before} {after}")
+        };
+    }
+    current
+}
+
+fn strip_failed_to_load_model_prefix(input: &str) -> String {
+    const PREFIX: &str = "failed to load onnx model '";
+    let lower = input.to_ascii_lowercase();
+    let Some(pos) = lower.find(PREFIX) else {
+        return input.to_owned();
+    };
+    let rest = &input[pos + PREFIX.len()..];
+    let Some((_, after_model)) = rest.split_once("' on ") else {
+        return input.to_owned();
+    };
+    let Some((ep_name, detail)) = after_model.split_once(": ") else {
+        return input.to_owned();
+    };
+    let ep_clean = ep_name.trim();
+    let detail_clean = detail.trim();
+    let prefix_before = input[..pos].trim_end();
+    let replacement = if detail_clean
+        .to_ascii_lowercase()
+        .starts_with(&ep_clean.to_ascii_lowercase())
+    {
+        detail_clean.to_owned()
+    } else {
+        format!("{ep_clean} model load failed: {detail_clean}")
+    };
+    if prefix_before.is_empty() {
+        replacement
+    } else {
+        format!("{prefix_before} {replacement}")
+    }
+}
+
+fn looks_like_filesystem_path(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let has_windows_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    if has_windows_drive || s.starts_with(r"\\") || s.contains('\\') {
+        return true;
+    }
+    let lower = s.to_ascii_lowercase();
+    s.contains('/')
+        && (s.starts_with('/')
+            || lower.contains("/_work/")
+            || lower.contains("/onnxruntime/")
+            || has_any_extension_ci(s, &["onnx", "dll", "cc", "cpp", "h", "hpp"]))
+}
+
+fn sanitize_quoted_paths(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        let next_quote = rest.find(['"', '\'']);
+        let Some(start) = next_quote else {
+            out.push_str(rest);
+            break;
+        };
+        let quote = rest.as_bytes()[start] as char;
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 1..];
+        let Some(end) = after_open.find(quote) else {
+            out.push(quote);
+            out.push_str(after_open);
+            break;
+        };
+        let inside = &after_open[..end];
+        if inside.is_empty() {
+            // Drop empty quote pairs such as ORT's `error 126 ""`.
+        } else if looks_like_filesystem_path(inside) {
+            if let Some(dll) = extract_dll_basename(inside) {
+                out.push_str(&dll);
+            }
+        } else {
+            out.push(quote);
+            out.push_str(inside);
+            out.push(quote);
+        }
+        rest = &after_open[end + 1..];
+    }
+    out
+}
+
+/// Returns `true` when `token` is an ONNX Runtime C++ build path, source location, symbol frame,
+/// or empty quote token that should be removed from user-facing error summaries.
+pub fn is_ort_cpp_diagnostic_noise(token: &str) -> bool {
+    if token.is_empty() || token == "\"\"" || token == "''" {
+        return true;
+    }
+    let lower = token.to_ascii_lowercase();
+    lower.contains(r"\_work\")
+        || lower.contains("/_work/")
+        || lower.contains("provider_bridge_ort")
+        || lower.contains(r"\onnxruntime\")
+        || lower.contains("/onnxruntime/")
+        || lower.contains("onnxruntime::")
+        || lower.contains(".cc:")
+        || lower.contains(".cpp:")
+        || lower.contains(".hpp:")
+        || lower.contains(".h:")
+        || lower.contains(".cxx:")
+}
+
+fn is_cpp_or_path_noise(core: &str) -> bool {
+    is_ort_cpp_diagnostic_noise(core)
+        || has_any_extension_ci(core, &["onnx"])
+        || looks_like_filesystem_path(core)
+}
+
+fn sanitize_fallback_detail(input: &str) -> String {
+    let mut text = input.trim();
+    if let Some(stripped) = text
+        .strip_prefix("inference error:")
+        .or_else(|| text.strip_prefix("Inference error:"))
+    {
+        text = stripped.trim();
+    }
+
+    let text = strip_failed_to_load_model_prefix(text);
+    let text = strip_onnxruntime_error_tags(&text);
+    let text = sanitize_quoted_paths(&text);
+
+    let mut kept_tokens: Vec<String> = Vec::new();
+    for token in text.split_whitespace() {
+        let lead_len = token
+            .bytes()
+            .take_while(|b| matches!(b, b'(' | b'['))
+            .count();
+        let after_lead = &token[lead_len..];
+        let trail_len = after_lead
+            .bytes()
+            .rev()
+            .take_while(|b| matches!(b, b')' | b']' | b',' | b';' | b':' | b'.'))
+            .count();
+        let core_end = after_lead.len().saturating_sub(trail_len);
+        let lead = &token[..lead_len];
+        let core = &after_lead[..core_end];
+        let trail = &after_lead[core_end..];
+
+        if let Some(dll) = extract_dll_basename(core) {
+            kept_tokens.push(format!("{lead}{dll}{trail}"));
+            continue;
+        }
+        if is_cpp_or_path_noise(core) {
+            let lead_parens: String = lead.chars().filter(|&c| c == '(').collect();
+            let trail_parens: String = trail.chars().filter(|&c| c == ')').collect();
+            if !lead_parens.is_empty() || !trail_parens.is_empty() {
+                kept_tokens.push(format!("{lead_parens}{trail_parens}"));
+            }
+            continue;
+        }
+        kept_tokens.push(token.to_owned());
+    }
+
+    let mut cleaned = kept_tokens.join(" ");
+    for (pat, rep) in [
+        ("( ", "("),
+        (" )", ")"),
+        ("()", ""),
+        ("(; ", "("),
+        ("(: ", "("),
+        ("; )", ")"),
+        (": )", ")"),
+        ("  ", " "),
+    ] {
+        while cleaned.contains(pat) {
+            cleaned = cleaned.replace(pat, rep);
+        }
+    }
+
+    // Remove any unmatched stray parentheses left behind after stripping C++ frames.
+    let open_count = cleaned.chars().filter(|&c| c == '(').count();
+    let close_count = cleaned.chars().filter(|&c| c == ')').count();
+    if open_count != close_count {
+        cleaned = cleaned.replace(['(', ')'], "");
+    }
+
+    cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_matches(|ch: char| ch.is_whitespace() || matches!(ch, ':' | ';' | ',' | '.' | '-'))
+        .to_owned()
+}
+
+fn assemble_concise_fallback_body(detail: &str, suffix: &str) -> String {
+    let clean_detail = detail
+        .trim()
+        .trim_end_matches(|ch: char| ch.is_whitespace() || matches!(ch, '.' | ';' | ',' | ':'));
+    let clean_detail = if clean_detail.is_empty() {
+        "GPU provider unavailable"
+    } else {
+        clean_detail
+    };
+
+    let separator = if clean_detail.ends_with(['!', '?']) {
+        " "
+    } else {
+        ". "
+    };
+    let full_len =
+        clean_detail.chars().count() + separator.chars().count() + suffix.chars().count();
+    if full_len <= MAX_GPU_FALLBACK_BODY_CHARS {
+        return format!("{clean_detail}{separator}{suffix}");
+    }
+
+    // Truncate only the middle detail with `…` before appending ` {suffix}` so the trailing
+    // fallback mode explanation is never truncated.
+    let budget = MAX_GPU_FALLBACK_BODY_CHARS
+        .saturating_sub(suffix.chars().count())
+        .saturating_sub(2);
+    let mut prefix: String = clean_detail.chars().take(budget).collect();
+    if clean_detail
+        .chars()
+        .nth(budget)
+        .is_some_and(|ch| !ch.is_whitespace())
+        && let Some(last_space) = prefix.rfind(' ')
+        && last_space >= prefix.len() / 2
+    {
+        prefix.truncate(last_space);
+    }
+    let trimmed_prefix = prefix.trim_end_matches(|ch: char| {
+        ch.is_whitespace() || matches!(ch, '.' | ';' | ',' | ':' | '(' | '-')
+    });
+    if trimmed_prefix.is_empty() {
+        suffix.to_owned()
+    } else {
+        format!("{trimmed_prefix}… {suffix}")
+    }
+}
+
+fn format_concise_gpu_fallback_notification_collapsed(
+    collapsed: &str,
+    target: FallbackTarget,
+) -> (String, String) {
+    let (title, suffix) = match target {
+        FallbackTarget::Cpu => (CPU_FALLBACK_TITLE, CPU_FALLBACK_SUFFIX),
+        FallbackTarget::DirectMlHybrid => {
+            (DIRECTML_FALLBACK_TITLE, DIRECTML_HYBRID_FALLBACK_SUFFIX)
+        }
+        FallbackTarget::DirectMl => (DIRECTML_FALLBACK_TITLE, DIRECTML_FALLBACK_SUFFIX),
+    };
+
+    let stripped = strip_trailing_fallback_clauses(collapsed);
+    let detail = detect_load_library_dll_summary(&stripped)
+        .unwrap_or_else(|| sanitize_fallback_detail(&stripped));
+    let body = assemble_concise_fallback_body(&detail, suffix);
+    (title.to_owned(), body)
+}
+
+/// Formats a raw GPU fallback reason into a concise, user-facing `(title, body)` pair suitable
+/// for Windows system tray notifications.
+///
+/// Strips raw ONNX Runtime C++ paths (`E:\_work\...`, `provider_bridge_ort`, `[ONNXRuntimeError]`,
+/// local `.onnx` paths), recognizes missing provider DLL diagnostics, preserves whether execution
+/// continues on `"DirectML encoder + CPU decoder"` vs `"CPU"`, and guarantees
+/// `body.chars().count() <= MAX_GPU_FALLBACK_BODY_CHARS` without ever truncating the trailing
+/// fallback explanation.
+pub fn format_concise_gpu_fallback_notification(raw_reason: &str) -> (String, String) {
+    let collapsed = raw_reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    let target = detect_fallback_target(&collapsed);
+    format_concise_gpu_fallback_notification_collapsed(&collapsed, target)
+}
+
 fn record_first_error(slot: &mut Option<PipelineError>, result: Result<(), PipelineError>) {
     if let Err(err) = result
         && slot.is_none()
@@ -129,6 +617,7 @@ pub struct SessionCoordinator<V, I, O, T> {
     session_started_at: Option<ZonedDateTime>,
     session_writer: Option<TranscriptSessionWriter>,
     fallback_notified_for_session: bool,
+    last_fallback_notified_key: Option<(String, ExecutionProvider, FallbackTarget)>,
     finalized_lines: VecDeque<SubtitleLine>,
     active_partials: Vec<(AudioSource, SubtitleLine)>,
     clock: WallClock,
@@ -165,6 +654,7 @@ where
             session_started_at: None,
             session_writer: None,
             fallback_notified_for_session: false,
+            last_fallback_notified_key: None,
             finalized_lines: VecDeque::with_capacity(MAX_SUBTITLE_LINES),
             active_partials: Vec::with_capacity(2),
             clock: Box::new(ZonedDateTime::now),
@@ -413,6 +903,9 @@ where
 
         self.primary_output_dir = new_config.resolve_output_dir(&self.paths.user_documents_dir);
         self.config = new_config;
+        if profile_changed || ep_changed {
+            self.last_fallback_notified_key = None;
+        }
 
         let mut tray_updated = false;
         let mut worker_just_started = false;
@@ -576,13 +1069,29 @@ where
         }
     }
 
-    /// Surfaces a recoverable GPU-to-CPU execution fallback reported by the inference worker.
+    /// Surfaces a recoverable GPU fallback reported by the inference worker as a concise,
+    /// untruncated tray warning, deduplicated per
+    /// `(active_model_profile, execution_provider, fallback_target)` until the user changes
+    /// model profile or execution provider, or execution degrades to a different fallback target
+    /// (for example `DirectML` -> `CPU`).
     pub fn report_worker_fallback(&mut self, reason: &str) -> Result<(), PipelineError> {
+        let collapsed = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+        let target = detect_fallback_target(&collapsed);
+        let key = (
+            self.config.active_model_profile.clone(),
+            self.config.execution_provider,
+            target,
+        );
+        if self.last_fallback_notified_key.as_ref() == Some(&key) {
+            return Ok(());
+        }
+        let (title, body) = format_concise_gpu_fallback_notification_collapsed(&collapsed, target);
         self.tray.notify(&TrayNotification::new(
             NotificationLevel::Warning,
-            "Switched Inference to CPU",
-            format!("GPU execution failed ({reason}). Continuing transcription on CPU fallback."),
+            title,
+            body,
         ))?;
+        self.last_fallback_notified_key = Some(key);
         Ok(())
     }
 
@@ -2953,5 +3462,737 @@ mod tests {
 
         let snaps = snapshots.lock().expect("read snapshots");
         assert_eq!(snaps.last(), Some(&after_empty_final));
+    }
+
+    #[test]
+    fn repro_fallback_notification_strips_raw_ort_cpp_paths_and_fits_tray_limit() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = AppConfig {
+            output_dir: Some(temp.path().join("Transcripts")),
+            execution_provider: ExecutionProvider::Cuda,
+            ..AppConfig::default()
+        };
+
+        let vad = MockVoiceActivityDetector::new();
+        let inference = MockInferenceBackend::new();
+        let overlay = MockOverlayPresenter::new();
+
+        let tray_notes = Arc::new(Mutex::new(Vec::new()));
+        let note_log = Arc::clone(&tray_notes);
+        let mut tray = MockTrayNotifier::new();
+        tray.expect_notify().returning(move |note| {
+            note_log.lock().expect("lock tray notes").push(note.clone());
+            Ok(())
+        });
+
+        let mut coord = SessionCoordinator::new(
+            config,
+            test_paths(temp.path()),
+            vad,
+            inference,
+            overlay,
+            tray,
+        );
+
+        let raw_ort_error = r#"CUDA initialization failed for 'whisper-base-fp32-gpu' (E:\_work\1\s\onnxruntime\core\session\provider_bridge_ort.cc:1548 onnxruntime::ProviderLibrary::Get [ONNXRuntimeError] : 1 : FAIL : LoadLibrary failed with error 126 "" when trying to load "onnxruntime_providers_cuda.dll"); fell back to CPU"#;
+        coord
+            .report_worker_fallback(raw_ort_error)
+            .expect("report worker fallback");
+
+        let notes = tray_notes.lock().expect("read tray notes");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].level, NotificationLevel::Warning);
+        assert!(
+            !notes[0].body.contains("provider_bridge_ort"),
+            "notification body must strip raw C++ ORT source paths: {}",
+            notes[0].body
+        );
+        assert!(
+            !notes[0].body.contains(r"E:\_work"),
+            "notification body must strip raw Windows CI build paths: {}",
+            notes[0].body
+        );
+        assert!(
+            notes[0].body.contains("CPU"),
+            "notification body must mention CPU fallback: {}",
+            notes[0].body
+        );
+        assert!(
+            notes[0].body.chars().count() <= 180,
+            "notification body must fit 180-char tray limit (got {}): {}",
+            notes[0].body.chars().count(),
+            notes[0].body
+        );
+    }
+
+    #[test]
+    fn repro_fallback_notification_deduplicates_until_model_or_ep_changes() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = AppConfig {
+            output_dir: Some(temp.path().join("Transcripts")),
+            execution_provider: ExecutionProvider::Cuda,
+            ..AppConfig::default()
+        };
+
+        let vad = MockVoiceActivityDetector::new();
+        let mut inference = MockInferenceBackend::new();
+        inference.expect_is_worker_running().returning(|| false);
+        let overlay = MockOverlayPresenter::new();
+
+        let tray_notes = Arc::new(Mutex::new(Vec::new()));
+        let note_log = Arc::clone(&tray_notes);
+        let mut tray = MockTrayNotifier::new();
+        tray.expect_notify().returning(move |note| {
+            note_log.lock().expect("lock tray notes").push(note.clone());
+            Ok(())
+        });
+
+        let mut coord = SessionCoordinator::new(
+            config.clone(),
+            test_paths(temp.path()),
+            vad,
+            inference,
+            overlay,
+            tray,
+        );
+
+        coord
+            .report_worker_fallback("CUDA provider unavailable")
+            .expect("first fallback report");
+        coord
+            .report_worker_fallback("CUDA provider unavailable")
+            .expect("duplicate fallback report");
+
+        assert_eq!(
+            tray_notes.lock().expect("read tray notes").len(),
+            1,
+            "repeated fallback for unchanged (model, EP) must deduplicate"
+        );
+
+        let updated_config = AppConfig {
+            execution_provider: ExecutionProvider::DirectMl,
+            ..config
+        };
+        coord
+            .apply_config_update(updated_config)
+            .expect("update execution provider");
+
+        coord
+            .report_worker_fallback("DirectML initialization failed")
+            .expect("fallback report after EP change");
+
+        assert_eq!(
+            tray_notes.lock().expect("read tray notes").len(),
+            2,
+            "changing execution_provider must reset fallback deduplication"
+        );
+    }
+
+    #[test]
+    fn concise_gpu_fallback_truncates_overlong_reason_preserving_cpu_suffix_and_strips_onnx_paths()
+    {
+        let overlong = format!(
+            "Failed to load ONNX model 'C:\\Users\\alice\\AppData\\Local\\Audex\\models\\whisper-base-fp32-gpu\\encoder_model.onnx' on CUDA: {} (E:\\_work\\1\\s\\onnxruntime\\core\\session\\provider_bridge_ort.cc:1548 [ONNXRuntimeError] : 1 : FAIL : device OOM); fell back to CPU",
+            "driver allocation failed on stream ".repeat(14)
+        );
+        assert!(overlong.chars().count() > 400);
+
+        let (title, body) = format_concise_gpu_fallback_notification(&overlong);
+        assert_eq!(title, CPU_FALLBACK_TITLE);
+        assert!(
+            body.chars().count() <= MAX_GPU_FALLBACK_BODY_CHARS,
+            "body must be <= {MAX_GPU_FALLBACK_BODY_CHARS} chars (got {}): {body}",
+            body.chars().count()
+        );
+        assert!(
+            body.ends_with("Continuing on CPU."),
+            "trailing CPU fallback explanation must never be truncated: {body}"
+        );
+        assert!(
+            body.contains('…'),
+            "overlong middle detail must be ellipsized with '…': {body}"
+        );
+        assert!(!body.contains("provider_bridge_ort"));
+        assert!(!body.contains(r"E:\_work"));
+        assert!(!body.contains("[ONNXRuntimeError]"));
+        assert!(!body.contains(".onnx"));
+        assert!(!body.contains(r"C:\Users"));
+    }
+
+    #[test]
+    fn concise_gpu_fallback_preserves_directml_encoder_cpu_decoder_mode() {
+        let concise_reason = "CUDA provider requires missing runtime libraries: cudnn64_9.dll; continuing with DirectML Encoder + CPU Decoder.";
+        let (title, body) = format_concise_gpu_fallback_notification(concise_reason);
+        assert_eq!(title, DIRECTML_FALLBACK_TITLE);
+        assert!(body.chars().count() <= MAX_GPU_FALLBACK_BODY_CHARS);
+        assert!(body.contains("cudnn64_9.dll"));
+        assert!(
+            body.ends_with("Continuing with DirectML encoder + CPU decoder."),
+            "DirectML hybrid fallback explanation must be preserved: {body}"
+        );
+
+        let overlong_hybrid = format!(
+            "CUDA initialization failed: {}; continuing with DirectML Encoder + CPU Decoder.",
+            "unexpected driver capability mismatch detail ".repeat(12)
+        );
+        assert!(overlong_hybrid.chars().count() > 400);
+        let (long_title, long_body) = format_concise_gpu_fallback_notification(&overlong_hybrid);
+        assert_eq!(long_title, DIRECTML_FALLBACK_TITLE);
+        assert!(
+            long_body.chars().count() <= MAX_GPU_FALLBACK_BODY_CHARS,
+            "hybrid body must fit 180 chars (got {}): {long_body}",
+            long_body.chars().count()
+        );
+        assert!(
+            long_body.ends_with("Continuing with DirectML encoder + CPU decoder."),
+            "overlong hybrid fallback explanation must never be truncated: {long_body}"
+        );
+    }
+
+    #[test]
+    fn fallback_deduplication_persists_across_session_close_and_idle_shutdown_and_resets_on_model_change()
+     {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = AppConfig {
+            output_dir: Some(temp.path().join("Transcripts")),
+            execution_provider: ExecutionProvider::Cuda,
+            ..AppConfig::default()
+        };
+
+        let mut vad = MockVoiceActivityDetector::new();
+        vad.expect_reset().times(1).return_const(());
+        vad.expect_speech_probability_for()
+            .times(2)
+            .returning(|_, _| Ok(0.9));
+
+        let mut inference = MockInferenceBackend::new();
+        let mut seq = Sequence::new();
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| Ok(()));
+        inference
+            .expect_process_frame()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| Ok(Vec::new()));
+        inference
+            .expect_flush_session()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|| Ok(Vec::new()));
+        inference
+            .expect_shutdown_worker()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|| Ok(()));
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| Ok(()));
+        inference
+            .expect_process_frame()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| Ok(Vec::new()));
+        inference
+            .expect_is_worker_running()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|| false);
+
+        let mut overlay = MockOverlayPresenter::new();
+        overlay.expect_present().returning(|_| Ok(()));
+
+        let tray_notes = Arc::new(Mutex::new(Vec::new()));
+        let note_log = Arc::clone(&tray_notes);
+        let mut tray = MockTrayNotifier::new();
+        tray.expect_set_state().returning(|_, _| Ok(()));
+        tray.expect_notify().returning(move |note| {
+            note_log.lock().expect("lock tray notes").push(note.clone());
+            Ok(())
+        });
+
+        let mut coord = SessionCoordinator::new(
+            config.clone(),
+            test_paths(temp.path()),
+            vad,
+            inference,
+            overlay,
+            tray,
+        )
+        .with_clock(fixed_clock(FIXED_UTC));
+
+        coord.start_listening(true).expect("start listening");
+
+        // Speech onset #1 spawns worker and reports fallback once.
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Mic, 1_000, 0.5))
+            .expect("onset 1");
+        coord
+            .report_worker_fallback(
+                "CUDA provider requires missing runtime libraries: cudnn64_9.dll",
+            )
+            .expect("fallback 1");
+        assert_eq!(tray_notes.lock().expect("read notes").len(), 1);
+
+        // 30 s silence closes session; 60 s idle shuts down worker.
+        let close = coord.on_tick(32_000).expect("close session");
+        assert!(close.close_session);
+        let idle = coord.on_tick(65_000).expect("idle worker shutdown");
+        assert!(idle.shutdown_worker);
+
+        // Speech onset #2 respawns worker -> identical (model, EP) fallback must deduplicate.
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Mic, 70_000, 0.5))
+            .expect("onset 2");
+        coord
+            .report_worker_fallback(
+                "CUDA provider requires missing runtime libraries: cudnn64_9.dll",
+            )
+            .expect("fallback 2 deduplicated");
+        assert_eq!(
+            tray_notes.lock().expect("read notes").len(),
+            1,
+            "deduplication must persist across session close and idle worker shutdown"
+        );
+
+        // Switching active_model_profile resets deduplication so the new model reports once.
+        let mut switched = config;
+        switched
+            .set_active_model_profile("whisper-base-fp32-gpu")
+            .expect("set whisper fp32");
+        coord
+            .apply_config_update(switched)
+            .expect("switch active_model_profile");
+        coord
+            .report_worker_fallback(
+                "CUDA provider requires missing runtime libraries: cudnn64_9.dll; continuing with DirectML Encoder + CPU Decoder.",
+            )
+            .expect("fallback after model change");
+
+        let notes = tray_notes.lock().expect("read notes");
+        assert_eq!(
+            notes.len(),
+            2,
+            "changing active_model_profile must reset fallback deduplication"
+        );
+        assert_eq!(notes[1].title, DIRECTML_FALLBACK_TITLE);
+        assert!(
+            notes[1]
+                .body
+                .ends_with("Continuing with DirectML encoder + CPU decoder.")
+        );
+    }
+
+    fn count_txt_files(dir: &Path) -> usize {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+            })
+            .count()
+    }
+
+    fn mock_empty_then_real_inference() -> MockInferenceBackend {
+        let mut inference = MockInferenceBackend::new();
+        let mut seq = Sequence::new();
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| Ok(()));
+        inference
+            .expect_process_frame()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| Ok(Vec::new()));
+        inference
+            .expect_process_frame()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| {
+                Ok(vec![utterance(
+                    AudioSource::Mic,
+                    SpeakerLabel::Mic,
+                    "   ",
+                    true,
+                    false,
+                    1_100,
+                )])
+            });
+        inference
+            .expect_flush_session()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|| Ok(Vec::new()));
+        inference
+            .expect_shutdown_worker()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|| Ok(()));
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| Ok(()));
+        inference
+            .expect_process_frame()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| {
+                Ok(vec![utterance(
+                    AudioSource::Mic,
+                    SpeakerLabel::Mic,
+                    "Quarterly engineering sync confirmed.",
+                    true,
+                    false,
+                    70_000,
+                )])
+            });
+        inference
+            .expect_flush_session()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|| Ok(Vec::new()));
+        inference
+    }
+
+    #[test]
+    fn auto_listen_empty_filtered_session_creates_zero_files_and_toasts_then_subsequent_session_saves()
+     {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let output_dir = temp.path().join("Transcripts");
+        fs::create_dir_all(&output_dir).expect("create primary output dir");
+        let paths = test_paths(temp.path());
+        let fallback_dir = paths.fallback_output_dir.clone();
+
+        let config = AppConfig {
+            listening_mode: crate::config::ListeningMode::VoiceActivated,
+            output_dir: Some(output_dir.clone()),
+            session_silence_timeout_secs: 30,
+            worker_idle_timeout_secs: 60,
+            ..AppConfig::default()
+        };
+
+        let mut vad = MockVoiceActivityDetector::new();
+        vad.expect_reset().times(1).return_const(());
+        vad.expect_speech_probability_for()
+            .times(3)
+            .returning(|_, _| Ok(0.95));
+
+        let overlay_snapshots = Arc::new(Mutex::new(Vec::new()));
+        let snap_log = Arc::clone(&overlay_snapshots);
+        let mut overlay = MockOverlayPresenter::new();
+        overlay.expect_present().returning(move |snap| {
+            snap_log.lock().expect("lock snapshots").push(snap.clone());
+            Ok(())
+        });
+
+        let tray_notes = Arc::new(Mutex::new(Vec::new()));
+        let note_log = Arc::clone(&tray_notes);
+        let mut tray = MockTrayNotifier::new();
+        tray.expect_set_state().returning(|_, _| Ok(()));
+        tray.expect_notify().returning(move |note| {
+            note_log.lock().expect("lock tray notes").push(note.clone());
+            Ok(())
+        });
+
+        let mut coord = SessionCoordinator::new(
+            config,
+            paths,
+            vad,
+            mock_empty_then_real_inference(),
+            overlay,
+            tray,
+        )
+        .with_clock(fixed_clock(FIXED_UTC));
+
+        coord.start_listening(true).expect("start Auto-listen");
+        assert_eq!(coord.state(), &ListeningState::Monitoring);
+
+        // Session 1: speech onset followed only by filtered/empty inference outputs.
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Mic, 1_000, 0.4))
+            .expect("onset frame 1");
+        assert_eq!(coord.state(), &ListeningState::Transcribing);
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Mic, 1_100, 0.3))
+            .expect("empty/filtered frame 2");
+        assert!(coord.current_transcript_path().is_none());
+
+        // 30 s silence closes empty session and auto-hides overlay with zero files or toasts.
+        let close_empty = coord.on_tick(1_100 + 30_000).expect("empty session close");
+        assert!(close_empty.close_session && close_empty.hide_overlay);
+        assert!(!close_empty.shutdown_worker);
+        assert_eq!(coord.state(), &ListeningState::Monitoring);
+        assert!(!coord.subtitle_snapshot().visible);
+        assert!(
+            overlay_snapshots
+                .lock()
+                .expect("read snapshots")
+                .last()
+                .is_some_and(|snap| !snap.visible)
+        );
+        assert_eq!(count_txt_files(&output_dir), 0);
+        assert_eq!(count_txt_files(&fallback_dir), 0);
+        assert!(
+            tray_notes
+                .lock()
+                .expect("read notes")
+                .iter()
+                .all(|n| n.title != "Transcript Saved")
+        );
+
+        // 60 s idle shuts down the inference worker cleanly.
+        assert!(
+            coord
+                .on_tick(1_100 + 60_000)
+                .expect("empty worker idle")
+                .shutdown_worker
+        );
+
+        // Session 2: real spoken utterance respawns worker, creates 1 .txt file, and emits 1 toast.
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Mic, 70_000, 0.4))
+            .expect("real speech onset");
+        let saved_path = coord
+            .current_transcript_path()
+            .expect("real utterance must create transcript file")
+            .to_path_buf();
+        assert!(coord.subtitle_snapshot().visible);
+
+        let close_real = coord.on_tick(70_000 + 30_000).expect("real session close");
+        assert!(close_real.close_session && close_real.hide_overlay);
+        assert_eq!(coord.state(), &ListeningState::Monitoring);
+        assert!(!coord.subtitle_snapshot().visible);
+
+        assert_eq!(count_txt_files(&output_dir), 1);
+        assert_eq!(count_txt_files(&fallback_dir), 0);
+        assert!(
+            fs::read_to_string(&saved_path)
+                .expect("read saved transcript")
+                .contains("Quarterly engineering sync confirmed.")
+        );
+
+        let notes = tray_notes.lock().expect("read notes");
+        let saved_toasts: Vec<_> = notes
+            .iter()
+            .filter(|n| n.title == "Transcript Saved")
+            .collect();
+        assert_eq!(saved_toasts.len(), 1);
+        assert_eq!(
+            saved_toasts[0].action,
+            Some(NotificationAction::RevealTranscript(
+                normalize_reveal_transcript_path(&saved_path)
+            ))
+        );
+    }
+
+    #[test]
+    fn fallback_deduplication_notifies_again_when_degrading_from_directml_hybrid_to_cpu() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut config = AppConfig {
+            execution_provider: ExecutionProvider::Cuda,
+            output_dir: Some(temp.path().join("Transcripts")),
+            ..AppConfig::default()
+        };
+        config
+            .set_active_model_profile("whisper-base-fp32-gpu")
+            .expect("set whisper fp32 profile");
+
+        let mut vad = MockVoiceActivityDetector::new();
+        vad.expect_reset().return_const(());
+
+        let mut inference = MockInferenceBackend::new();
+        inference.expect_is_worker_running().returning(|| false);
+
+        let mut overlay = MockOverlayPresenter::new();
+        overlay.expect_present().returning(|_| Ok(()));
+
+        let tray_notes = Arc::new(Mutex::new(Vec::new()));
+        let note_log = Arc::clone(&tray_notes);
+        let mut tray = MockTrayNotifier::new();
+        tray.expect_set_state().returning(|_, _| Ok(()));
+        tray.expect_notify().returning(move |note| {
+            note_log.lock().expect("lock tray notes").push(note.clone());
+            Ok(())
+        });
+
+        let mut coord = SessionCoordinator::new(
+            config.clone(),
+            test_paths(temp.path()),
+            vad,
+            inference,
+            overlay,
+            tray,
+        )
+        .with_clock(fixed_clock(FIXED_UTC));
+
+        // 1. Initial CUDA -> DirectML hybrid fallback emits 1 DirectML toast.
+        let hybrid_reason = "CUDA provider requires missing runtime libraries: cudnn64_9.dll; continuing with DirectML Encoder + CPU Decoder.";
+        coord
+            .report_worker_fallback(hybrid_reason)
+            .expect("initial hybrid fallback");
+        assert_eq!(tray_notes.lock().expect("read notes").len(), 1);
+
+        // 2. Repeated Auto-listen respawn hitting CUDA -> DirectML hybrid deduplicates.
+        coord
+            .report_worker_fallback(hybrid_reason)
+            .expect("repeated hybrid fallback");
+        assert_eq!(tray_notes.lock().expect("read notes").len(), 1);
+
+        // 3. Subsequent runtime degradation DirectML -> CPU (e.g. DXGI reset / crash recovery)
+        //    emits 1 fresh CPU fallback toast.
+        let cpu_reason = "DXGI device reset; restarted inference worker on CPU fallback";
+        coord
+            .report_worker_fallback(cpu_reason)
+            .expect("runtime CPU degradation");
+        assert_eq!(tray_notes.lock().expect("read notes").len(), 2);
+
+        // 4. Repeated CPU fallback deduplicates until model/EP changes.
+        coord
+            .report_worker_fallback("inference worker process exited unexpectedly; restarted inference worker on CPU fallback")
+            .expect("repeated CPU fallback");
+        assert_eq!(tray_notes.lock().expect("read notes").len(), 2);
+
+        // 5. Changing execution_provider resets deduplication so a future CPU fallback notifies.
+        let mut changed_ep = config;
+        changed_ep.execution_provider = ExecutionProvider::DirectMl;
+        coord
+            .apply_config_update(changed_ep)
+            .expect("switch execution provider");
+        coord
+            .report_worker_fallback(cpu_reason)
+            .expect("CPU fallback after EP change");
+
+        let notes = tray_notes.lock().expect("read notes");
+        assert_eq!(notes.len(), 3);
+        assert_eq!(notes[0].title, DIRECTML_FALLBACK_TITLE);
+        assert!(
+            notes[0]
+                .body
+                .ends_with("Continuing with DirectML encoder + CPU decoder.")
+        );
+        assert_eq!(notes[1].title, CPU_FALLBACK_TITLE);
+        assert!(notes[1].body.ends_with("Continuing on CPU."));
+        assert_eq!(notes[2].title, CPU_FALLBACK_TITLE);
+        assert!(notes[2].body.ends_with("Continuing on CPU."));
+    }
+
+    #[test]
+    fn suppressed_empty_final_clears_stale_overlay_partial_without_saving_transcript() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let output_dir = temp.path().join("Transcripts");
+        fs::create_dir_all(&output_dir).expect("create output dir");
+        let paths = test_paths(temp.path());
+        let fallback_dir = paths.fallback_output_dir.clone();
+
+        let config = AppConfig {
+            output_dir: Some(output_dir.clone()),
+            ..AppConfig::default()
+        };
+
+        let mut vad = MockVoiceActivityDetector::new();
+        vad.expect_reset().times(1).return_const(());
+        vad.expect_speech_probability_for()
+            .times(2)
+            .returning(|_, _| Ok(0.95));
+
+        let mut inference = MockInferenceBackend::new();
+        let mut seq = Sequence::new();
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| Ok(()));
+        inference
+            .expect_process_frame()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| {
+                Ok(vec![utterance(
+                    AudioSource::Mic,
+                    SpeakerLabel::Mic,
+                    "stale partial draft",
+                    false,
+                    false,
+                    1_000,
+                )])
+            });
+        inference
+            .expect_process_frame()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_| {
+                Ok(vec![utterance(
+                    AudioSource::Mic,
+                    SpeakerLabel::Mic,
+                    "",
+                    true,
+                    false,
+                    1_500,
+                )])
+            });
+
+        let overlay_snapshots = Arc::new(Mutex::new(Vec::new()));
+        let snap_log = Arc::clone(&overlay_snapshots);
+        let mut overlay = MockOverlayPresenter::new();
+        overlay.expect_present().returning(move |snap| {
+            snap_log.lock().expect("lock snapshots").push(snap.clone());
+            Ok(())
+        });
+
+        let tray_notes = Arc::new(Mutex::new(Vec::new()));
+        let note_log = Arc::clone(&tray_notes);
+        let mut tray = MockTrayNotifier::new();
+        tray.expect_set_state().returning(|_, _| Ok(()));
+        tray.expect_notify().returning(move |note| {
+            note_log.lock().expect("lock notes").push(note.clone());
+            Ok(())
+        });
+
+        let mut coord = SessionCoordinator::new(config, paths, vad, inference, overlay, tray)
+            .with_clock(fixed_clock(FIXED_UTC));
+
+        coord.start_listening(true).expect("start listening");
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Mic, 1_000, 0.4))
+            .expect("rolling partial");
+        assert!(coord.subtitle_snapshot().visible);
+        assert_eq!(coord.subtitle_snapshot().lines.len(), 1);
+        assert_eq!(
+            coord.subtitle_snapshot().lines[0].text,
+            "stale partial draft"
+        );
+
+        // Suppressed empty final immediately clears the stale partial and hides the overlay.
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Mic, 1_500, 0.0))
+            .expect("suppressed empty final");
+        assert!(!coord.subtitle_snapshot().visible);
+        assert_eq!(coord.subtitle_snapshot().lines, Vec::<SubtitleLine>::new());
+        assert!(coord.current_transcript_path().is_none());
+        assert_eq!(count_txt_files(&output_dir), 0);
+        assert_eq!(count_txt_files(&fallback_dir), 0);
+        assert!(
+            tray_notes
+                .lock()
+                .expect("read notes")
+                .iter()
+                .all(|n| n.title != "Transcript Saved")
+        );
+        let snaps = overlay_snapshots.lock().expect("read snapshots");
+        assert_eq!(snaps.len(), 2);
+        assert!(snaps[0].visible);
+        assert!(!snaps[1].visible);
     }
 }

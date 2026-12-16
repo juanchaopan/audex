@@ -282,6 +282,11 @@ impl ProcessLauncher for OsProcessLauncher {
             Stdio::null()
         };
         let mut cmd = Command::new(&spec.executable);
+        if let Some(parent_dir) = spec.executable.parent()
+            && parent_dir.is_dir()
+        {
+            cmd.current_dir(parent_dir);
+        }
         cmd.args(&spec.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -585,13 +590,38 @@ impl ChildWorkerBackend {
         })
     }
 
+    fn format_fallback_ep_reason(reason: &str, ep: ExecutionProvider) -> String {
+        let trimmed = reason.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let already_mentions_fallback = match ep {
+            ExecutionProvider::Cpu => {
+                lower.contains("continuing on cpu")
+                    || lower.contains("fell back to cpu")
+                    || lower.contains("falling back to cpu")
+            }
+            ExecutionProvider::DirectMl => {
+                lower.contains("continuing with directml")
+                    || lower.contains("fell back to directml")
+                    || lower.contains("falling back to directml")
+            }
+            _ => false,
+        };
+        if already_mentions_fallback {
+            trimmed.to_owned()
+        } else if trimmed.is_empty() {
+            format!("falling back to {}", ep.display_name())
+        } else {
+            format!("{trimmed} (falling back to {})", ep.display_name())
+        }
+    }
+
     fn restart_with_fallback_ep(
         &mut self,
         config: &AppConfig,
         ep: ExecutionProvider,
         reason: &str,
     ) -> Result<(), PortError> {
-        let msg = format!("{reason} (falling back to {})", ep.display_name());
+        let msg = Self::format_fallback_ep_reason(reason, ep);
         warn!(reason = %msg, "switching inference worker to fallback EP");
         self.last_fallback_reason = Some(msg);
         if ep == ExecutionProvider::Cpu {
@@ -629,8 +659,14 @@ impl ChildWorkerBackend {
                 fallback_reason,
             })) => {
                 if let Some(reason) = fallback_reason {
-                    warn!(reason = %reason, "worker reported internal GPU->CPU fallback during Ready");
-                    self.last_fallback_reason = Some(reason);
+                    let trimmed = reason.trim();
+                    if !trimmed.is_empty() {
+                        warn!(
+                            reason = %trimmed,
+                            "worker reported internal GPU fallback during Ready"
+                        );
+                        self.last_fallback_reason = Some(trimmed.to_owned());
+                    }
                 }
                 pending.info = ActiveWorkerInfo {
                     profile_id,
@@ -1512,6 +1548,38 @@ mod tests {
         assert!(backend.take_fallback_notice().is_none());
 
         backend.shutdown_worker().expect("shutdown");
+    }
+
+    #[test]
+    fn format_fallback_ep_reason_avoids_redundant_cpu_or_directml_wrapping() {
+        assert_eq!(
+            ChildWorkerBackend::format_fallback_ep_reason(
+                "CUDA unavailable; continuing on CPU.",
+                ExecutionProvider::Cpu
+            ),
+            "CUDA unavailable; continuing on CPU."
+        );
+        assert_eq!(
+            ChildWorkerBackend::format_fallback_ep_reason(
+                "CUDA initialization failed; fell back to CPU",
+                ExecutionProvider::Cpu
+            ),
+            "CUDA initialization failed; fell back to CPU"
+        );
+        assert_eq!(
+            ChildWorkerBackend::format_fallback_ep_reason(
+                "CUDA provider unavailable; continuing with DirectML Encoder + CPU Decoder.",
+                ExecutionProvider::DirectMl
+            ),
+            "CUDA provider unavailable; continuing with DirectML Encoder + CPU Decoder."
+        );
+        assert_eq!(
+            ChildWorkerBackend::format_fallback_ep_reason(
+                "DirectML device unavailable (dml_failed)",
+                ExecutionProvider::Cpu
+            ),
+            "DirectML device unavailable (dml_failed) (falling back to CPU)"
+        );
     }
 
     #[test]

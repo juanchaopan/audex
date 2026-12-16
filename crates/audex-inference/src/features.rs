@@ -785,6 +785,29 @@ impl TextTokenizer {
         self.id_to_piece.len()
     }
 
+    /// Lists sorted Whisper language token IDs in `(sot_id + 1)..stop_id` whose vocabulary piece
+    /// uses the `<|...|>` format with 2–3 ASCII alphabetic letters (matching Whisper's 99+
+    /// language tokens `<|en|>`..`<|su|>` without hardcoding them).
+    pub fn whisper_language_token_ids(&self, sot_id: i64, stop_id: i64) -> Vec<i64> {
+        let start_id = sot_id.saturating_add(1);
+        if start_id >= stop_id {
+            return Vec::new();
+        }
+        let mut ids: Vec<i64> = self
+            .id_to_piece
+            .iter()
+            .filter_map(|(&id, piece)| {
+                if id >= start_id && id < stop_id && is_whisper_language_piece(piece) {
+                    Some(id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
     /// Decodes a sequence of token IDs into normalized UTF-8 text, filtering special tokens
     /// and normalizing `SentencePiece` `▁` / `<0xXX>` byte-fallback tokens or GPT-2 byte-level BPE.
     pub fn decode_ids(&self, ids: &[i64]) -> String {
@@ -859,6 +882,13 @@ fn split_token_line(line: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((piece, id_str))
+}
+
+fn is_whisper_language_piece(piece: &str) -> bool {
+    let Some(inner) = piece.strip_prefix("<|").and_then(|s| s.strip_suffix("|>")) else {
+        return false;
+    };
+    (2..=3).contains(&inner.len()) && inner.bytes().all(|b| b.is_ascii_alphabetic())
 }
 
 fn is_special_piece(piece: &str) -> bool {
@@ -1221,5 +1251,59 @@ mod tests {
             TextTokenizer::from_hf_json_str(&sp_seq).expect("parse SentencePiece Sequence");
         assert!(!sp_tok.byte_level_bpe);
         assert_eq!(sp_tok.decode_ids(&[1, 2, 3, 4, 5]), "Hello world你");
+    }
+
+    #[test]
+    fn whisper_language_token_ids_collects_iso_language_tokens_and_excludes_control_tokens() {
+        let json = serde_json::json!({
+            "model": {
+                "vocab": {
+                    "<|endoftext|>": 50257,
+                    "<|startoftranscript|>": 50258,
+                    "<|en|>": 50259,
+                    "<|zh|>": 50260,
+                    "<|fr|>": 50265,
+                    "<|ja|>": 50266,
+                    "<|yue|>": 50357,
+                    "<|translate|>": 50358,
+                    "<|transcribe|>": 50359,
+                    "<|nospeech|>": 50362,
+                    "<|notimestamps|>": 50363,
+                    "<|0.00|>": 50364,
+                    "<|a|>": 50270,
+                    "<|toolong|>": 50271,
+                    "<|12|>": 50272,
+                    "plain": 50273,
+                    "<|zz|>": 50365
+                }
+            },
+            "added_tokens": [
+                { "id": 50258, "content": "<|startoftranscript|>", "special": true },
+                { "id": 50259, "content": "<|en|>", "special": true },
+                { "id": 50260, "content": "<|zh|>", "special": true },
+                { "id": 50265, "content": "<|fr|>", "special": true },
+                { "id": 50266, "content": "<|ja|>", "special": true },
+                { "id": 50357, "content": "<|yue|>", "special": true },
+                { "id": 50358, "content": "<|translate|>", "special": true },
+                { "id": 50359, "content": "<|transcribe|>", "special": true },
+                { "id": 50362, "content": "<|nospeech|>", "special": true },
+                { "id": 50363, "content": "<|notimestamps|>", "special": true }
+            ]
+        })
+        .to_string();
+
+        let tok = TextTokenizer::from_hf_json_str(&json).expect("parse whisper tokenizer");
+        let lang_ids = tok.whisper_language_token_ids(50_258, 50_358);
+        assert_eq!(lang_ids, vec![50_259, 50_260, 50_265, 50_266, 50_357]);
+
+        // Degenerate or empty range yields empty list.
+        assert_eq!(
+            tok.whisper_language_token_ids(50_258, 50_259),
+            Vec::<i64>::new()
+        );
+        assert_eq!(
+            tok.whisper_language_token_ids(50_358, 50_258),
+            Vec::<i64>::new()
+        );
     }
 }
