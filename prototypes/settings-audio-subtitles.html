@@ -108,7 +108,7 @@
 
         <div class="field-col" style="gap:5px;">
           <div class="field-row">
-            <span class="label">Microphone (Me) — Shure MV7 USB (16 kHz mono)</span>
+            <span class="label">Microphone (Mic) — Shure MV7 USB (16 kHz mono · AEC3)</span>
             <span class="hint">-14 dBFS</span>
           </div>
           <div class="meter-track"><div class="meter-fill-me"></div></div>
@@ -116,7 +116,7 @@
 
         <div class="field-col" style="gap:5px;">
           <div class="field-row">
-            <span class="label">System Playback (Remote) — Speakers (Realtek Audio) [Loopback]</span>
+            <span class="label">System Playback (System) — Speakers (Realtek Audio) [Loopback]</span>
             <span class="hint">-9 dBFS</span>
           </div>
           <div class="meter-track"><div class="meter-fill-remote"></div></div>
@@ -124,12 +124,12 @@
       </div>
 
       <div class="card">
-        <div class="card-title">Remote Multi-Speaker Handling</div>
+        <div class="card-title">Multi-Speaker Handling</div>
         <div class="check-row">
           <span class="checkbox checked">&#10003;</span>
           <div class="field-col">
-            <div class="label">Enable remote speaker diarization (Remote 1 / Remote 2)</div>
-            <div class="hint">Runs pyannote + 3dspeaker on CPU (0 MB VRAM) when the diarization pack is installed.</div>
+            <div class="label">Enable multi-speaker diarization (Speaker 1 / Speaker 2)</div>
+            <div class="hint">Runs pyannote + 3dspeaker on CPU (0 MB VRAM) across both Mic and System channels when installed.</div>
           </div>
         </div>
         <div class="check-row">
@@ -157,8 +157,8 @@
           </div>
         </div>
         <div class="preview-box">
-          <div class="prev-line"><span class="tag-me">Me</span><span>Let's review the Q4 milestone timeline.</span></div>
-          <div class="prev-line"><span class="tag-remote">Remote 1</span><span>下周三发布前完成压力测试。</span></div>
+          <div class="prev-line"><span class="tag-me">Speaker 1</span><span>Let's review the Q4 milestone timeline.</span></div>
+          <div class="prev-line"><span class="tag-remote">Speaker 2</span><span>下周三发布前完成压力测试。</span></div>
         </div>
       </div>
     </div>
@@ -166,7 +166,7 @@
     <div class="footer">
       <div style="display:flex;align-items:center;gap:8px;font-size:12px;color:#444;">
         <span class="status-dot green"></span>
-        <span>Dual capture active · Zero raw audio written to disk</span>
+        <span>Dual capture &amp; AEC3 active · Zero raw audio written to disk</span>
       </div>
       <div style="display:flex;gap:8px;">
         <div class="btn primary">Save</div>
