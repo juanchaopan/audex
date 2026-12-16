@@ -1,6 +1,8 @@
 //! Audio capture adapter crate (Windows WASAPI dual-source capture, `rubato` 16 kHz mono
-//! resampling, hot-plug/sleep-wake recovery, RMS metering, and deterministic headless stubs).
+//! resampling, WebRTC AEC3 echo suppression, hot-plug/sleep-wake recovery, RMS metering, and
+//! deterministic headless stubs).
 
+pub mod aec;
 pub mod resampler;
 pub mod wasapi;
 
@@ -14,6 +16,7 @@ use audex_core::ports::{
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use windows::Win32::Media::Audio::AUDCLNT_STREAMFLAGS_LOOPBACK;
 
+pub use crate::aec::{AEC3_FRAME_SAMPLES, AEC3_SAMPLE_RATE_HZ, Aec3Error, Aec3Processor};
 pub use crate::resampler::{
     MAX_SUPPORTED_SAMPLE_RATE_HZ, MIN_SUPPORTED_SAMPLE_RATE_HZ, MonoResampler, ResamplerError,
     SILENCE_DBFS, SampleFormat, TARGET_SAMPLE_RATE_HZ, VAD_FRAME_SAMPLES, build_mono_resampler,

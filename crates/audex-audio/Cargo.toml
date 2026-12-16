@@ -7,6 +7,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+aec3.workspace = true
 audex-core.workspace = true
 crossbeam-channel.workspace = true
 rubato.workspace = true
