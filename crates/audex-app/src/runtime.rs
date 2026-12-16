@@ -1795,12 +1795,12 @@ fn push_live_audio_levels(ctx: &mut RuntimeContext, capture: Option<&DualWasapiC
         ("Microphone (Idle)", "System Playback (Idle)")
     };
     let snapshot = AudioLevelsSnapshot {
-        me_device_name: levels.me_device.unwrap_or_else(|| me_fallback.to_owned()),
-        me_dbfs: levels.me_dbfs,
+        me_device_name: levels.mic_device.unwrap_or_else(|| me_fallback.to_owned()),
+        me_dbfs: levels.mic_dbfs,
         remote_device_name: levels
-            .remote_device
+            .system_device
             .unwrap_or_else(|| remote_fallback.to_owned()),
-        remote_dbfs: levels.remote_dbfs,
+        remote_dbfs: levels.system_dbfs,
         recovery_status: ctx.recovery_status.clone(),
     };
 
