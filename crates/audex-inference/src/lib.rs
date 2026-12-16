@@ -48,7 +48,9 @@ pub use ipc::{
 };
 pub use runtime::{
     ENV_AUDEX_ORT_DYLIB_PATH, ENV_ORT_DYLIB_PATH, InferenceError, ResolvedEpPlan,
-    SessionBuildResult, build_session, ensure_ort_initialized, resolve_execution_provider,
+    SessionBuildResult, WhisperFp32EpPlan, build_session, build_session_with_fallback_chain,
+    cuda_preflight_status, ensure_ort_initialized, resolve_execution_provider,
+    resolve_whisper_fp32_ep_plan, resolve_whisper_fp32_ep_plan_live, sanitize_ort_error_summary,
 };
 pub use vad::{EnergyVad, RuntimeVad, SILERO_CONTEXT_SAMPLES, SILERO_FRAME_SAMPLES, SileroVad};
 pub use worker_client::{ActiveWorkerInfo, ChildWorkerBackend, WorkerLaunchSpec};

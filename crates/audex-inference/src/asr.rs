@@ -26,7 +26,8 @@ use crate::features::{
 };
 use crate::ipc::{IpcAudioChunk, WorkerResponse};
 use crate::runtime::{
-    InferenceError, ResolvedEpPlan, build_session, resolve_execution_provider, session_run_err,
+    InferenceError, ResolvedEpPlan, build_session, build_session_with_fallback_chain,
+    resolve_execution_provider, resolve_whisper_fp32_ep_plan_live, session_run_err,
 };
 use crate::vad::compute_rms;
 
@@ -977,6 +978,44 @@ fn moonshine_max_decode_tokens(audio_samples: usize) -> usize {
     (duration_secs * 10.0).clamp(16.0, 192.0).round() as usize
 }
 
+/// Combines any pre-flight or runtime GPU fallback notices from loading `whisper-base-fp32-gpu`
+/// into a single concise user-facing English message without duplicating errors.
+fn combine_whisper_fp32_fallback_reason(
+    preflight_notice: Option<String>,
+    enc_planned_ep: ExecutionProvider,
+    enc_active_ep: ExecutionProvider,
+    enc_fallback: Option<String>,
+    dec_active_ep: ExecutionProvider,
+    dec_fallback: Option<String>,
+) -> Option<String> {
+    if let Some(notice) = preflight_notice {
+        if enc_planned_ep == ExecutionProvider::DirectMl && enc_active_ep == ExecutionProvider::Cpu
+        {
+            const HYBRID_SUFFIX: &str = "; continuing with DirectML Encoder + CPU Decoder.";
+            let updated = notice.strip_suffix(HYBRID_SUFFIX).map_or_else(
+                || format!("{notice} DirectML also unavailable; continuing on CPU."),
+                |cause| format!("{cause}; DirectML also unavailable; continuing on CPU."),
+            );
+            return Some(updated);
+        }
+        return Some(notice);
+    }
+
+    if let Some(enc_msg) = enc_fallback {
+        if enc_active_ep == ExecutionProvider::DirectMl && dec_active_ep == ExecutionProvider::Cpu {
+            const DML_SUFFIX: &str = "; continuing with DirectML.";
+            if let Some(cause) = enc_msg.strip_suffix(DML_SUFFIX) {
+                return Some(format!(
+                    "{cause}; continuing with DirectML Encoder + CPU Decoder."
+                ));
+            }
+        }
+        return Some(enc_msg);
+    }
+
+    dec_fallback
+}
+
 impl Seq2SeqModel {
     fn build_decoder_slots(decoder: &Session) -> (Vec<Seq2SeqInputSlot>, Vec<KvSlotSpec>) {
         let output_names: Vec<String> = decoder
@@ -1057,14 +1096,51 @@ impl Seq2SeqModel {
         model_dir: &Path,
         int8: bool,
         plan: &ResolvedEpPlan,
+        requested_ep: ExecutionProvider,
     ) -> Result<Self, InferenceError> {
         let (enc_name, dec_name) = if int8 {
             ("encoder_model_int8.onnx", "decoder_model_merged_int8.onnx")
         } else {
             ("encoder_model.onnx", "decoder_model_merged.onnx")
         };
-        let enc_built = build_session(&model_dir.join(enc_name), plan)?;
-        let dec_built = build_session(&model_dir.join(dec_name), plan)?;
+
+        let (enc_built, dec_built, fallback_reason) = if int8 {
+            let enc_built = build_session(&model_dir.join(enc_name), plan)?;
+            let dec_built = build_session(&model_dir.join(dec_name), plan)?;
+            let fallback_reason = enc_built
+                .fallback_reason
+                .clone()
+                .or_else(|| dec_built.fallback_reason.clone());
+            (enc_built, dec_built, fallback_reason)
+        } else {
+            let fp32_plan = resolve_whisper_fp32_ep_plan_live(requested_ep)?;
+            let enc_built = build_session_with_fallback_chain(
+                &model_dir.join(enc_name),
+                &fp32_plan.encoder,
+                fp32_plan.encoder_secondary_ep,
+            )?;
+            // Only bind Whisper's merged KV-cache decoder to CUDA when the encoder actually bound
+            // to CUDA and the resolved plan requested CUDA; never route decoder_model_merged.onnx
+            // to DirectML.
+            let dec_plan = if enc_built.active_ep == ExecutionProvider::Cuda
+                && fp32_plan.decoder.primary_ep == ExecutionProvider::Cuda
+            {
+                fp32_plan.decoder.clone()
+            } else {
+                ResolvedEpPlan::cpu_default("whisper-base-fp32-gpu")
+            };
+            let dec_built = build_session(&model_dir.join(dec_name), &dec_plan)?;
+            let fallback_reason = combine_whisper_fp32_fallback_reason(
+                fp32_plan.preflight_notice,
+                fp32_plan.encoder.primary_ep,
+                enc_built.active_ep,
+                enc_built.fallback_reason.clone(),
+                dec_built.active_ep,
+                dec_built.fallback_reason.clone(),
+            );
+            (enc_built, dec_built, fallback_reason)
+        };
+
         let tokenizer = TextTokenizer::from_hf_tokenizer_json(&model_dir.join("tokenizer.json"))?;
         let cfg = read_json_optional(&model_dir.join("config.json"));
 
@@ -1083,7 +1159,6 @@ impl Seq2SeqModel {
             .map_or("input_features", Outlet::name)
             .to_owned();
         let (decoder_inputs, kv_specs) = Self::build_decoder_slots(&dec_built.session);
-        let fallback_reason = enc_built.fallback_reason.or(dec_built.fallback_reason);
 
         Ok(Self {
             kind: Seq2SeqKind::Whisper { n_mels },
@@ -1856,10 +1931,16 @@ impl ProfileAsrEngine {
                 AsrModel::Moonshine(Box::new(Seq2SeqModel::load_moonshine(model_dir, &plan)?))
             }
             "whisper-base-int8" => AsrModel::Whisper(Box::new(Seq2SeqModel::load_whisper(
-                model_dir, true, &plan,
+                model_dir,
+                true,
+                &plan,
+                requested_ep,
             )?)),
             "whisper-base-fp32-gpu" => AsrModel::Whisper(Box::new(Seq2SeqModel::load_whisper(
-                model_dir, false, &plan,
+                model_dir,
+                false,
+                &plan,
+                requested_ep,
             )?)),
             "parakeet-tdt-0.6b-v3-int8" => {
                 AsrModel::Parakeet(Box::new(ParakeetTdtModel::load(model_dir, &plan)?))
@@ -2920,6 +3001,74 @@ mod tests {
             chunked_calls.load(Ordering::Relaxed),
             0,
             "redundant standalone chunked decode must not run when streaming text is empty"
+        );
+    }
+
+    #[test]
+    fn whisper_fp32_fallback_reason_combines_preflight_and_runtime_notices_concisely() {
+        // Explicit CUDA preflight failed, DirectML encoder succeeded -> keep hybrid notice.
+        let hybrid = combine_whisper_fp32_fallback_reason(
+            Some(
+                "CUDA provider is not included in the bundled ONNX Runtime; continuing with DirectML Encoder + CPU Decoder.".to_owned(),
+            ),
+            ExecutionProvider::DirectMl,
+            ExecutionProvider::DirectMl,
+            None,
+            ExecutionProvider::Cpu,
+            None,
+        );
+        assert_eq!(
+            hybrid.as_deref(),
+            Some(
+                "CUDA provider is not included in the bundled ONNX Runtime; continuing with DirectML Encoder + CPU Decoder."
+            )
+        );
+
+        // Explicit CUDA preflight failed, AND DirectML encoder also failed -> update to CPU.
+        let double_fallback = combine_whisper_fp32_fallback_reason(
+            Some(
+                "CUDA provider is not included in the bundled ONNX Runtime; continuing with DirectML Encoder + CPU Decoder.".to_owned(),
+            ),
+            ExecutionProvider::DirectMl,
+            ExecutionProvider::Cpu,
+            Some("DirectML unavailable (adapter lost); continuing on CPU.".to_owned()),
+            ExecutionProvider::Cpu,
+            None,
+        );
+        assert_eq!(
+            double_fallback.as_deref(),
+            Some(
+                "CUDA provider is not included in the bundled ONNX Runtime; DirectML also unavailable; continuing on CPU."
+            )
+        );
+
+        // CUDA runtime encoder init failed -> fell back to DirectML encoder + CPU decoder.
+        let runtime_hybrid = combine_whisper_fp32_fallback_reason(
+            None,
+            ExecutionProvider::Cuda,
+            ExecutionProvider::DirectMl,
+            Some("CUDA unavailable (out of memory); continuing with DirectML.".to_owned()),
+            ExecutionProvider::Cpu,
+            None,
+        );
+        assert_eq!(
+            runtime_hybrid.as_deref(),
+            Some(
+                "CUDA unavailable (out of memory); continuing with DirectML Encoder + CPU Decoder."
+            )
+        );
+
+        // No fallback -> None.
+        assert!(
+            combine_whisper_fp32_fallback_reason(
+                None,
+                ExecutionProvider::DirectMl,
+                ExecutionProvider::DirectMl,
+                None,
+                ExecutionProvider::Cpu,
+                None,
+            )
+            .is_none()
         );
     }
 

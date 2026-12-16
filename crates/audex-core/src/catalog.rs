@@ -749,7 +749,7 @@ const CATALOG: &[ModelProfileSpec] = &[
         hf_revision: "27a07b4b52b3a4c5886134bb4320e93e1a4bbc7c",
         license: "Apache-2.0 / MIT",
         attribution_note: None,
-        default_ep: ExecutionProvider::Cuda,
+        default_ep: ExecutionProvider::DirectMl,
         files: WHISPER_BASE_FP32_FILES,
     },
     ModelProfileSpec {
