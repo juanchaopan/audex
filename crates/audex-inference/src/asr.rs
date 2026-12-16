@@ -46,9 +46,21 @@ pub const MAX_UTTERANCE_SAMPLES: usize = 240_000;
 /// Minimum speech duration (`160 ms` at 16 kHz) required to run chunked ASR.
 const MIN_UTTERANCE_SAMPLES: usize = 2_560;
 
-/// Quiet speech energy floor (~`-54 dBFS`) used inside the worker to track trailing pauses
-/// without dropping quiet speech already accepted by Silero VAD.
-const SPEECH_ACTIVITY_RMS_THRESHOLD: f32 = 0.002;
+/// Speech onset RMS threshold (~`-42 dBFS`) required across [`SPEECH_ONSET_MIN_SAMPLES`]
+/// consecutive samples before opening a worker utterance.
+const SPEECH_ONSET_RMS_THRESHOLD: f32 = 0.008;
+
+/// Speech sustain RMS threshold (~`-48 dBFS`) that keeps an open utterance active and resets
+/// trailing silence without clipping quiet trailing syllables.
+const SPEECH_SUSTAIN_RMS_THRESHOLD: f32 = 0.004;
+
+/// Minimum consecutive high-energy samples (`3 * 512` = `96 ms` at 16 kHz) required to confirm
+/// speech onset while preserving buffered opening phonemes.
+const SPEECH_ONSET_MIN_SAMPLES: usize = 1_536;
+
+/// Softmax probability threshold on Whisper's `<|nospeech|>` token at decoder step 0 above
+/// which decoding aborts immediately to suppress non-speech hallucinations.
+pub const WHISPER_NOSPEECH_THRESHOLD: f32 = 0.60;
 
 const KALDI_HOP_SAMPLES: usize = 160;
 const KALDI_WIN_SAMPLES: usize = 400;
@@ -908,10 +920,16 @@ fn read_sensevoice_metadata(session: &Session) -> (Vec<f32>, Vec<f32>, FbankConf
     (parse_csv("neg_mean"), parse_csv("inv_stddev"), cfg)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Seq2SeqKind {
     Moonshine,
-    Whisper { n_mels: usize },
+    Whisper {
+        n_mels: usize,
+        language_token_ids: Vec<i64>,
+        transcribe_token_id: Option<i64>,
+        notimestamps_token_id: Option<i64>,
+        nospeech_token_id: Option<i64>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -945,25 +963,164 @@ struct Seq2SeqModel {
     fallback_reason: Option<String>,
 }
 
-/// Builds the initial multilingual Whisper decoder prompt token sequence:
-/// `[<|startoftranscript|>, <|en|>, <|transcribe|>, <|notimestamps|>]` (omitting any optional
-/// token not present in the vocabulary).
+/// Builds the initial step-0 Whisper decoder prompt token sequence: `[<|startoftranscript|>]`.
+///
+/// Never hardcodes `<|en|>`: language auto-detection across Whisper's 99 supported languages
+/// and `<|nospeech|>` thresholding are evaluated from step-0 logits before feeding
+/// `[<detected_lang>, <|transcribe|>, <|notimestamps|>]`.
 fn build_whisper_prompt_tokens(tokenizer: &TextTokenizer, cfg: Option<&Value>) -> Vec<i64> {
     let sot = tokenizer
         .token_id("<|startoftranscript|>")
         .or_else(|| json_i64(cfg, "decoder_start_token_id"))
         .unwrap_or(50_258);
-    let mut prompt = vec![sot];
-    if let Some(lang) = tokenizer.token_id("<|en|>") {
-        prompt.push(lang);
+    vec![sot]
+}
+
+/// Computes the numerically stable softmax probability of `token_id` over `logits`,
+/// safely ignoring non-finite (`NaN`/`±Inf`) entries.
+pub fn softmax_prob(logits: &[f32], token_id: usize) -> f32 {
+    let Some(&target) = logits.get(token_id) else {
+        return 0.0;
+    };
+    if !target.is_finite() {
+        return 0.0;
     }
-    if let Some(transcribe) = tokenizer.token_id("<|transcribe|>") {
-        prompt.push(transcribe);
+    let max_v = logits
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(f32::NEG_INFINITY, f32::max);
+    if !max_v.is_finite() {
+        return 0.0;
     }
-    if let Some(notimestamps) = tokenizer.token_id("<|notimestamps|>") {
-        prompt.push(notimestamps);
+    let mut denom = 0.0_f64;
+    for &v in logits {
+        if v.is_finite() {
+            denom += f64::from(v - max_v).exp();
+        }
     }
-    prompt
+    if denom <= 0.0 || !denom.is_finite() {
+        return 0.0;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let prob = (f64::from(target - max_v).exp() / denom) as f32;
+    if prob.is_finite() { prob } else { 0.0 }
+}
+
+/// Selects the highest-scoring Whisper language token ID from step-0 `logits` restricted to
+/// `language_token_ids`, ignoring out-of-bounds IDs and non-finite logits.
+pub fn select_whisper_language_token(logits: &[f32], language_token_ids: &[i64]) -> Option<i64> {
+    let mut best: Option<(i64, f32)> = None;
+    for &token_id in language_token_ids {
+        let Ok(idx) = usize::try_from(token_id) else {
+            continue;
+        };
+        let Some(&score) = logits.get(idx) else {
+            continue;
+        };
+        if !score.is_finite() {
+            continue;
+        }
+        if best.is_none_or(|(_, best_score)| score > best_score) {
+            best = Some((token_id, score));
+        }
+    }
+    best.map(|(id, _)| id)
+}
+
+fn should_suppress_whisper_nospeech(logits: &[f32], nospeech_token_id: Option<i64>) -> bool {
+    let Some(token_id) = nospeech_token_id else {
+        return false;
+    };
+    let Ok(idx) = usize::try_from(token_id) else {
+        return false;
+    };
+    softmax_prob(logits, idx) >= WHISPER_NOSPEECH_THRESHOLD
+}
+
+fn argmax_finite_token(values: &[f32]) -> Option<i64> {
+    let mut best_idx: Option<usize> = None;
+    let mut best_val = f32::NEG_INFINITY;
+    for (idx, &v) in values.iter().enumerate() {
+        if v.is_finite() && (best_idx.is_none() || v > best_val) {
+            best_val = v;
+            best_idx = Some(idx);
+        }
+    }
+    best_idx.and_then(|idx| i64::try_from(idx).ok())
+}
+
+const fn matching_hallucination_closer(opener: char) -> Option<char> {
+    match opener {
+        '[' => Some(']'),
+        '(' => Some(')'),
+        '（' => Some('）'),
+        '【' => Some('】'),
+        _ => None,
+    }
+}
+
+fn is_hallucination_filler_char(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '♪' | '♫'
+                | '♬'
+                | '♩'
+                | '.'
+                | ','
+                | '!'
+                | '?'
+                | '-'
+                | '–'
+                | '—'
+                | '…'
+                | '~'
+                | '。'
+                | '，'
+                | '！'
+                | '？'
+                | '、'
+        )
+}
+
+/// Returns `true` when decoded Whisper output is empty or consists solely of standalone
+/// non-speech hallucination artifacts: balanced bracketed/parenthesized sound-event tags
+/// (`[MUSIC]`, `(gentle music)`, `[BLANK_AUDIO]`, `[APPLAUSE]`, `（音乐）`, `【音乐】`,
+/// including multiple adjacent tags), musical note glyphs (`♪`, `♫`, `♬`, `♩`), and
+/// surrounding whitespace/punctuation.
+///
+/// Returns `false` whenever genuine spoken words appear outside tags or when brackets are
+/// unclosed/malformed.
+pub fn is_whisper_non_speech_hallucination(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+
+    let mut chars = trimmed.chars();
+    while let Some(ch) = chars.next() {
+        if is_hallucination_filler_char(ch) {
+            continue;
+        }
+        if let Some(closer) = matching_hallucination_closer(ch) {
+            let mut depth = 1_usize;
+            while depth > 0 {
+                let Some(inner) = chars.next() else {
+                    return false;
+                };
+                if inner == ch {
+                    depth += 1;
+                } else if inner == closer {
+                    depth -= 1;
+                }
+            }
+            continue;
+        }
+        return false;
+    }
+
+    true
 }
 
 /// Scales Moonshine's maximum generated tokens with audio duration (`10 tok/s`, clamped to
@@ -1152,6 +1309,17 @@ impl Seq2SeqModel {
             .or_else(|| json_i64(cfg.as_ref(), "eos_token_id"))
             .unwrap_or(50_257);
         let prompt_tokens = build_whisper_prompt_tokens(&tokenizer, cfg.as_ref());
+        let sot_id = prompt_tokens.first().copied().unwrap_or(50_258);
+        let translate_token_id = tokenizer.token_id("<|translate|>");
+        let transcribe_token_id = tokenizer.token_id("<|transcribe|>");
+        let notimestamps_token_id = tokenizer.token_id("<|notimestamps|>");
+        let nospeech_token_id = tokenizer.token_id("<|nospeech|>");
+        let lang_stop_id = match (translate_token_id, transcribe_token_id) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => sot_id.saturating_add(101),
+        };
+        let language_token_ids = tokenizer.whisper_language_token_ids(sot_id, lang_stop_id);
         let encoder_in_name = enc_built
             .session
             .inputs()
@@ -1161,7 +1329,13 @@ impl Seq2SeqModel {
         let (decoder_inputs, kv_specs) = Self::build_decoder_slots(&dec_built.session);
 
         Ok(Self {
-            kind: Seq2SeqKind::Whisper { n_mels },
+            kind: Seq2SeqKind::Whisper {
+                n_mels,
+                language_token_ids,
+                transcribe_token_id,
+                notimestamps_token_id,
+                nospeech_token_id,
+            },
             encoder: enc_built.session,
             decoder: dec_built.session,
             tokenizer,
@@ -1187,7 +1361,13 @@ impl Seq2SeqModel {
         };
         let (enc_shape, enc_hidden) = self.run_encoder(audio_16k)?;
         let generated = self.greedy_decode(&enc_shape, &enc_hidden, max_tokens)?;
-        Ok(self.tokenizer.decode_ids(&generated))
+        let text = self.tokenizer.decode_ids(&generated);
+        if matches!(self.kind, Seq2SeqKind::Whisper { .. })
+            && is_whisper_non_speech_hallucination(&text)
+        {
+            return Ok(String::new());
+        }
+        Ok(text)
     }
 
     fn run_encoder(&mut self, audio_16k: &[f32]) -> Result<(Vec<usize>, Vec<f32>), InferenceError> {
@@ -1204,7 +1384,7 @@ impl Seq2SeqModel {
                     .run(ort::inputs![self.encoder_in_name.as_str() => tensor])
                     .map_err(session_run_err("seq2seq_encoder"))?
             }
-            Seq2SeqKind::Whisper { n_mels } => {
+            Seq2SeqKind::Whisper { n_mels, .. } => {
                 let mel = extract_whisper_log_mel(audio_16k, n_mels);
                 let tensor = TensorRef::from_array_view((
                     [1_usize, n_mels, crate::features::WHISPER_N_FRAMES],
@@ -1227,6 +1407,174 @@ impl Seq2SeqModel {
         Ok((dims, data.to_vec()))
     }
 
+    fn run_decoder_step(
+        &mut self,
+        enc_shape: &[usize],
+        enc_hidden: &[f32],
+        enc_attn_mask: &[i64],
+        kv_cache: &mut [TensorState],
+        step_tokens: &[i64],
+        use_cache: bool,
+    ) -> Result<Vec<f32>, InferenceError> {
+        let use_cache_arr = [use_cache];
+        let mut dec_inputs: Vec<(Cow<'_, str>, SessionInputValue<'_>)> =
+            Vec::with_capacity(self.decoder_inputs.len());
+
+        for slot in &self.decoder_inputs {
+            match slot {
+                Seq2SeqInputSlot::InputIds(name) => {
+                    dec_inputs.push((
+                        Cow::Borrowed(name.as_str()),
+                        TensorRef::from_array_view(([1_usize, step_tokens.len()], step_tokens))
+                            .map_err(session_run_err("seq2seq_input_ids"))?
+                            .into(),
+                    ));
+                }
+                Seq2SeqInputSlot::EncoderHiddenStates(name) => {
+                    dec_inputs.push((
+                        Cow::Borrowed(name.as_str()),
+                        TensorRef::from_array_view((enc_shape, enc_hidden))
+                            .map_err(session_run_err("seq2seq_enc_hidden"))?
+                            .into(),
+                    ));
+                }
+                Seq2SeqInputSlot::EncoderAttentionMask(name) => {
+                    dec_inputs.push((
+                        Cow::Borrowed(name.as_str()),
+                        TensorRef::from_array_view(([1_usize, enc_attn_mask.len()], enc_attn_mask))
+                            .map_err(session_run_err("seq2seq_enc_mask"))?
+                            .into(),
+                    ));
+                }
+                Seq2SeqInputSlot::UseCacheBranch(name) => {
+                    dec_inputs.push((
+                        Cow::Borrowed(name.as_str()),
+                        TensorRef::from_array_view(([1_usize], &use_cache_arr[..]))
+                            .map_err(session_run_err("seq2seq_use_cache"))?
+                            .into(),
+                    ));
+                }
+                Seq2SeqInputSlot::PastKv { name, kv_idx } => {
+                    dec_inputs.push((
+                        Cow::Borrowed(name.as_str()),
+                        kv_cache[*kv_idx].as_input_value()?,
+                    ));
+                }
+            }
+        }
+
+        let outputs = self
+            .decoder
+            .run(dec_inputs)
+            .map_err(session_run_err("seq2seq_decoder"))?;
+
+        let (logits_shape, logits) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(session_run_err("seq2seq_logits"))?;
+        let vocab = usize::try_from(*logits_shape.last().unwrap_or(&0)).unwrap_or(0);
+        if vocab == 0 || logits.len() < vocab {
+            return Ok(Vec::new());
+        }
+        let last_logits = logits[logits.len() - vocab..].to_vec();
+
+        for (spec, cached) in self.kv_specs.iter().zip(kv_cache.iter_mut()) {
+            if let Some(out_idx) = spec.present_out_idx
+                && (!use_cache || spec.is_decoder_kv)
+            {
+                cached.update_from_output(&outputs[out_idx])?;
+            }
+        }
+
+        Ok(last_logits)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn greedy_decode_whisper(
+        &mut self,
+        enc_shape: &[usize],
+        enc_hidden: &[f32],
+        enc_attn_mask: &[i64],
+        kv_cache: &mut [TensorState],
+        max_tokens: usize,
+        language_token_ids: &[i64],
+        transcribe_token_id: Option<i64>,
+        notimestamps_token_id: Option<i64>,
+        nospeech_token_id: Option<i64>,
+    ) -> Result<Vec<i64>, InferenceError> {
+        if max_tokens == 0 {
+            return Ok(Vec::new());
+        }
+
+        // Step 0: feed [<|startoftranscript|>] with use_cache_branch = false to populate all
+        // decoder + encoder cross-attention KV caches and obtain language / <|nospeech|> logits.
+        let sot_prompt = self.prompt_tokens.clone();
+        let mut last_logits = self.run_decoder_step(
+            enc_shape,
+            enc_hidden,
+            enc_attn_mask,
+            kv_cache,
+            &sot_prompt,
+            false,
+        )?;
+        if last_logits.is_empty()
+            || should_suppress_whisper_nospeech(&last_logits, nospeech_token_id)
+        {
+            return Ok(Vec::new());
+        }
+
+        let detected_lang = select_whisper_language_token(&last_logits, language_token_ids);
+        let mut suffix_tokens = Vec::with_capacity(3);
+        if let Some(lang_id) = detected_lang {
+            suffix_tokens.push(lang_id);
+        }
+        if let Some(transcribe_id) = transcribe_token_id {
+            suffix_tokens.push(transcribe_id);
+        }
+        if let Some(notimestamps_id) = notimestamps_token_id {
+            suffix_tokens.push(notimestamps_id);
+        }
+
+        // Feed each suffix prompt token sequentially with use_cache_branch = true so causal
+        // attention and decoder KV cache stay exact on decoder_model_merged.onnx.
+        for prompt_token in suffix_tokens {
+            last_logits = self.run_decoder_step(
+                enc_shape,
+                enc_hidden,
+                enc_attn_mask,
+                kv_cache,
+                &[prompt_token],
+                true,
+            )?;
+            if last_logits.is_empty() {
+                return Ok(Vec::new());
+            }
+        }
+
+        let mut generated = Vec::new();
+        while let Some(next_token) = argmax_finite_token(&last_logits) {
+            if next_token == self.eos_token_id {
+                break;
+            }
+            generated.push(next_token);
+            if generated.len() >= max_tokens {
+                break;
+            }
+            last_logits = self.run_decoder_step(
+                enc_shape,
+                enc_hidden,
+                enc_attn_mask,
+                kv_cache,
+                &[next_token],
+                true,
+            )?;
+            if last_logits.is_empty() {
+                break;
+            }
+        }
+
+        Ok(generated)
+    }
+
     fn greedy_decode(
         &mut self,
         enc_shape: &[usize],
@@ -1242,87 +1590,58 @@ impl Seq2SeqModel {
         let enc_frames = enc_shape.get(1).copied().unwrap_or(1).max(1);
         let enc_attn_mask = vec![1_i64; enc_frames];
 
+        let whisper_cfg = match &self.kind {
+            Seq2SeqKind::Whisper {
+                language_token_ids,
+                transcribe_token_id,
+                notimestamps_token_id,
+                nospeech_token_id,
+                ..
+            } => Some((
+                language_token_ids.clone(),
+                *transcribe_token_id,
+                *notimestamps_token_id,
+                *nospeech_token_id,
+            )),
+            Seq2SeqKind::Moonshine => None,
+        };
+
+        if let Some((
+            language_token_ids,
+            transcribe_token_id,
+            notimestamps_token_id,
+            nospeech_token_id,
+        )) = whisper_cfg
+        {
+            return self.greedy_decode_whisper(
+                enc_shape,
+                enc_hidden,
+                &enc_attn_mask,
+                &mut kv_cache,
+                max_tokens,
+                &language_token_ids,
+                transcribe_token_id,
+                notimestamps_token_id,
+                nospeech_token_id,
+            );
+        }
+
         let mut generated = Vec::new();
         let mut step_tokens = self.prompt_tokens.clone();
 
         for step in 0..max_tokens {
-            let use_cache = step > 0;
-            let use_cache_arr = [use_cache];
-            let mut dec_inputs: Vec<(Cow<'_, str>, SessionInputValue<'_>)> =
-                Vec::with_capacity(self.decoder_inputs.len());
-
-            for slot in &self.decoder_inputs {
-                match slot {
-                    Seq2SeqInputSlot::InputIds(name) => {
-                        dec_inputs.push((
-                            Cow::Borrowed(name.as_str()),
-                            TensorRef::from_array_view((
-                                [1_usize, step_tokens.len()],
-                                step_tokens.as_slice(),
-                            ))
-                            .map_err(session_run_err("seq2seq_input_ids"))?
-                            .into(),
-                        ));
-                    }
-                    Seq2SeqInputSlot::EncoderHiddenStates(name) => {
-                        dec_inputs.push((
-                            Cow::Borrowed(name.as_str()),
-                            TensorRef::from_array_view((enc_shape, enc_hidden))
-                                .map_err(session_run_err("seq2seq_enc_hidden"))?
-                                .into(),
-                        ));
-                    }
-                    Seq2SeqInputSlot::EncoderAttentionMask(name) => {
-                        dec_inputs.push((
-                            Cow::Borrowed(name.as_str()),
-                            TensorRef::from_array_view((
-                                [1_usize, enc_attn_mask.len()],
-                                enc_attn_mask.as_slice(),
-                            ))
-                            .map_err(session_run_err("seq2seq_enc_mask"))?
-                            .into(),
-                        ));
-                    }
-                    Seq2SeqInputSlot::UseCacheBranch(name) => {
-                        dec_inputs.push((
-                            Cow::Borrowed(name.as_str()),
-                            TensorRef::from_array_view(([1_usize], &use_cache_arr[..]))
-                                .map_err(session_run_err("seq2seq_use_cache"))?
-                                .into(),
-                        ));
-                    }
-                    Seq2SeqInputSlot::PastKv { name, kv_idx } => {
-                        dec_inputs.push((
-                            Cow::Borrowed(name.as_str()),
-                            kv_cache[*kv_idx].as_input_value()?,
-                        ));
-                    }
-                }
-            }
-
-            let outputs = self
-                .decoder
-                .run(dec_inputs)
-                .map_err(session_run_err("seq2seq_decoder"))?;
-
-            let (logits_shape, logits) = outputs[0]
-                .try_extract_tensor::<f32>()
-                .map_err(session_run_err("seq2seq_logits"))?;
-            let vocab = usize::try_from(*logits_shape.last().unwrap_or(&0)).unwrap_or(0);
-            if vocab == 0 || logits.len() < vocab {
+            let last_logits = self.run_decoder_step(
+                enc_shape,
+                enc_hidden,
+                &enc_attn_mask,
+                &mut kv_cache,
+                &step_tokens,
+                step > 0,
+            )?;
+            if last_logits.is_empty() {
                 break;
             }
-            let last_logits = &logits[logits.len() - vocab..];
-            let next_token = i64::try_from(argmax_f32(last_logits)).unwrap_or(self.eos_token_id);
-
-            for (spec, cached) in self.kv_specs.iter().zip(kv_cache.iter_mut()) {
-                if let Some(out_idx) = spec.present_out_idx
-                    && (!use_cache || spec.is_decoder_kv)
-                {
-                    cached.update_from_output(&outputs[out_idx])?;
-                }
-            }
-
+            let next_token = i64::try_from(argmax_f32(&last_logits)).unwrap_or(self.eos_token_id);
             if next_token == self.eos_token_id {
                 break;
             }
@@ -1704,6 +2023,7 @@ enum AsrModel {
     TestStub {
         streaming: bool,
         empty_streaming: bool,
+        empty_chunked: bool,
         chunked_decode_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     },
 }
@@ -1811,10 +2131,14 @@ impl AsrModel {
             Self::Parakeet(m) => m.transcribe(audio_16k),
             #[cfg(test)]
             Self::TestStub {
+                empty_chunked,
                 chunked_decode_calls,
                 ..
             } => {
                 chunked_decode_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if *empty_chunked {
+                    return Ok(String::new());
+                }
                 let text = if audio_16k.iter().copied().sum::<f32>() >= 0.0 {
                     "chunked positive"
                 } else {
@@ -1831,6 +2155,9 @@ struct SourceChannelState {
     source: AudioSource,
     buffer: Vec<f32>,
     pending_stream: Vec<f32>,
+    onset_buffer: Vec<f32>,
+    onset_start_ms: Option<u64>,
+    onset_start_sample: usize,
     zipformer: Option<ZipformerStreamState>,
     utterance_start_ms: Option<u64>,
     utterance_start_sample: usize,
@@ -1848,6 +2175,9 @@ impl SourceChannelState {
             source,
             buffer: Vec::new(),
             pending_stream: Vec::new(),
+            onset_buffer: Vec::new(),
+            onset_start_ms: None,
+            onset_start_sample: 0,
             zipformer,
             utterance_start_ms: None,
             utterance_start_sample: 0,
@@ -1860,9 +2190,78 @@ impl SourceChannelState {
         }
     }
 
+    fn clear_onset(&mut self) {
+        self.onset_buffer.clear();
+        self.onset_start_ms = None;
+        self.onset_start_sample = 0;
+    }
+
+    fn append_active_samples(&mut self, samples: &[f32], is_streaming: bool, buffer_audio: bool) {
+        self.utterance_samples = self.utterance_samples.saturating_add(samples.len());
+        if buffer_audio {
+            self.buffer.extend_from_slice(samples);
+        }
+        self.samples_since_partial = self.samples_since_partial.saturating_add(samples.len());
+        if is_streaming {
+            self.pending_stream.extend_from_slice(samples);
+        }
+    }
+
+    /// Applies per-channel hysteresis RMS gating and appends active speech samples.
+    ///
+    /// Returns `true` when the channel has an active speech utterance ready for endpointing or
+    /// partial decoding, or `false` when the chunk was rejected or is still awaiting onset confirmation.
+    fn ingest_chunk(
+        &mut self,
+        samples: &[f32],
+        timestamp_ms: u64,
+        rms: f32,
+        is_streaming: bool,
+        buffer_audio: bool,
+    ) -> bool {
+        let chunk_start_sample = self.total_samples_seen;
+        self.total_samples_seen = self.total_samples_seen.saturating_add(samples.len());
+
+        if self.has_speech {
+            if rms >= SPEECH_SUSTAIN_RMS_THRESHOLD {
+                self.trailing_silence_samples = 0;
+            } else {
+                self.trailing_silence_samples =
+                    self.trailing_silence_samples.saturating_add(samples.len());
+            }
+            self.append_active_samples(samples, is_streaming, buffer_audio);
+            return true;
+        }
+
+        if rms < SPEECH_ONSET_RMS_THRESHOLD {
+            self.clear_onset();
+            return false;
+        }
+
+        if self.onset_buffer.is_empty() {
+            self.onset_start_ms = Some(timestamp_ms);
+            self.onset_start_sample = chunk_start_sample;
+        }
+        self.onset_buffer.extend_from_slice(samples);
+        if self.onset_buffer.len() < SPEECH_ONSET_MIN_SAMPLES {
+            return false;
+        }
+
+        self.has_speech = true;
+        self.utterance_start_ms = self.onset_start_ms.take();
+        self.utterance_start_sample = self.onset_start_sample;
+        self.onset_start_sample = 0;
+        self.trailing_silence_samples = 0;
+
+        let onset_samples = std::mem::take(&mut self.onset_buffer);
+        self.append_active_samples(&onset_samples, is_streaming, buffer_audio);
+        true
+    }
+
     fn reset_utterance(&mut self, model: &AsrModel) {
         self.buffer.clear();
         self.pending_stream.clear();
+        self.clear_onset();
         self.utterance_start_ms = None;
         self.utterance_samples = 0;
         self.trailing_silence_samples = 0;
@@ -2028,45 +2427,21 @@ impl ProfileAsrEngine {
 
         let is_streaming = self.model.is_streaming();
         let buffer_audio = self.needs_audio_buffer();
-        let active_speech = compute_rms(&chunk.samples) >= SPEECH_ACTIVITY_RMS_THRESHOLD;
+        let rms = compute_rms(&chunk.samples);
 
         let channel = match chunk.source {
             AudioSource::Mic => &mut self.mic_channel,
             AudioSource::System => &mut self.system_channel,
         };
 
-        if active_speech {
-            if !channel.has_speech {
-                channel.utterance_start_ms = Some(chunk.timestamp_ms);
-                channel.utterance_start_sample = channel.total_samples_seen;
-                channel.has_speech = true;
-            }
-            channel.trailing_silence_samples = 0;
-        } else if channel.has_speech {
-            channel.trailing_silence_samples = channel
-                .trailing_silence_samples
-                .saturating_add(chunk.samples.len());
-        }
-
-        channel.total_samples_seen = channel
-            .total_samples_seen
-            .saturating_add(chunk.samples.len());
-
-        if !channel.has_speech {
+        if !channel.ingest_chunk(
+            &chunk.samples,
+            chunk.timestamp_ms,
+            rms,
+            is_streaming,
+            buffer_audio,
+        ) {
             return Ok(Vec::new());
-        }
-
-        channel.utterance_samples = channel
-            .utterance_samples
-            .saturating_add(chunk.samples.len());
-        if buffer_audio {
-            channel.buffer.extend_from_slice(&chunk.samples);
-        }
-        channel.samples_since_partial = channel
-            .samples_since_partial
-            .saturating_add(chunk.samples.len());
-        if is_streaming {
-            channel.pending_stream.extend_from_slice(&chunk.samples);
         }
 
         let should_finalize = channel.trailing_silence_samples >= ENDPOINT_SILENCE_SAMPLES
@@ -2121,7 +2496,7 @@ impl ProfileAsrEngine {
             let ts = channel.utterance_start_ms.unwrap_or(chunk.timestamp_ms);
             match model.transcribe_chunked(&channel.buffer) {
                 Ok(text) => {
-                    if !text.is_empty() && text != channel.last_partial_text {
+                    if !text.trim().is_empty() && text != channel.last_partial_text {
                         channel.last_partial_text.clone_from(&text);
                         events.push(WorkerResponse::Partial {
                             source,
@@ -2226,7 +2601,7 @@ impl ProfileAsrEngine {
                 } else {
                     String::new()
                 };
-                if !text.is_empty() {
+                if !text.trim().is_empty() {
                     out.push(WorkerResponse::Final {
                         source,
                         speaker_label: seg.speaker,
@@ -2247,7 +2622,7 @@ impl ProfileAsrEngine {
             String::new()
         };
 
-        if text.is_empty() {
+        if text.trim().is_empty() {
             return Ok(Vec::new());
         }
 
@@ -2301,12 +2676,13 @@ mod tests {
     }
 
     #[test]
-    fn whisper_prompt_tokens_include_sot_lang_transcribe_and_notimestamps() {
+    fn whisper_prompt_tokens_starts_with_sot_only_without_hardcoding_language() {
         let json = serde_json::json!({
             "model": {
                 "vocab": {
                     "<|startoftranscript|>": 50258,
                     "<|en|>": 50259,
+                    "<|zh|>": 50260,
                     "<|transcribe|>": 50359,
                     "<|notimestamps|>": 50363
                 }
@@ -2314,10 +2690,161 @@ mod tests {
         })
         .to_string();
         let tok = TextTokenizer::from_hf_json_str(&json).expect("parse whisper vocab");
+        assert_eq!(build_whisper_prompt_tokens(&tok, None), vec![50_258]);
+
+        // Falls back to config.json decoder_start_token_id when SOT is absent from vocab.
+        let minimal_json = serde_json::json!({
+            "model": { "vocab": { "hello": 1 } }
+        })
+        .to_string();
+        let minimal_tok = TextTokenizer::from_hf_json_str(&minimal_json).expect("parse minimal");
+        let cfg = serde_json::json!({ "decoder_start_token_id": 50_258 });
         assert_eq!(
-            build_whisper_prompt_tokens(&tok, None),
-            vec![50_258, 50_259, 50_359, 50_363]
+            build_whisper_prompt_tokens(&minimal_tok, Some(&cfg)),
+            vec![50_258]
         );
+    }
+
+    #[test]
+    fn select_whisper_language_token_picks_highest_language_and_ignores_non_language_and_nans() {
+        let lang_ids = vec![50_259, 50_260, 50_265, 50_266]; // en, zh, fr, ja
+        let mut logits = vec![-5.0_f32; 50_400];
+        // A non-language token has a much higher logit and must be ignored.
+        logits[100] = 99.0;
+        logits[50_359] = 50.0;
+
+        // Mandarin (<|zh|>) highest among language tokens.
+        logits[50_259] = 1.0;
+        logits[50_260] = 4.2;
+        logits[50_265] = 0.5;
+        logits[50_266] = 2.0;
+        assert_eq!(
+            select_whisper_language_token(&logits, &lang_ids),
+            Some(50_260)
+        );
+
+        // Japanese (<|ja|>) highest while another language logit is NaN.
+        logits[50_260] = f32::NAN;
+        logits[50_266] = 6.5;
+        assert_eq!(
+            select_whisper_language_token(&logits, &lang_ids),
+            Some(50_266)
+        );
+
+        // English (<|en|>) highest while another is +Inf (ignored as non-finite).
+        logits[50_266] = f32::INFINITY;
+        logits[50_259] = 3.1;
+        assert_eq!(
+            select_whisper_language_token(&logits, &lang_ids),
+            Some(50_259)
+        );
+
+        // French (<|fr|>) highest.
+        logits[50_265] = 7.25;
+        assert_eq!(
+            select_whisper_language_token(&logits, &lang_ids),
+            Some(50_265)
+        );
+
+        // Empty candidates or all non-finite returns None.
+        assert_eq!(select_whisper_language_token(&logits, &[]), None);
+        let nan_logits = vec![f32::NAN; 10];
+        assert_eq!(select_whisper_language_token(&nan_logits, &[1, 2, 3]), None);
+    }
+
+    #[test]
+    fn softmax_prob_and_whisper_nospeech_threshold_behave_accurately() {
+        // Two-element softmax: p = e^a / (e^a + e^0) => a = ln(p / (1 - p)).
+        let logit_for_prob = |p: f32| (p / (1.0 - p)).ln();
+
+        // 0.59 passes (< 0.60).
+        let logits_pass = [0.0_f32, logit_for_prob(0.59)];
+        let prob_pass = softmax_prob(&logits_pass, 1);
+        assert!((prob_pass - 0.59).abs() < 1e-4, "got {prob_pass}");
+        assert!(!should_suppress_whisper_nospeech(&logits_pass, Some(1)));
+
+        // 0.60 suppresses (>= 0.60).
+        let logits_boundary = [0.0_f32, logit_for_prob(0.6001)];
+        let prob_boundary = softmax_prob(&logits_boundary, 1);
+        assert!(prob_boundary >= WHISPER_NOSPEECH_THRESHOLD);
+        assert!(should_suppress_whisper_nospeech(&logits_boundary, Some(1)));
+
+        // 0.932 suppresses (observed in Spike #21 on synthetic silence).
+        let logits_silence = [0.0_f32, logit_for_prob(0.932)];
+        let prob_silence = softmax_prob(&logits_silence, 1);
+        assert!((prob_silence - 0.932).abs() < 1e-3, "got {prob_silence}");
+        assert!(should_suppress_whisper_nospeech(&logits_silence, Some(1)));
+
+        // Exact threshold 0.60: e^ln(1.5) / (1 + 1.5) = 1.5 / 2.5 = 0.60.
+        let logits_exact = [0.0_f32, 1.5_f32.ln()];
+        let prob_exact = softmax_prob(&logits_exact, 1);
+        assert!(
+            (prob_exact - WHISPER_NOSPEECH_THRESHOLD).abs() < 1e-6,
+            "got {prob_exact}"
+        );
+        assert!(should_suppress_whisper_nospeech(&logits_exact, Some(1)));
+
+        // Large-magnitude logits remain numerically stable (no exp overflow).
+        let large_logits = [1_000.0_f32, 1_000.0_f32];
+        assert!((softmax_prob(&large_logits, 1) - 0.5).abs() < 1e-6);
+
+        // NaN entries and out-of-bounds indices are handled safely without propagating NaN.
+        let dirty = [f32::NAN, 10.0, 10.0];
+        assert!((softmax_prob(&dirty, 1) - 0.5).abs() < 1e-5);
+        assert_eq!(softmax_prob(&dirty, 0).to_bits(), 0.0_f32.to_bits());
+        assert_eq!(softmax_prob(&dirty, 99).to_bits(), 0.0_f32.to_bits());
+        assert!(!should_suppress_whisper_nospeech(&dirty, None));
+    }
+
+    #[test]
+    fn whisper_non_speech_hallucination_filter_suppresses_artifacts_and_preserves_speech() {
+        let hallucinations = [
+            "",
+            "   \t\n ",
+            "[MUSIC]",
+            "[Music]",
+            "(gentle music)",
+            "[BLANK_AUDIO]",
+            "[APPLAUSE]",
+            "(applause)",
+            "(laughter)",
+            "[SILENCE]",
+            "(upbeat music)",
+            "[Music] [Applause]",
+            "♪",
+            "♪ ♫",
+            "♬ ♩",
+            "（音乐）",
+            "【音乐】",
+            "...",
+            "[Music].",
+            "♪ (gentle music) ♫!",
+        ];
+        for sample in hallucinations {
+            assert!(
+                is_whisper_non_speech_hallucination(sample),
+                "expected hallucination suppression for {sample:?}"
+            );
+        }
+
+        let real_speech = [
+            "Hello world",
+            "Let's check item (2) today",
+            "Let's review item (2) today",
+            "你好世界",
+            "Hello [Music]",
+            "[Music] Hello",
+            "[unclosed real words",
+            "(unclosed speech",
+            "OK",
+            "1",
+        ];
+        for sample in real_speech {
+            assert!(
+                !is_whisper_non_speech_hallucination(sample),
+                "must preserve real speech for {sample:?}"
+            );
+        }
     }
 
     #[test]
@@ -2664,6 +3191,22 @@ mod tests {
         diarizer: SpeakerDiarizer,
         chunked_decode_calls: Arc<AtomicUsize>,
     ) -> ProfileAsrEngine {
+        make_stub_engine_full(
+            streaming,
+            empty_streaming,
+            false,
+            diarizer,
+            chunked_decode_calls,
+        )
+    }
+
+    fn make_stub_engine_full(
+        streaming: bool,
+        empty_streaming: bool,
+        empty_chunked: bool,
+        diarizer: SpeakerDiarizer,
+        chunked_decode_calls: Arc<AtomicUsize>,
+    ) -> ProfileAsrEngine {
         ProfileAsrEngine {
             profile_id: if streaming {
                 "streaming-bilingual-zh-en".to_owned()
@@ -2673,6 +3216,7 @@ mod tests {
             model: AsrModel::TestStub {
                 streaming,
                 empty_streaming,
+                empty_chunked,
                 chunked_decode_calls,
             },
             diarizer,
@@ -2955,7 +3499,7 @@ mod tests {
         let mut engine =
             make_stub_engine_with_options(true, true, diarizer, Arc::clone(&chunked_calls));
 
-        // Feed Mic room-noise / residual-echo burst above SPEECH_ACTIVITY_RMS_THRESHOLD that
+        // Feed Mic room-noise / residual-echo burst above SPEECH_ONSET_RMS_THRESHOLD that
         // streaming Zipformer decodes as empty text, then finalize via trailing silence.
         let partials = engine
             .process_audio(&constant_chunk(
@@ -3152,5 +3696,163 @@ mod tests {
             0,
             "ambient noise floor and single-frame spike must not invoke chunked ASR decode"
         );
+    }
+
+    #[test]
+    fn worker_hysteresis_gating_rejects_two_frame_spike_preserves_onset_sustains_quiet_tail_and_isolates_channels()
+     {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut engine = make_stub_engine_with_options(
+            false,
+            false,
+            SpeakerDiarizer::disabled(),
+            Arc::clone(&calls),
+        );
+
+        // 1. Two consecutive 512-sample frames (1024 < 1536) at 0.02 followed by silence -> rejected.
+        let mut ts = 0_u64;
+        for _ in 0..2 {
+            let ev = engine
+                .process_audio(&constant_chunk(AudioSource::Mic, ts, 0.02, 512))
+                .expect("two-frame spike");
+            assert!(ev.is_empty(), "two-frame spike must not emit: {ev:?}");
+            ts += 32;
+        }
+        assert!(!engine.mic_channel.has_speech);
+        assert_eq!(engine.mic_channel.onset_buffer.len(), 1_024);
+
+        // Silence clears candidate onset buffer without opening speech.
+        let ev = engine
+            .process_audio(&constant_chunk(AudioSource::Mic, ts, 0.0, 512))
+            .expect("silence after two-frame spike");
+        assert!(ev.is_empty(), "silence after spike must not emit: {ev:?}");
+        assert!(!engine.mic_channel.has_speech);
+        assert_eq!(engine.mic_channel.onset_buffer.len(), 0);
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        ts += 32;
+
+        // 2. Three consecutive 512-sample frames at 0.01 (>= 0.008) open speech on Mic while
+        //    preserving all 1,536 onset samples and opening timestamp_ms, while System receives
+        //    ambient 0.0025 noise and stays completely silent.
+        let speech_start_ts = ts;
+        for frame_idx in 0..3 {
+            let mic_ev = engine
+                .process_audio(&constant_chunk(AudioSource::Mic, ts, 0.01, 512))
+                .expect("mic onset frame");
+            assert!(
+                mic_ev.is_empty(),
+                "onset frames must not emit yet: {mic_ev:?}"
+            );
+            let sys_ev = engine
+                .process_audio(&constant_chunk(AudioSource::System, ts, 0.0025, 512))
+                .expect("system ambient frame");
+            assert!(
+                sys_ev.is_empty(),
+                "ambient system noise must not emit: {sys_ev:?}"
+            );
+            if frame_idx < 2 {
+                assert!(!engine.mic_channel.has_speech);
+            } else {
+                assert!(engine.mic_channel.has_speech);
+            }
+            assert!(!engine.system_channel.has_speech);
+            ts += 32;
+        }
+        assert_eq!(engine.mic_channel.buffer.len(), 1_536);
+        assert_eq!(engine.mic_channel.utterance_samples, 1_536);
+        assert_eq!(engine.mic_channel.utterance_start_ms, Some(speech_start_ts));
+        assert_eq!(engine.mic_channel.onset_buffer.len(), 0);
+
+        // 3. Subsequent quiet sustain frames at 0.005 (>= 0.004, < 0.008) keep Mic open across
+        //    more than ENDPOINT_SILENCE_SAMPLES without prematurely endpointing, while System
+        //    continues receiving ambient 0.0025 noise and remains closed.
+        for _ in 0..24 {
+            let mic_ev = engine
+                .process_audio(&constant_chunk(AudioSource::Mic, ts, 0.005, 512))
+                .expect("mic sustain frame");
+            assert!(
+                mic_ev
+                    .iter()
+                    .all(|e| !matches!(e, WorkerResponse::Final { .. })),
+                "0.005 sustain frames must not prematurely finalize Mic: {mic_ev:?}"
+            );
+            let sys_ev = engine
+                .process_audio(&constant_chunk(AudioSource::System, ts, 0.0025, 512))
+                .expect("system ambient frame during mic sustain");
+            assert!(
+                sys_ev.is_empty(),
+                "ambient system channel must stay silent: {sys_ev:?}"
+            );
+            assert!(!engine.system_channel.has_speech);
+            ts += 32;
+        }
+        assert!(engine.mic_channel.has_speech);
+        assert_eq!(engine.mic_channel.trailing_silence_samples, 0);
+
+        // 4. Trailing silence below 0.004 endpoints Mic cleanly; System still produces zero events.
+        let mut finals = Vec::new();
+        for _ in 0..20 {
+            finals.extend(
+                engine
+                    .process_audio(&constant_chunk(AudioSource::Mic, ts, 0.002, 512))
+                    .expect("mic trailing silence"),
+            );
+            ts += 32;
+        }
+        finals.extend(engine.flush_session().expect("flush session"));
+
+        assert_eq!(
+            finals.len(),
+            1,
+            "expected exactly one Mic Final: {finals:?}"
+        );
+        assert!(matches!(
+            &finals[0],
+            WorkerResponse::Final {
+                source: AudioSource::Mic,
+                speaker_label: SpeakerLabel::Mic,
+                timestamp_ms,
+                ..
+            } if *timestamp_ms == speech_start_ts
+        ));
+    }
+
+    #[test]
+    fn chunked_empty_decode_emits_neither_partial_nor_final() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut engine = make_stub_engine_full(
+            false,
+            false,
+            true,
+            SpeakerDiarizer::disabled(),
+            Arc::clone(&calls),
+        );
+
+        let partials = engine
+            .process_audio(&constant_chunk(
+                AudioSource::Mic,
+                100,
+                0.2,
+                CHUNKED_PARTIAL_STRIDE_SAMPLES,
+            ))
+            .expect("empty chunked partial");
+        assert!(
+            partials.is_empty(),
+            "empty decode must emit no partial: {partials:?}"
+        );
+
+        let finals = engine
+            .process_audio(&constant_chunk(
+                AudioSource::Mic,
+                1_000,
+                0.0,
+                ENDPOINT_SILENCE_SAMPLES,
+            ))
+            .expect("empty chunked final");
+        assert!(
+            finals.is_empty(),
+            "empty decode must emit no final: {finals:?}"
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 }

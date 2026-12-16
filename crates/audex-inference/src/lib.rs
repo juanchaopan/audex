@@ -26,7 +26,10 @@ use ort::ep::{CPU, CUDA, DirectML, ExecutionProviderDispatch};
 use rustfft::{Fft, FftPlanner};
 use serde::{Deserialize, Serialize};
 
-pub use asr::{ProfileAsrEngine, normalize_zipformer_english_casing};
+pub use asr::{
+    ProfileAsrEngine, WHISPER_NOSPEECH_THRESHOLD, is_whisper_non_speech_hallucination,
+    normalize_zipformer_english_casing, select_whisper_language_token, softmax_prob,
+};
 pub use diarization::{
     CONVTASNET_CHUNK_SAMPLES, CONVTASNET_OVERLAP_SAMPLES, DEFAULT_SPEAKER_SIMILARITY_THRESHOLD,
     OverlapSeparator, OverlapState, PYANNOTE_WINDOW_SAMPLES, SpeakerClusterer, SpeakerDiarizer,
