@@ -5,7 +5,7 @@
 //!
 //! Supports:
 //! - [`ProductionWorkerFactory`]: verifies installed model SHA-256 manifests and loads real
-//!   ONNX Runtime sessions via [`ProfileAsrEngine`] and [`RemoteDiarizer`].
+//!   ONNX Runtime sessions via [`ProfileAsrEngine`] and [`SpeakerDiarizer`].
 //! - [`SyntheticWorkerFactory`]: deterministic zero-download test double activated when
 //!   `AUDEX_SYNTHETIC_WORKER=1` or directly in unit/integration/E2E tests.
 
@@ -21,7 +21,7 @@ use audex_core::ports::{AudioSource, SpeakerLabel};
 use tracing::{debug, info, warn};
 
 use crate::asr::ProfileAsrEngine;
-use crate::diarization::RemoteDiarizer;
+use crate::diarization::SpeakerDiarizer;
 use crate::downloader::verify_installed_profile_dir;
 use crate::ipc::{
     IpcAudioChunk, ParentMessage, WorkerRequest, WorkerResponse, read_parent_message,
@@ -41,7 +41,7 @@ pub trait WorkerSession: Send {
     /// Returns the actually active ONNX Runtime execution provider.
     fn active_ep(&self) -> ExecutionProvider;
 
-    /// Returns `true` when remote multi-speaker diarization is active.
+    /// Returns `true` when dual-channel multi-speaker diarization is active.
     fn diarization_active(&self) -> bool;
 
     /// Returns `true` when 2-speaker overlap separation (`Conv-TasNet`) is active.
@@ -101,7 +101,7 @@ impl WorkerSession for ProfileAsrEngine {
 }
 
 /// Production [`WorkerEngineFactory`] backed by dynamic ONNX Runtime (`ort`),
-/// [`ProfileAsrEngine`], and [`RemoteDiarizer`].
+/// [`ProfileAsrEngine`], and [`SpeakerDiarizer`].
 #[derive(Debug, Default, Clone)]
 pub struct ProductionWorkerFactory {
     dll_search_dirs: Vec<PathBuf>,
@@ -149,7 +149,7 @@ impl WorkerEngineFactory for ProductionWorkerFactory {
         }
 
         let _ = ensure_ort_initialized(&self.dll_search_dirs)?;
-        let diarizer = RemoteDiarizer::from_dirs(
+        let diarizer = SpeakerDiarizer::from_dirs(
             init.enable_remote_diarization,
             init.diarization_dir.as_deref(),
             init.enable_overlap_separation,
@@ -195,8 +195,8 @@ impl WorkerEngineFactory for SyntheticWorkerFactory {
             active_ep: plan.primary_ep,
             diarization_active,
             separation_active,
-            me_state: SyntheticSourceState::default(),
-            remote_state: SyntheticSourceState::default(),
+            mic_state: SyntheticSourceState::default(),
+            system_state: SyntheticSourceState::default(),
         }))
     }
 }
@@ -213,24 +213,30 @@ struct SyntheticWorkerSession {
     active_ep: ExecutionProvider,
     diarization_active: bool,
     separation_active: bool,
-    me_state: SyntheticSourceState,
-    remote_state: SyntheticSourceState,
+    mic_state: SyntheticSourceState,
+    system_state: SyntheticSourceState,
 }
 
 impl SyntheticWorkerSession {
     fn speaker_for(&self, source: AudioSource) -> SpeakerLabel {
-        match source {
-            AudioSource::Mic => SpeakerLabel::Mic,
-            AudioSource::System if self.diarization_active => SpeakerLabel::Speaker(1),
-            AudioSource::System => SpeakerLabel::System,
+        if self.diarization_active {
+            match source {
+                AudioSource::Mic => SpeakerLabel::Speaker(1),
+                AudioSource::System => SpeakerLabel::Speaker(2),
+            }
+        } else {
+            match source {
+                AudioSource::Mic => SpeakerLabel::Mic,
+                AudioSource::System => SpeakerLabel::System,
+            }
         }
     }
 
     fn flush_source(&mut self, source: AudioSource) -> Option<WorkerResponse> {
         let speaker_label = self.speaker_for(source);
         let state = match source {
-            AudioSource::Mic => &mut self.me_state,
-            AudioSource::System => &mut self.remote_state,
+            AudioSource::Mic => &mut self.mic_state,
+            AudioSource::System => &mut self.system_state,
         };
         if state.speech_chunks == 0 {
             return None;
@@ -244,8 +250,8 @@ impl SyntheticWorkerSession {
         state.silent_chunks = 0;
 
         let text = match source {
-            AudioSource::Mic => format!("Synthetic local utterance {idx} ({chunks} chunks)."),
-            AudioSource::System => format!("Synthetic remote utterance {idx} ({chunks} chunks)."),
+            AudioSource::Mic => format!("Synthetic mic utterance {idx} ({chunks} chunks)."),
+            AudioSource::System => format!("Synthetic system utterance {idx} ({chunks} chunks)."),
         };
 
         Some(WorkerResponse::Final {
@@ -286,8 +292,8 @@ impl WorkerSession for SyntheticWorkerSession {
         let mut responses = Vec::new();
         let should_finalize = {
             let state = match chunk.source {
-                AudioSource::Mic => &mut self.me_state,
-                AudioSource::System => &mut self.remote_state,
+                AudioSource::Mic => &mut self.mic_state,
+                AudioSource::System => &mut self.system_state,
             };
             if is_speech {
                 if state.speech_chunks == 0 {
@@ -297,10 +303,10 @@ impl WorkerSession for SyntheticWorkerSession {
                 state.silent_chunks = 0;
                 let partial_text = match chunk.source {
                     AudioSource::Mic => {
-                        format!("Synthetic local partial ({})", state.speech_chunks)
+                        format!("Synthetic mic partial ({})", state.speech_chunks)
                     }
                     AudioSource::System => {
-                        format!("Synthetic remote partial ({})", state.speech_chunks)
+                        format!("Synthetic system partial ({})", state.speech_chunks)
                     }
                 };
                 responses.push(WorkerResponse::Partial {
@@ -328,11 +334,11 @@ impl WorkerSession for SyntheticWorkerSession {
 
     fn flush(&mut self) -> Result<Vec<WorkerResponse>, InferenceError> {
         let mut responses = Vec::new();
-        if let Some(me) = self.flush_source(AudioSource::Mic) {
-            responses.push(me);
+        if let Some(mic) = self.flush_source(AudioSource::Mic) {
+            responses.push(mic);
         }
-        if let Some(remote) = self.flush_source(AudioSource::System) {
-            responses.push(remote);
+        if let Some(system) = self.flush_source(AudioSource::System) {
+            responses.push(system);
         }
         Ok(responses)
     }
@@ -584,7 +590,7 @@ mod tests {
     }
 
     #[test]
-    fn stdio_loop_round_trips_init_me_remote_flush_ack_and_shutdown() {
+    fn stdio_loop_round_trips_init_mic_system_diarized_flush_ack_and_shutdown() {
         let mut stdin_wire = Vec::new();
         write_request(
             &mut stdin_wire,
@@ -600,9 +606,9 @@ mod tests {
         )
         .expect("write init");
 
-        write_audio_chunk(&mut stdin_wire, &tone_chunk(AudioSource::Mic, 100)).expect("me audio");
+        write_audio_chunk(&mut stdin_wire, &tone_chunk(AudioSource::Mic, 100)).expect("mic audio");
         write_audio_chunk(&mut stdin_wire, &tone_chunk(AudioSource::System, 200))
-            .expect("remote audio");
+            .expect("system audio");
         write_request(&mut stdin_wire, &WorkerRequest::FlushSession).expect("write flush");
         write_request(&mut stdin_wire, &WorkerRequest::Shutdown).expect("write shutdown");
 
@@ -627,39 +633,127 @@ mod tests {
             r,
             WorkerResponse::Partial {
                 source: AudioSource::Mic,
-                speaker_label: SpeakerLabel::Mic,
+                speaker_label: SpeakerLabel::Speaker(1),
+                text,
                 ..
-            }
+            } if text.starts_with("Synthetic mic partial")
         )));
         assert!(responses.iter().any(|r| matches!(
             r,
             WorkerResponse::Partial {
                 source: AudioSource::System,
-                speaker_label: SpeakerLabel::Speaker(1),
+                speaker_label: SpeakerLabel::Speaker(2),
+                text,
                 ..
-            }
+            } if text.starts_with("Synthetic system partial")
         )));
         assert!(responses.iter().any(|r| matches!(
             r,
             WorkerResponse::Final {
                 source: AudioSource::Mic,
-                speaker_label: SpeakerLabel::Mic,
+                speaker_label: SpeakerLabel::Speaker(1),
+                text,
                 ..
-            }
+            } if text.starts_with("Synthetic mic utterance")
         )));
         assert!(responses.iter().any(|r| matches!(
             r,
             WorkerResponse::Final {
                 source: AudioSource::System,
-                speaker_label: SpeakerLabel::Speaker(1),
+                speaker_label: SpeakerLabel::Speaker(2),
+                text,
                 ..
-            }
+            } if text.starts_with("Synthetic system utterance")
         )));
         assert!(
             responses.contains(&WorkerResponse::FlushAck),
             "expected FlushAck after FlushSession: {responses:?}"
         );
         assert_eq!(responses.last(), Some(&WorkerResponse::ShutdownAck));
+    }
+
+    #[test]
+    fn synthetic_worker_without_diarization_emits_neutral_mic_and_system_labels() {
+        for (enable_remote_diarization, diarization_dir) in [
+            (
+                false,
+                Some(PathBuf::from("C:/Models/remote-diarization-pack")),
+            ),
+            (true, None),
+        ] {
+            let mut stdin_wire = Vec::new();
+            write_request(
+                &mut stdin_wire,
+                &WorkerRequest::Init(WorkerInitConfig {
+                    profile_id: "streaming-bilingual-zh-en".to_owned(),
+                    model_dir: PathBuf::from("C:/Models/streaming-bilingual-zh-en"),
+                    execution_provider: ExecutionProvider::Auto,
+                    enable_remote_diarization,
+                    enable_overlap_separation: false,
+                    diarization_dir,
+                    separation_dir: None,
+                }),
+            )
+            .expect("write init");
+
+            write_audio_chunk(&mut stdin_wire, &tone_chunk(AudioSource::Mic, 100))
+                .expect("mic audio");
+            write_audio_chunk(&mut stdin_wire, &tone_chunk(AudioSource::System, 200))
+                .expect("system audio");
+            write_request(&mut stdin_wire, &WorkerRequest::FlushSession).expect("write flush");
+            write_request(&mut stdin_wire, &WorkerRequest::Shutdown).expect("write shutdown");
+
+            let mut stdout_wire = Vec::new();
+            let mut factory = SyntheticWorkerFactory;
+            run_worker_stdio_loop(&mut Cursor::new(stdin_wire), &mut stdout_wire, &mut factory)
+                .expect("stdio loop succeeds");
+
+            let responses = drain_responses(&stdout_wire);
+            assert!(matches!(
+                &responses[0],
+                WorkerResponse::Ready {
+                    diarization_active: false,
+                    separation_active: false,
+                    ..
+                }
+            ));
+            assert!(responses.iter().any(|r| matches!(
+                r,
+                WorkerResponse::Partial {
+                    source: AudioSource::Mic,
+                    speaker_label: SpeakerLabel::Mic,
+                    text,
+                    ..
+                } if text.starts_with("Synthetic mic partial")
+            )));
+            assert!(responses.iter().any(|r| matches!(
+                r,
+                WorkerResponse::Partial {
+                    source: AudioSource::System,
+                    speaker_label: SpeakerLabel::System,
+                    text,
+                    ..
+                } if text.starts_with("Synthetic system partial")
+            )));
+            assert!(responses.iter().any(|r| matches!(
+                r,
+                WorkerResponse::Final {
+                    source: AudioSource::Mic,
+                    speaker_label: SpeakerLabel::Mic,
+                    text,
+                    ..
+                } if text.starts_with("Synthetic mic utterance")
+            )));
+            assert!(responses.iter().any(|r| matches!(
+                r,
+                WorkerResponse::Final {
+                    source: AudioSource::System,
+                    speaker_label: SpeakerLabel::System,
+                    text,
+                    ..
+                } if text.starts_with("Synthetic system utterance")
+            )));
+        }
     }
 
     #[test]

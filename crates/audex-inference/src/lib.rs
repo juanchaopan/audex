@@ -2,7 +2,7 @@
 //!
 //! Houses dynamic ONNX Runtime initialization and per-profile EP routing ([`runtime`]),
 //! pure-Rust DSP feature extraction and tokenizers ([`features`]), CPU Silero VAD v6.3
-//! and deterministic energy VAD ([`vad`]), two-stage remote speaker diarization and
+//! and deterministic energy VAD ([`vad`]), two-stage dual-channel speaker diarization and
 //! overlap-gated `Conv-TasNet` ([`diarization`]), multi-profile ONNX ASR runners ([`asr`]),
 //! the `--inference-worker` stdio server loop ([`worker_server`]), parent↔worker stdio IPC
 //! protocol ([`ipc`]), parent-side child worker supervisor ([`worker_client`]), and the
@@ -29,8 +29,8 @@ use serde::{Deserialize, Serialize};
 pub use asr::{ProfileAsrEngine, normalize_zipformer_english_casing};
 pub use diarization::{
     CONVTASNET_CHUNK_SAMPLES, CONVTASNET_OVERLAP_SAMPLES, DEFAULT_SPEAKER_SIMILARITY_THRESHOLD,
-    OverlapSeparator, OverlapState, PYANNOTE_WINDOW_SAMPLES, RemoteDiarizer, RemoteSegment,
-    SpeakerClusterer, SpeakerEmbedder, SpeakerSegmenter, cosine_similarity,
+    OverlapSeparator, OverlapState, PYANNOTE_WINDOW_SAMPLES, SpeakerClusterer, SpeakerDiarizer,
+    SpeakerEmbedder, SpeakerSegment, SpeakerSegmenter, cosine_similarity,
 };
 pub use downloader::{
     DownloadError, DownloadProgress, ModelDownloader, delete_installed_profile,
