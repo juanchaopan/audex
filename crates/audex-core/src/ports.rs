@@ -29,18 +29,26 @@ pub enum PortError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AudioSource {
-    /// Local user microphone input.
-    Me,
-    /// System playback loopback audio (remote participants).
-    Remote,
+    /// Microphone input channel.
+    Mic,
+    /// System playback loopback channel.
+    System,
 }
 
 impl AudioSource {
     /// Returns the concise English display label for this audio source.
     pub const fn display_label(self) -> &'static str {
         match self {
-            Self::Me => "Me",
-            Self::Remote => "Remote",
+            Self::Mic => "Mic",
+            Self::System => "System",
+        }
+    }
+
+    /// Returns the undiarized fallback [`SpeakerLabel`] corresponding to this audio source.
+    pub const fn default_speaker(self) -> SpeakerLabel {
+        match self {
+            Self::Mic => SpeakerLabel::Mic,
+            Self::System => SpeakerLabel::System,
         }
     }
 }
@@ -55,20 +63,20 @@ impl fmt::Display for AudioSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpeakerLabel {
-    /// Local user speaking on the microphone channel.
-    Me,
-    /// Undiarized remote playback speaker.
-    Remote,
-    /// Session-local diarized remote speaker (`Remote 1`, `Remote 2`, ...).
-    RemoteSpeaker(u8),
+    /// Undiarized microphone channel speaker.
+    Mic,
+    /// Undiarized system playback channel speaker.
+    System,
+    /// Session-local diarized speaker (`Speaker 1`, `Speaker 2`, ...).
+    Speaker(u8),
 }
 
 impl fmt::Display for SpeakerLabel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Me => f.write_str("Me"),
-            Self::Remote => f.write_str("Remote"),
-            Self::RemoteSpeaker(id) => write!(f, "Remote {id}"),
+            Self::Mic => f.write_str("Mic"),
+            Self::System => f.write_str("System"),
+            Self::Speaker(id) => write!(f, "Speaker {id}"),
         }
     }
 }
@@ -277,7 +285,7 @@ pub trait VoiceActivityDetector: Send {
     /// speech probability in `0.0..=1.0`.
     fn speech_probability(&mut self, samples_16k: &[f32]) -> Result<f32, PortError>;
 
-    /// Processes 16 kHz mono PCM samples for a specific [`AudioSource`] (`Me` or `Remote`),
+    /// Processes 16 kHz mono PCM samples for a specific [`AudioSource`] (`Mic` or `System`),
     /// allowing stateful recurrent VADs (such as Silero VAD) to maintain independent per-source
     /// hidden states without cross-channel interference.
     fn speech_probability_for(
@@ -294,29 +302,29 @@ pub trait VoiceActivityDetector: Send {
     fn reset(&mut self);
 }
 
-/// Combines two independent [`VoiceActivityDetector`] instances so `Me` and `Remote` channels
+/// Combines two independent [`VoiceActivityDetector`] instances so `Mic` and `System` channels
 /// never share recurrent hidden state.
 #[derive(Debug)]
 pub struct DualChannelVad<V> {
-    me: V,
-    remote: V,
+    mic: V,
+    system: V,
 }
 
 impl<V> DualChannelVad<V> {
-    /// Wraps dedicated `me` and `remote` VAD instances into one [`VoiceActivityDetector`].
-    pub const fn new(me: V, remote: V) -> Self {
-        Self { me, remote }
+    /// Wraps dedicated `mic` and `system` VAD instances into one [`VoiceActivityDetector`].
+    pub const fn new(mic: V, system: V) -> Self {
+        Self { mic, system }
     }
 
-    /// Consumes the wrapper and returns `(me, remote)`.
+    /// Consumes the wrapper and returns `(mic, system)`.
     pub fn into_inner(self) -> (V, V) {
-        (self.me, self.remote)
+        (self.mic, self.system)
     }
 }
 
 impl<V: VoiceActivityDetector> VoiceActivityDetector for DualChannelVad<V> {
     fn speech_probability(&mut self, samples_16k: &[f32]) -> Result<f32, PortError> {
-        self.me.speech_probability(samples_16k)
+        self.mic.speech_probability(samples_16k)
     }
 
     fn speech_probability_for(
@@ -325,14 +333,14 @@ impl<V: VoiceActivityDetector> VoiceActivityDetector for DualChannelVad<V> {
         samples_16k: &[f32],
     ) -> Result<f32, PortError> {
         match source {
-            AudioSource::Me => self.me.speech_probability(samples_16k),
-            AudioSource::Remote => self.remote.speech_probability(samples_16k),
+            AudioSource::Mic => self.mic.speech_probability(samples_16k),
+            AudioSource::System => self.system.speech_probability(samples_16k),
         }
     }
 
     fn reset(&mut self) {
-        self.me.reset();
-        self.remote.reset();
+        self.mic.reset();
+        self.system.reset();
     }
 }
 
@@ -459,14 +467,102 @@ mod tests {
     use super::*;
 
     #[test]
-    fn speaker_and_source_display_labels_match_design() {
-        assert_eq!(AudioSource::Me.to_string(), "Me");
-        assert_eq!(AudioSource::Remote.to_string(), "Remote");
-        assert_eq!(SpeakerLabel::Me.to_string(), "Me");
-        assert_eq!(SpeakerLabel::Remote.to_string(), "Remote");
-        assert_eq!(SpeakerLabel::RemoteSpeaker(1).to_string(), "Remote 1");
-        assert_eq!(SpeakerLabel::RemoteSpeaker(2).to_string(), "Remote 2");
+    fn speaker_and_source_display_labels_and_serde_match_design() {
+        assert_eq!(AudioSource::Mic.display_label(), "Mic");
+        assert_eq!(AudioSource::System.display_label(), "System");
+        assert_eq!(AudioSource::Mic.default_speaker(), SpeakerLabel::Mic);
+        assert_eq!(AudioSource::System.default_speaker(), SpeakerLabel::System);
+        assert_eq!(AudioSource::Mic.to_string(), "Mic");
+        assert_eq!(AudioSource::System.to_string(), "System");
+        assert_eq!(SpeakerLabel::Mic.to_string(), "Mic");
+        assert_eq!(SpeakerLabel::System.to_string(), "System");
+        assert_eq!(SpeakerLabel::Speaker(1).to_string(), "Speaker 1");
+        assert_eq!(SpeakerLabel::Speaker(2).to_string(), "Speaker 2");
         assert_eq!(TrayState::Monitoring.to_string(), "Monitoring");
+
+        assert_eq!(
+            serde_json::to_string(&AudioSource::Mic).expect("serialize Mic"),
+            "\"mic\""
+        );
+        assert_eq!(
+            serde_json::to_string(&AudioSource::System).expect("serialize System"),
+            "\"system\""
+        );
+        assert_eq!(
+            serde_json::from_str::<AudioSource>("\"mic\"").expect("deserialize mic"),
+            AudioSource::Mic
+        );
+        assert_eq!(
+            serde_json::from_str::<AudioSource>("\"system\"").expect("deserialize system"),
+            AudioSource::System
+        );
+
+        assert_eq!(
+            serde_json::to_string(&SpeakerLabel::Mic).expect("serialize SpeakerLabel::Mic"),
+            "\"mic\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SpeakerLabel::System).expect("serialize SpeakerLabel::System"),
+            "\"system\""
+        );
+        assert_eq!(
+            serde_json::to_string(&SpeakerLabel::Speaker(3))
+                .expect("serialize SpeakerLabel::Speaker(3)"),
+            "{\"speaker\":3}"
+        );
+        assert_eq!(
+            serde_json::from_str::<SpeakerLabel>("\"mic\"").expect("deserialize mic"),
+            SpeakerLabel::Mic
+        );
+        assert_eq!(
+            serde_json::from_str::<SpeakerLabel>("\"system\"").expect("deserialize system"),
+            SpeakerLabel::System
+        );
+        assert_eq!(
+            serde_json::from_str::<SpeakerLabel>("{\"speaker\":3}").expect("deserialize speaker 3"),
+            SpeakerLabel::Speaker(3)
+        );
+    }
+
+    #[test]
+    fn dual_channel_vad_routes_mic_and_system_independently() {
+        let mut mic_vad = MockVoiceActivityDetector::new();
+        mic_vad
+            .expect_speech_probability()
+            .times(2)
+            .returning(|_| Ok(0.85));
+        mic_vad.expect_reset().times(1).return_const(());
+
+        let mut system_vad = MockVoiceActivityDetector::new();
+        system_vad
+            .expect_speech_probability()
+            .times(1)
+            .returning(|_| Ok(0.15));
+        system_vad.expect_reset().times(1).return_const(());
+
+        let mut dual = DualChannelVad::new(mic_vad, system_vad);
+        let samples = [0.0_f32; 512];
+        assert!(
+            (dual.speech_probability(&samples).expect("default mic") - 0.85).abs() < f32::EPSILON
+        );
+        assert!(
+            (dual
+                .speech_probability_for(AudioSource::Mic, &samples)
+                .expect("mic")
+                - 0.85)
+                .abs()
+                < f32::EPSILON
+        );
+        assert!(
+            (dual
+                .speech_probability_for(AudioSource::System, &samples)
+                .expect("system")
+                - 0.15)
+                .abs()
+                < f32::EPSILON
+        );
+        dual.reset();
+        let (_mic, _sys) = dual.into_inner();
     }
 
     #[test]
@@ -474,7 +570,7 @@ mod tests {
         let mut mock_renderer = MockSubtitleRenderer::new();
         mock_renderer
             .expect_render_text()
-            .with(eq("[20:31] Me: Hello\n[20:31] Remote 2 [Overlap]: Hi"))
+            .with(eq("[20:31] Mic: Hello\n[20:31] Speaker 2 [Overlap]: Hi"))
             .times(1)
             .returning(|_| Ok(()));
         mock_renderer
@@ -490,14 +586,14 @@ mod tests {
             lines: vec![
                 SubtitleLine {
                     timestamp_hhmm: "20:31".to_owned(),
-                    speaker: SpeakerLabel::Me,
+                    speaker: SpeakerLabel::Mic,
                     text: "Hello".to_owned(),
                     is_final: true,
                     overlap: false,
                 },
                 SubtitleLine {
                     timestamp_hhmm: "20:31".to_owned(),
-                    speaker: SpeakerLabel::RemoteSpeaker(2),
+                    speaker: SpeakerLabel::Speaker(2),
                     text: "Hi".to_owned(),
                     is_final: false,
                     overlap: true,

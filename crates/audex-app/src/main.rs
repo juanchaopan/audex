@@ -163,8 +163,8 @@ impl Drop for ThrowawayDir {
 #[derive(Default)]
 struct SmokeInferenceBackend {
     running: bool,
-    emitted_me: bool,
-    emitted_remote: bool,
+    emitted_mic: bool,
+    emitted_system: bool,
 }
 
 impl InferenceBackend for SmokeInferenceBackend {
@@ -180,24 +180,24 @@ impl InferenceBackend for SmokeInferenceBackend {
             ));
         }
         let mut events = Vec::new();
-        if frame.source == AudioSource::Me && !self.emitted_me && frame.rms_dbfs > -40.0 {
-            self.emitted_me = true;
+        if frame.source == AudioSource::Mic && !self.emitted_mic && frame.rms_dbfs > -40.0 {
+            self.emitted_mic = true;
             events.push(UtteranceEvent {
-                source: AudioSource::Me,
-                speaker: SpeakerLabel::Me,
+                source: AudioSource::Mic,
+                speaker: SpeakerLabel::Speaker(1),
                 text: "Confirming Audex Q4 architecture checklist.".to_owned(),
                 is_final: true,
                 overlap: false,
                 timestamp_ms: frame.timestamp_ms,
             });
-        } else if frame.source == AudioSource::Remote
-            && !self.emitted_remote
+        } else if frame.source == AudioSource::System
+            && !self.emitted_system
             && frame.rms_dbfs > -40.0
         {
-            self.emitted_remote = true;
+            self.emitted_system = true;
             events.push(UtteranceEvent {
-                source: AudioSource::Remote,
-                speaker: SpeakerLabel::RemoteSpeaker(1),
+                source: AudioSource::System,
+                speaker: SpeakerLabel::Speaker(2),
                 text: "DirectML idle VRAM check verified.".to_owned(),
                 is_final: true,
                 overlap: false,
@@ -286,10 +286,10 @@ fn run_smoke(config_dir: &Path) -> Result<()> {
     };
 
     let capture = DualStubAudioCapture::with_defaults();
-    capture.push_silence(AudioSource::Me, 2, 0);
-    capture.push_silence(AudioSource::Remote, 2, 64);
-    capture.push_tone(AudioSource::Me, 440.0, 0.45, 2, 128);
-    capture.push_tone(AudioSource::Remote, 520.0, 0.45, 2, 192);
+    capture.push_silence(AudioSource::Mic, 2, 0);
+    capture.push_silence(AudioSource::System, 2, 64);
+    capture.push_tone(AudioSource::Mic, 440.0, 0.45, 2, 128);
+    capture.push_tone(AudioSource::System, 520.0, 0.45, 2, 192);
 
     let vad = EnergyVad::default();
     let backend = SmokeInferenceBackend::default();
@@ -354,10 +354,10 @@ fn run_smoke(config_dir: &Path) -> Result<()> {
     let transcript_body =
         fs::read_to_string(&transcript_path).context("failed to read smoke transcript output")?;
     if transcript_body.trim().is_empty()
-        || !transcript_body.contains("Me:")
-        || !transcript_body.contains("Remote 1:")
+        || !transcript_body.contains("Speaker 1:")
+        || !transcript_body.contains("Speaker 2:")
     {
-        bail!("smoke transcript output missing expected speaker lines");
+        bail!("smoke transcript output missing expected neutral speaker lines");
     }
 
     if contains_raw_audio_files(scratch.path())? || contains_raw_audio_files(config_dir)? {

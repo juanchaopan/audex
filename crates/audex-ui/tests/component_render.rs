@@ -53,28 +53,28 @@ fn active_sample_snapshot(font_size_pt: u16) -> SubtitleSnapshot {
         lines: vec![
             SubtitleLine {
                 timestamp_hhmm: "14:32".to_owned(),
-                speaker: SpeakerLabel::Me,
+                speaker: SpeakerLabel::Speaker(1),
                 text: "Let's confirm the Q4 release checklist before we wrap up.".to_owned(),
                 is_final: true,
                 overlap: false,
             },
             SubtitleLine {
                 timestamp_hhmm: "14:32".to_owned(),
-                speaker: SpeakerLabel::RemoteSpeaker(1),
+                speaker: SpeakerLabel::Speaker(2),
                 text: "下周三发布前完成压力测试，DirectML 显存已稳定在 0 MB 空闲。".to_owned(),
                 is_final: true,
                 overlap: false,
             },
             SubtitleLine {
                 timestamp_hhmm: "14:32".to_owned(),
-                speaker: SpeakerLabel::RemoteSpeaker(2),
+                speaker: SpeakerLabel::Speaker(3),
                 text: "I will verify the Windows installer upgrade path tonight.".to_owned(),
                 is_final: true,
                 overlap: true,
             },
             SubtitleLine {
                 timestamp_hhmm: "14:32".to_owned(),
-                speaker: SpeakerLabel::Me,
+                speaker: SpeakerLabel::Speaker(1),
                 text: "Great, then I'll tag the release candidate right after...".to_owned(),
                 is_final: false,
                 overlap: false,
@@ -302,7 +302,7 @@ fn subtitle_overlay_12pt_compact_fitted_and_overflow_keep_bottom_streaming_dot_v
         font_size_pt: 12,
         lines: vec![SubtitleLine {
             timestamp_hhmm: "14:32".to_owned(),
-            speaker: SpeakerLabel::Me,
+            speaker: SpeakerLabel::Mic,
             text: "Quick check on the release build.".to_owned(),
             is_final: true,
             overlap: false,
@@ -339,28 +339,28 @@ fn subtitle_overlay_12pt_compact_fitted_and_overflow_keep_bottom_streaming_dot_v
         lines: vec![
             SubtitleLine {
                 timestamp_hhmm: "14:30".to_owned(),
-                speaker: SpeakerLabel::Me,
+                speaker: SpeakerLabel::Speaker(1),
                 text: "First long utterance wraps across multiple lines inside the compact 420 DIP overlay card to consume vertical space.".to_owned(),
                 is_final: true,
                 overlap: false,
             },
             SubtitleLine {
                 timestamp_hhmm: "14:31".to_owned(),
-                speaker: SpeakerLabel::RemoteSpeaker(1),
+                speaker: SpeakerLabel::Speaker(2),
                 text: "Second long utterance wraps across additional lines so the four utterances exceed the 132 DIP ceiling cleanly.".to_owned(),
                 is_final: true,
                 overlap: false,
             },
             SubtitleLine {
                 timestamp_hhmm: "14:32".to_owned(),
-                speaker: SpeakerLabel::RemoteSpeaker(2),
+                speaker: SpeakerLabel::Speaker(3),
                 text: "Third utterance confirms installer verification before the active streaming partial arrives.".to_owned(),
                 is_final: true,
                 overlap: true,
             },
             SubtitleLine {
                 timestamp_hhmm: "14:33".to_owned(),
-                speaker: SpeakerLabel::Me,
+                speaker: SpeakerLabel::Speaker(1),
                 text: "Newest streaming partial stays cleanly visible at the bottom with its cyan indicator dot.".to_owned(),
                 is_final: false,
                 overlap: false,
@@ -398,6 +398,108 @@ fn subtitle_overlay_12pt_compact_fitted_and_overflow_keep_bottom_streaming_dot_v
     assert!(
         min_cyan_y >= ov_h / 2 && max_cyan_y < ov_h - 6,
         "cyan streaming dot must sit cleanly in the bottom band inside padding (y={min_cyan_y}..={max_cyan_y}, h={ov_h})"
+    );
+}
+
+#[test]
+fn subtitle_overlay_12pt_dual_simultaneous_partials_render_both_streaming_dots() {
+    let snapshot = SubtitleSnapshot {
+        visible: true,
+        font_size_pt: 12,
+        lines: vec![
+            SubtitleLine {
+                timestamp_hhmm: "14:32".to_owned(),
+                speaker: SpeakerLabel::Speaker(1),
+                text: "AEC3 and dual-channel capture are active.".to_owned(),
+                is_final: true,
+                overlap: false,
+            },
+            SubtitleLine {
+                timestamp_hhmm: "14:32".to_owned(),
+                speaker: SpeakerLabel::Speaker(2),
+                text: "Confirmed, starting live overlap check.".to_owned(),
+                is_final: true,
+                overlap: false,
+            },
+            SubtitleLine {
+                timestamp_hhmm: "14:32".to_owned(),
+                speaker: SpeakerLabel::Speaker(1),
+                text: "Mic partial streaming live...".to_owned(),
+                is_final: false,
+                overlap: false,
+            },
+            SubtitleLine {
+                timestamp_hhmm: "14:32".to_owned(),
+                speaker: SpeakerLabel::Speaker(2),
+                text: "System partial streaming live...".to_owned(),
+                is_final: false,
+                overlap: false,
+            },
+        ],
+    };
+
+    let fitted_png = render_subtitle_snapshot_fitted_png(&snapshot, 96.0)
+        .expect("render 12pt dual simultaneous partials");
+    let (width, height, rgba) = decode_png_rgba(&fitted_png).expect("decode dual partials PNG");
+    assert_eq!(width, OVERLAY_12PT_WIDTH);
+    assert!(
+        height > 0 && height <= OVERLAY_12PT_HEIGHT,
+        "dual-partial 12pt card must fit within 420x132 ceiling, got {width}x{height}"
+    );
+
+    let mut cyan_ys = Vec::new();
+    let mut blue_pill_count = 0_usize;
+    let mut amber_pill_count = 0_usize;
+    for y in 0..height {
+        for x in 0..width {
+            let off = ((y * width + x) * 4) as usize;
+            let [red, green, blue, alpha] =
+                [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]];
+            if alpha >= 200
+                && blue >= 190
+                && green >= 140
+                && red <= 100
+                && blue > green
+                && green > red
+            {
+                cyan_ys.push(y);
+            }
+            if alpha >= 200 && red <= 55 && (55..=105).contains(&green) && blue >= 185 {
+                blue_pill_count += 1;
+            }
+            if alpha >= 200 && red >= 150 && (60..=110).contains(&green) && blue <= 35 {
+                amber_pill_count += 1;
+            }
+        }
+    }
+
+    assert!(
+        blue_pill_count >= 40 && amber_pill_count >= 40,
+        "expected both Speaker 1 (blue) and Speaker 2 (amber) pills, got blue={blue_pill_count}, amber={amber_pill_count}"
+    );
+
+    cyan_ys.sort_unstable();
+    cyan_ys.dedup();
+    let mut clusters: Vec<(u32, u32)> = Vec::new();
+    for y in cyan_ys {
+        if let Some(last) = clusters.last_mut()
+            && y <= last.1 + 2
+        {
+            last.1 = y;
+        } else {
+            clusters.push((y, y));
+        }
+    }
+    assert_eq!(
+        clusters.len(),
+        2,
+        "expected 2 distinct vertical cyan streaming-dot clusters for simultaneous Speaker 1 + Speaker 2 partials, got {clusters:?}"
+    );
+    assert!(
+        clusters[0].0 >= height / 3
+            && clusters[1].0 > clusters[0].1 + 6
+            && clusters[1].1 < height - 6,
+        "both cyan streaming dots must sit cleanly in the lower bands inside padding (h={height}): {clusters:?}"
     );
 }
 

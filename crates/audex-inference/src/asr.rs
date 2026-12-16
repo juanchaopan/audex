@@ -5,21 +5,21 @@
 //! - Whisper Base INT8 & FP32 (`whisper-base-int8`, `whisper-base-fp32-gpu`)
 //! - Parakeet-TDT 0.6B v3 (`parakeet-tdt-0.6b-v3-int8`)
 //!
-//! Maintains strictly independent per-source (`Me` vs `Remote`) streaming/chunked state
-//! and routes `Remote` utterances through [`RemoteDiarizer`] when enabled.
+//! Maintains strictly independent per-source (`Mic` vs `System`) streaming/chunked state
+//! and routes both `Mic` and `System` utterances through [`SpeakerDiarizer`] when enabled.
 
 use std::borrow::Cow;
 use std::fs;
 use std::path::Path;
 
 use audex_core::catalog::{ExecutionProvider, ModelKind, find_profile};
-use audex_core::ports::{AudioSource, SpeakerLabel};
+use audex_core::ports::AudioSource;
 use ort::session::{Session, SessionInputValue};
 use ort::value::{Outlet, TensorElementType, TensorRef, ValueType};
 use serde_json::Value;
 use tracing::debug;
 
-use crate::diarization::RemoteDiarizer;
+use crate::diarization::SpeakerDiarizer;
 use crate::features::{
     FbankConfig, TextTokenizer, WindowKind, apply_cmvn_flat, argmax_f32, extract_kaldi_fbank_flat,
     extract_whisper_log_mel,
@@ -370,7 +370,6 @@ struct ZipformerStreamState {
     hyp_tokens: Vec<i64>,
     context_size: usize,
     blank_id: i64,
-    last_emitted_text: String,
     fbank_tail: Vec<f32>,
     feature_queue: Vec<f32>,
 }
@@ -386,7 +385,6 @@ impl ZipformerStreamState {
             hyp_tokens: Vec::new(),
             context_size: model.context_size,
             blank_id: 0,
-            last_emitted_text: String::new(),
             fbank_tail: Vec::new(),
             feature_queue: Vec::new(),
         }
@@ -397,7 +395,6 @@ impl ZipformerStreamState {
         self.encoder_states
             .extend(model.state_specs.iter().map(|s| s.initial.clone()));
         self.hyp_tokens.clear();
-        self.last_emitted_text.clear();
         self.fbank_tail.clear();
         self.feature_queue.clear();
     }
@@ -1628,6 +1625,12 @@ enum AsrModel {
     Moonshine(Box<Seq2SeqModel>),
     Whisper(Box<Seq2SeqModel>),
     Parakeet(Box<ParakeetTdtModel>),
+    #[cfg(test)]
+    TestStub {
+        streaming: bool,
+        empty_streaming: bool,
+        chunked_decode_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    },
 }
 
 impl AsrModel {
@@ -1637,6 +1640,8 @@ impl AsrModel {
             Self::SenseVoice(m) => m.active_ep,
             Self::Moonshine(m) | Self::Whisper(m) => m.active_ep,
             Self::Parakeet(m) => m.active_ep,
+            #[cfg(test)]
+            Self::TestStub { .. } => ExecutionProvider::Cpu,
         }
     }
 
@@ -1646,11 +1651,81 @@ impl AsrModel {
             Self::SenseVoice(m) => m.fallback_reason.as_deref(),
             Self::Moonshine(m) | Self::Whisper(m) => m.fallback_reason.as_deref(),
             Self::Parakeet(m) => m.fallback_reason.as_deref(),
+            #[cfg(test)]
+            Self::TestStub { .. } => None,
         }
     }
 
     const fn is_streaming(&self) -> bool {
-        matches!(self, Self::Zipformer(_))
+        match self {
+            Self::Zipformer(_) => true,
+            #[cfg(test)]
+            Self::TestStub { streaming, .. } => *streaming,
+            _ => false,
+        }
+    }
+
+    fn decode_streaming_chunk(
+        &mut self,
+        zipformer_state: &mut Option<ZipformerStreamState>,
+        samples_16k: &[f32],
+    ) -> Result<Option<String>, InferenceError> {
+        match self {
+            Self::Zipformer(z) => {
+                let Some(z_state) = zipformer_state.as_mut() else {
+                    return Ok(None);
+                };
+                Ok(Some(z.decode_chunk(z_state, samples_16k)?))
+            }
+            #[cfg(test)]
+            Self::TestStub {
+                streaming: true,
+                empty_streaming,
+                ..
+            } => {
+                if *empty_streaming {
+                    return Ok(Some(String::new()));
+                }
+                let text = if samples_16k.iter().copied().sum::<f32>() >= 0.0 {
+                    "streaming positive"
+                } else {
+                    "streaming negative"
+                };
+                Ok(Some(text.to_owned()))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn finalize_streaming(
+        &mut self,
+        zipformer_state: &mut Option<ZipformerStreamState>,
+        tail_samples: &[f32],
+        fallback_partial: String,
+    ) -> Result<String, InferenceError> {
+        match self {
+            Self::Zipformer(z) => {
+                let Some(z_state) = zipformer_state.as_mut() else {
+                    return Ok(fallback_partial);
+                };
+                z.finalize_stream(z_state, tail_samples)
+            }
+            #[cfg(test)]
+            Self::TestStub {
+                streaming: true,
+                empty_streaming,
+                ..
+            } => {
+                if *empty_streaming {
+                    Ok(String::new())
+                } else if fallback_partial.is_empty() {
+                    Ok("streaming final".to_owned())
+                } else {
+                    Ok(fallback_partial)
+                }
+            }
+            _ => Ok(fallback_partial),
+        }
     }
 
     fn transcribe_chunked(&mut self, audio_16k: &[f32]) -> Result<String, InferenceError> {
@@ -1659,11 +1734,24 @@ impl AsrModel {
             Self::SenseVoice(m) => m.transcribe(audio_16k),
             Self::Moonshine(m) | Self::Whisper(m) => m.transcribe(audio_16k),
             Self::Parakeet(m) => m.transcribe(audio_16k),
+            #[cfg(test)]
+            Self::TestStub {
+                chunked_decode_calls,
+                ..
+            } => {
+                chunked_decode_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let text = if audio_16k.iter().copied().sum::<f32>() >= 0.0 {
+                    "chunked positive"
+                } else {
+                    "chunked negative"
+                };
+                Ok(text.to_owned())
+            }
         }
     }
 }
 
-/// Independent per-source (`Me` or `Remote`) buffering and streaming state.
+/// Independent per-source (`Mic` or `System`) buffering and streaming state.
 struct SourceChannelState {
     source: AudioSource,
     buffer: Vec<f32>,
@@ -1697,13 +1785,6 @@ impl SourceChannelState {
         }
     }
 
-    fn default_speaker(&self) -> SpeakerLabel {
-        match self.source {
-            AudioSource::Me => SpeakerLabel::Me,
-            AudioSource::Remote => SpeakerLabel::Remote,
-        }
-    }
-
     fn reset_utterance(&mut self, model: &AsrModel) {
         self.buffer.clear();
         self.pending_stream.clear();
@@ -1719,14 +1800,15 @@ impl SourceChannelState {
     }
 }
 
-/// Multi-profile ONNX Runtime ASR engine handling dual-source (`Me` and `Remote`) audio streams,
-/// optional remote diarization (`Remote 1`, `Remote 2`), and overlap-gated `Conv-TasNet`.
+/// Multi-profile ONNX Runtime ASR engine handling dual-source (`Mic` and `System`) audio streams,
+/// optional dual-channel speaker diarization (`Speaker 1`, `Speaker 2`, ...), and overlap-gated
+/// `Conv-TasNet`.
 pub struct ProfileAsrEngine {
     profile_id: String,
     model: AsrModel,
-    diarizer: RemoteDiarizer,
-    me_channel: SourceChannelState,
-    remote_channel: SourceChannelState,
+    diarizer: SpeakerDiarizer,
+    mic_channel: SourceChannelState,
+    system_channel: SourceChannelState,
     fallback_reason: Option<String>,
 }
 
@@ -1736,7 +1818,7 @@ impl ProfileAsrEngine {
         profile_id: &str,
         model_dir: &Path,
         requested_ep: ExecutionProvider,
-        diarizer: RemoteDiarizer,
+        diarizer: SpeakerDiarizer,
     ) -> Result<Self, InferenceError> {
         let Some(spec) = find_profile(profile_id) else {
             return Err(InferenceError::UnknownProfile {
@@ -1789,11 +1871,11 @@ impl ProfileAsrEngine {
             }
         };
 
-        let me_zip = match &model {
+        let mic_zip = match &model {
             AsrModel::Zipformer(z) => Some(z.new_stream_state()),
             _ => None,
         };
-        let remote_zip = match &model {
+        let system_zip = match &model {
             AsrModel::Zipformer(z) => Some(z.new_stream_state()),
             _ => None,
         };
@@ -1819,8 +1901,8 @@ impl ProfileAsrEngine {
             profile_id: profile_id.to_owned(),
             model,
             diarizer,
-            me_channel: SourceChannelState::new(AudioSource::Me, me_zip),
-            remote_channel: SourceChannelState::new(AudioSource::Remote, remote_zip),
+            mic_channel: SourceChannelState::new(AudioSource::Mic, mic_zip),
+            system_channel: SourceChannelState::new(AudioSource::System, system_zip),
             fallback_reason,
         })
     }
@@ -1835,7 +1917,7 @@ impl ProfileAsrEngine {
         self.model.active_ep()
     }
 
-    /// Returns `true` when remote multi-speaker diarization is active.
+    /// Returns `true` when dual-channel multi-speaker diarization is active.
     pub fn diarization_active(&self) -> bool {
         self.diarizer.is_diarization_active()
     }
@@ -1850,9 +1932,8 @@ impl ProfileAsrEngine {
         self.fallback_reason.as_deref()
     }
 
-    fn needs_audio_buffer(&self, source: AudioSource) -> bool {
-        !self.model.is_streaming()
-            || (source == AudioSource::Remote && self.diarizer.is_diarization_active())
+    fn needs_audio_buffer(&self) -> bool {
+        !self.model.is_streaming() || self.diarizer.is_diarization_active()
     }
 
     /// Processes a single tagged 16 kHz mono audio chunk and returns any `Partial` or `Final` events.
@@ -1865,12 +1946,12 @@ impl ProfileAsrEngine {
         }
 
         let is_streaming = self.model.is_streaming();
-        let buffer_audio = self.needs_audio_buffer(chunk.source);
+        let buffer_audio = self.needs_audio_buffer();
         let active_speech = compute_rms(&chunk.samples) >= SPEECH_ACTIVITY_RMS_THRESHOLD;
 
         let channel = match chunk.source {
-            AudioSource::Me => &mut self.me_channel,
-            AudioSource::Remote => &mut self.remote_channel,
+            AudioSource::Mic => &mut self.mic_channel,
+            AudioSource::System => &mut self.system_channel,
         };
 
         if active_speech {
@@ -1919,37 +2000,34 @@ impl ProfileAsrEngine {
         let mut events = Vec::new();
         let model = &mut self.model;
         let channel = match chunk.source {
-            AudioSource::Me => &mut self.me_channel,
-            AudioSource::Remote => &mut self.remote_channel,
+            AudioSource::Mic => &mut self.mic_channel,
+            AudioSource::System => &mut self.system_channel,
         };
 
         if is_streaming {
             if channel.pending_stream.len() >= STREAMING_CHUNK_SAMPLES {
                 let to_decode = std::mem::take(&mut channel.pending_stream);
                 let source = channel.source;
-                let default_speaker = channel.default_speaker();
+                let default_speaker = source.default_speaker();
                 let ts = channel.utterance_start_ms.unwrap_or(chunk.timestamp_ms);
 
-                if let (AsrModel::Zipformer(z), Some(z_state)) = (model, channel.zipformer.as_mut())
-                {
-                    match z.decode_chunk(z_state, &to_decode) {
-                        Ok(text) => {
-                            if !text.is_empty() && text != z_state.last_emitted_text {
-                                z_state.last_emitted_text.clone_from(&text);
-                                channel.last_partial_text.clone_from(&text);
-                                events.push(WorkerResponse::Partial {
-                                    source,
-                                    speaker_label: default_speaker,
-                                    text,
-                                    timestamp_ms: ts,
-                                    overlap: false,
-                                });
-                            }
+                match model.decode_streaming_chunk(&mut channel.zipformer, &to_decode) {
+                    Ok(Some(text)) => {
+                        if !text.is_empty() && text != channel.last_partial_text {
+                            channel.last_partial_text.clone_from(&text);
+                            events.push(WorkerResponse::Partial {
+                                source,
+                                speaker_label: default_speaker,
+                                text,
+                                timestamp_ms: ts,
+                                overlap: false,
+                            });
                         }
-                        Err(err) => {
-                            channel.reset_utterance(&self.model);
-                            return Err(err);
-                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        channel.reset_utterance(&self.model);
+                        return Err(err);
                     }
                 }
             }
@@ -1958,7 +2036,7 @@ impl ProfileAsrEngine {
         {
             channel.samples_since_partial = 0;
             let source = channel.source;
-            let speaker = channel.default_speaker();
+            let speaker = source.default_speaker();
             let ts = channel.utterance_start_ms.unwrap_or(chunk.timestamp_ms);
             match model.transcribe_chunked(&channel.buffer) {
                 Ok(text) => {
@@ -1985,18 +2063,18 @@ impl ProfileAsrEngine {
         Ok(events)
     }
 
-    /// Flushes any buffered partial utterances on BOTH `Me` and `Remote` channels and resets
+    /// Flushes any buffered partial utterances on BOTH `Mic` and `System` channels and resets
     /// session diarization state unconditionally, returning the first error only after both finish.
     pub fn flush_session(&mut self) -> Result<Vec<WorkerResponse>, InferenceError> {
         let mut events = Vec::new();
         let mut first_err: Option<InferenceError> = None;
 
-        match self.finalize_source(AudioSource::Me) {
-            Ok(mut me_events) => events.append(&mut me_events),
+        match self.finalize_source(AudioSource::Mic) {
+            Ok(mut mic_events) => events.append(&mut mic_events),
             Err(err) => first_err = Some(err),
         }
-        match self.finalize_source(AudioSource::Remote) {
-            Ok(mut remote_events) => events.append(&mut remote_events),
+        match self.finalize_source(AudioSource::System) {
+            Ok(mut system_events) => events.append(&mut system_events),
             Err(err) => {
                 if first_err.is_none() {
                     first_err = Some(err);
@@ -2020,21 +2098,20 @@ impl ProfileAsrEngine {
         let (audio, start_sample, timestamp_ms, streaming_text) = {
             let model = &mut self.model;
             let ch = match source {
-                AudioSource::Me => &mut self.me_channel,
-                AudioSource::Remote => &mut self.remote_channel,
+                AudioSource::Mic => &mut self.mic_channel,
+                AudioSource::System => &mut self.system_channel,
             };
             if !ch.has_speech || ch.utterance_samples == 0 {
                 ch.reset_utterance(model);
                 return Ok(Vec::new());
             }
 
-            let mut final_stream_text = std::mem::take(&mut ch.last_partial_text);
+            let mut final_stream_text = String::new();
             let mut stream_err: Option<InferenceError> = None;
-            if is_streaming
-                && let (AsrModel::Zipformer(z), Some(z_state)) = (model, ch.zipformer.as_mut())
-            {
+            if is_streaming {
+                let fallback_partial = std::mem::take(&mut ch.last_partial_text);
                 let rem = std::mem::take(&mut ch.pending_stream);
-                match z.finalize_stream(z_state, &rem) {
+                match model.finalize_streaming(&mut ch.zipformer, &rem, fallback_partial) {
                     Ok(text) => final_stream_text = text,
                     Err(err) => stream_err = Some(err),
                 }
@@ -2051,11 +2128,17 @@ impl ProfileAsrEngine {
             (audio, start_sample, timestamp_ms, final_stream_text)
         };
 
-        if source == AudioSource::Remote && self.diarizer.is_diarization_active() {
-            let segments = self.diarizer.process_window(start_sample, &audio)?;
+        if is_streaming && streaming_text.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+
+        if self.diarizer.is_diarization_active() {
+            let segments = self.diarizer.process_window(source, start_sample, &audio)?;
+            let reuse_streaming_text =
+                is_streaming && segments.len() == 1 && !streaming_text.is_empty();
             let mut out = Vec::with_capacity(segments.len());
             for seg in segments {
-                let text = if is_streaming && !seg.overlap && !streaming_text.is_empty() {
+                let text = if reuse_streaming_text {
                     streaming_text.clone()
                 } else if seg.audio.len() >= MIN_UTTERANCE_SAMPLES {
                     self.model.transcribe_chunked(&seg.audio)?
@@ -2064,7 +2147,7 @@ impl ProfileAsrEngine {
                 };
                 if !text.is_empty() {
                     out.push(WorkerResponse::Final {
-                        source: AudioSource::Remote,
+                        source,
                         speaker_label: seg.speaker,
                         text,
                         timestamp_ms,
@@ -2087,10 +2170,7 @@ impl ProfileAsrEngine {
             return Ok(Vec::new());
         }
 
-        let speaker_label = match source {
-            AudioSource::Me => SpeakerLabel::Me,
-            AudioSource::Remote => SpeakerLabel::Remote,
-        };
+        let speaker_label = source.default_speaker();
         Ok(vec![WorkerResponse::Final {
             source,
             speaker_label,
@@ -2255,7 +2335,7 @@ mod tests {
             "nonexistent-profile",
             Path::new("C:/nonexistent"),
             ExecutionProvider::Auto,
-            RemoteDiarizer::disabled(),
+            SpeakerDiarizer::disabled(),
         )
         .err()
         .expect("unknown profile must fail");
@@ -2265,7 +2345,7 @@ mod tests {
             "silero-vad-v6.3",
             Path::new("C:/nonexistent"),
             ExecutionProvider::Auto,
-            RemoteDiarizer::disabled(),
+            SpeakerDiarizer::disabled(),
         )
         .err()
         .expect("VAD profile is not an ASR profile");
@@ -2288,7 +2368,7 @@ mod tests {
                 profile_id,
                 Path::new("C:/nonexistent_audex_models_dir"),
                 ExecutionProvider::Auto,
-                RemoteDiarizer::disabled(),
+                SpeakerDiarizer::disabled(),
             )
             .err()
             .unwrap_or_else(|| panic!("expected missing file error for {profile_id}"));
@@ -2433,5 +2513,413 @@ mod tests {
         let seq2seq_tok =
             TextTokenizer::from_hf_json_str(&hf_json).expect("parse hf tokenizer json");
         assert_eq!(seq2seq_tok.decode_ids(&[1, 2, 3]), "Hello CUDA DirectML");
+    }
+
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use audex_core::ports::SpeakerLabel;
+
+    use crate::diarization::{
+        OverlapSeparator, OverlapState, SpeakerClusterer, SpeakerEmbedder, SpeakerSegmenter,
+    };
+
+    struct TestSegmenter(OverlapState);
+    impl SpeakerSegmenter for TestSegmenter {
+        fn detect_overlap(&mut self, _audio_16k: &[f32]) -> Result<OverlapState, InferenceError> {
+            Ok(self.0)
+        }
+    }
+
+    struct TestFourVoiceEmbedder;
+    impl SpeakerEmbedder for TestFourVoiceEmbedder {
+        #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+        fn extract_embedding(&mut self, audio_16k: &[f32]) -> Result<Vec<f32>, InferenceError> {
+            let mut active_sum = 0.0_f64;
+            let mut active_count = 0_usize;
+            for &sample in audio_16k {
+                if sample.abs() > 1e-4 {
+                    active_sum += f64::from(sample);
+                    active_count += 1;
+                }
+            }
+            let mean = if active_count > 0 {
+                (active_sum / active_count as f64) as f32
+            } else {
+                0.0
+            };
+            if mean > 0.3 {
+                Ok(vec![1.0, 0.0, 0.0, 0.0])
+            } else if mean > 0.0 {
+                Ok(vec![0.0, 1.0, 0.0, 0.0])
+            } else if mean > -0.3 {
+                Ok(vec![0.0, 0.0, 1.0, 0.0])
+            } else {
+                Ok(vec![0.0, 0.0, 0.0, 1.0])
+            }
+        }
+    }
+
+    struct TestTwoSpeakerSeparator;
+    impl OverlapSeparator for TestTwoSpeakerSeparator {
+        fn separate_two_speakers(
+            &mut self,
+            chunk_16k: &[f32],
+        ) -> Result<[Vec<f32>; 2], InferenceError> {
+            Ok([
+                vec![0.45_f32; chunk_16k.len()],
+                vec![-0.45_f32; chunk_16k.len()],
+            ])
+        }
+    }
+
+    fn make_stub_engine(streaming: bool, diarizer: SpeakerDiarizer) -> ProfileAsrEngine {
+        make_stub_engine_with_options(streaming, false, diarizer, Arc::new(AtomicUsize::new(0)))
+    }
+
+    fn make_stub_engine_with_options(
+        streaming: bool,
+        empty_streaming: bool,
+        diarizer: SpeakerDiarizer,
+        chunked_decode_calls: Arc<AtomicUsize>,
+    ) -> ProfileAsrEngine {
+        ProfileAsrEngine {
+            profile_id: if streaming {
+                "streaming-bilingual-zh-en".to_owned()
+            } else {
+                "sense-voice-cjk-en".to_owned()
+            },
+            model: AsrModel::TestStub {
+                streaming,
+                empty_streaming,
+                chunked_decode_calls,
+            },
+            diarizer,
+            mic_channel: SourceChannelState::new(AudioSource::Mic, None),
+            system_channel: SourceChannelState::new(AudioSource::System, None),
+            fallback_reason: None,
+        }
+    }
+
+    fn constant_chunk(
+        source: AudioSource,
+        timestamp_ms: u64,
+        value: f32,
+        len: usize,
+    ) -> IpcAudioChunk {
+        IpcAudioChunk {
+            source,
+            timestamp_ms,
+            samples: vec![value; len],
+        }
+    }
+
+    #[test]
+    fn asr_engine_routes_both_mic_and_system_through_diarizer_and_resets_on_flush() {
+        for streaming in [true, false] {
+            let diarizer = SpeakerDiarizer::with_components(
+                Some(Box::new(TestSegmenter(OverlapState::SingleSpeaker))),
+                Some(Box::new(TestFourVoiceEmbedder)),
+                None,
+                SpeakerClusterer::default(),
+            );
+            let mut engine = make_stub_engine(streaming, diarizer);
+            assert!(engine.diarization_active());
+            assert!(engine.needs_audio_buffer());
+
+            // Live partial on Mic uses neutral SpeakerLabel::Mic without blocking on diarization.
+            let partial_len = if streaming {
+                STREAMING_CHUNK_SAMPLES
+            } else {
+                CHUNKED_PARTIAL_STRIDE_SAMPLES
+            };
+            let mic_partials = engine
+                .process_audio(&constant_chunk(AudioSource::Mic, 100, 0.5, partial_len))
+                .expect("mic partial");
+            assert_eq!(mic_partials.len(), 1);
+            assert!(matches!(
+                &mic_partials[0],
+                WorkerResponse::Partial {
+                    source: AudioSource::Mic,
+                    speaker_label: SpeakerLabel::Mic,
+                    overlap: false,
+                    ..
+                }
+            ));
+
+            // Silence finalizes first Mic voice -> SpeakerLabel::Speaker(1).
+            let first_mic_final = engine
+                .process_audio(&constant_chunk(
+                    AudioSource::Mic,
+                    500,
+                    0.0,
+                    ENDPOINT_SILENCE_SAMPLES,
+                ))
+                .expect("mic speaker 1 final");
+            assert_eq!(first_mic_final.len(), 1);
+            assert!(matches!(
+                &first_mic_final[0],
+                WorkerResponse::Final {
+                    source: AudioSource::Mic,
+                    speaker_label: SpeakerLabel::Speaker(1),
+                    overlap: false,
+                    ..
+                }
+            ));
+
+            // Second distinct voice on Mic -> SpeakerLabel::Speaker(2).
+            let _ = engine
+                .process_audio(&constant_chunk(AudioSource::Mic, 1_000, 0.15, 3_200))
+                .expect("mic speaker 2 audio");
+            let second_mic_final = engine
+                .process_audio(&constant_chunk(
+                    AudioSource::Mic,
+                    1_500,
+                    0.0,
+                    ENDPOINT_SILENCE_SAMPLES,
+                ))
+                .expect("mic speaker 2 final");
+            assert!(matches!(
+                second_mic_final.as_slice(),
+                [WorkerResponse::Final {
+                    source: AudioSource::Mic,
+                    speaker_label: SpeakerLabel::Speaker(2),
+                    overlap: false,
+                    ..
+                }]
+            ));
+
+            // Distinct voice on System -> SpeakerLabel::Speaker(3) (unified numbering!).
+            let sys_partials = engine
+                .process_audio(&constant_chunk(
+                    AudioSource::System,
+                    2_000,
+                    -0.15,
+                    partial_len,
+                ))
+                .expect("system partial");
+            assert!(matches!(
+                sys_partials.as_slice(),
+                [WorkerResponse::Partial {
+                    source: AudioSource::System,
+                    speaker_label: SpeakerLabel::System,
+                    overlap: false,
+                    ..
+                }]
+            ));
+
+            // Pending Mic voice (same as Speaker 1) + pending System voice (Speaker 3) flushed together.
+            let _ = engine
+                .process_audio(&constant_chunk(AudioSource::Mic, 2_100, 0.5, 3_200))
+                .expect("mic speaker 1 repeat");
+            let flushed = engine.flush_session().expect("flush session");
+            assert_eq!(flushed.len(), 2);
+            assert!(matches!(
+                &flushed[0],
+                WorkerResponse::Final {
+                    source: AudioSource::Mic,
+                    speaker_label: SpeakerLabel::Speaker(1),
+                    overlap: false,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                &flushed[1],
+                WorkerResponse::Final {
+                    source: AudioSource::System,
+                    speaker_label: SpeakerLabel::Speaker(3),
+                    overlap: false,
+                    ..
+                }
+            ));
+
+            // After flush_session(), session centroids are reset so the next voice starts at Speaker 1.
+            let _ = engine
+                .process_audio(&constant_chunk(AudioSource::System, 3_000, -0.5, 3_200))
+                .expect("new session system voice");
+            let next_session_final = engine.flush_session().expect("flush new session");
+            assert!(matches!(
+                next_session_final.as_slice(),
+                [WorkerResponse::Final {
+                    source: AudioSource::System,
+                    speaker_label: SpeakerLabel::Speaker(1),
+                    overlap: false,
+                    ..
+                }]
+            ));
+        }
+    }
+
+    #[test]
+    fn asr_engine_separates_two_speaker_overlap_on_mic_and_system_channels() {
+        for source in [AudioSource::Mic, AudioSource::System] {
+            let diarizer = SpeakerDiarizer::with_components(
+                Some(Box::new(TestSegmenter(OverlapState::TwoSpeakerOverlap))),
+                Some(Box::new(TestFourVoiceEmbedder)),
+                Some(Box::new(TestTwoSpeakerSeparator)),
+                SpeakerClusterer::default(),
+            );
+            let mut engine = make_stub_engine(true, diarizer);
+            assert!(engine.separation_active());
+
+            let _ = engine
+                .process_audio(&constant_chunk(source, 100, 0.2, 4_000))
+                .expect("overlap speech");
+            let finals = engine.flush_session().expect("flush overlap");
+            assert_eq!(finals.len(), 2);
+            assert!(matches!(
+                &finals[0],
+                WorkerResponse::Final {
+                    source: s,
+                    speaker_label: SpeakerLabel::Speaker(1),
+                    text,
+                    overlap: true,
+                    ..
+                } if *s == source && text == "chunked positive"
+            ));
+            assert!(matches!(
+                &finals[1],
+                WorkerResponse::Final {
+                    source: s,
+                    speaker_label: SpeakerLabel::Speaker(2),
+                    text,
+                    overlap: true,
+                    ..
+                } if *s == source && text == "chunked negative"
+            ));
+        }
+    }
+
+    #[test]
+    fn asr_engine_with_disabled_diarization_emits_neutral_mic_and_system_labels() {
+        let mut engine = make_stub_engine(true, SpeakerDiarizer::disabled());
+        assert!(!engine.diarization_active());
+        assert!(!engine.needs_audio_buffer());
+
+        let _ = engine
+            .process_audio(&constant_chunk(
+                AudioSource::Mic,
+                100,
+                0.3,
+                STREAMING_CHUNK_SAMPLES,
+            ))
+            .expect("mic chunk");
+        let _ = engine
+            .process_audio(&constant_chunk(
+                AudioSource::System,
+                200,
+                -0.3,
+                STREAMING_CHUNK_SAMPLES,
+            ))
+            .expect("system chunk");
+        assert_eq!(engine.mic_channel.buffer.len(), 0);
+        assert_eq!(engine.system_channel.buffer.len(), 0);
+
+        let flushed = engine.flush_session().expect("flush disabled diarization");
+        assert_eq!(flushed.len(), 2);
+        assert!(matches!(
+            &flushed[0],
+            WorkerResponse::Final {
+                source: AudioSource::Mic,
+                speaker_label: SpeakerLabel::Mic,
+                overlap: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &flushed[1],
+            WorkerResponse::Final {
+                source: AudioSource::System,
+                speaker_label: SpeakerLabel::System,
+                overlap: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn streaming_empty_noise_window_skips_diarization_and_redundant_chunked_decode() {
+        struct CountingSegmenter(Arc<AtomicUsize>);
+        impl SpeakerSegmenter for CountingSegmenter {
+            fn detect_overlap(
+                &mut self,
+                _audio_16k: &[f32],
+            ) -> Result<OverlapState, InferenceError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(OverlapState::SingleSpeaker)
+            }
+        }
+
+        struct CountingEmbedder(Arc<AtomicUsize>);
+        impl SpeakerEmbedder for CountingEmbedder {
+            fn extract_embedding(
+                &mut self,
+                _audio_16k: &[f32],
+            ) -> Result<Vec<f32>, InferenceError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(vec![1.0, 0.0, 0.0, 0.0])
+            }
+        }
+
+        let diarizer_calls = Arc::new(AtomicUsize::new(0));
+        let embedder_calls = Arc::new(AtomicUsize::new(0));
+        let chunked_calls = Arc::new(AtomicUsize::new(0));
+
+        let diarizer = SpeakerDiarizer::with_components(
+            Some(Box::new(CountingSegmenter(Arc::clone(&diarizer_calls)))),
+            Some(Box::new(CountingEmbedder(Arc::clone(&embedder_calls)))),
+            None,
+            SpeakerClusterer::default(),
+        );
+        let mut engine =
+            make_stub_engine_with_options(true, true, diarizer, Arc::clone(&chunked_calls));
+
+        // Feed Mic room-noise / residual-echo burst above SPEECH_ACTIVITY_RMS_THRESHOLD that
+        // streaming Zipformer decodes as empty text, then finalize via trailing silence.
+        let partials = engine
+            .process_audio(&constant_chunk(
+                AudioSource::Mic,
+                100,
+                0.05,
+                STREAMING_CHUNK_SAMPLES * 2,
+            ))
+            .expect("process noise chunk");
+        assert!(
+            partials.is_empty(),
+            "empty streaming text must emit no partial"
+        );
+
+        let finals = engine
+            .process_audio(&constant_chunk(
+                AudioSource::Mic,
+                500,
+                0.0,
+                ENDPOINT_SILENCE_SAMPLES,
+            ))
+            .expect("finalize noise window");
+        assert!(
+            finals.is_empty(),
+            "empty streaming Mic noise window must produce zero Final events"
+        );
+        assert_eq!(
+            engine.diarizer.speaker_count(),
+            0,
+            "empty streaming noise window must not pollute SpeakerClusterer"
+        );
+        assert_eq!(
+            diarizer_calls.load(Ordering::Relaxed),
+            0,
+            "segmenter must be skipped when streaming text is empty"
+        );
+        assert_eq!(
+            embedder_calls.load(Ordering::Relaxed),
+            0,
+            "embedder must be skipped when streaming text is empty"
+        );
+        assert_eq!(
+            chunked_calls.load(Ordering::Relaxed),
+            0,
+            "redundant standalone chunked decode must not run when streaming text is empty"
+        );
     }
 }

@@ -1,22 +1,25 @@
-//! Two-stage remote speaker diarization (`pyannote-segmentation-3-0` + `3dspeaker_eres2net_base`)
-//! and overlap-gated 2-speaker speech separation (`Conv-TasNet`).
+//! Two-stage dual-channel speaker diarization (`pyannote-segmentation-3-0` +
+//! `3dspeaker_eres2net_base`) and overlap-gated 2-speaker speech separation (`Conv-TasNet`).
 //!
 //! Processing rules (`.docs/design/rules.md` Section 4):
-//! - Disabled/uninstalled diarization -> single `SpeakerLabel::Remote` segment (`overlap: false`).
-//! - Single active remote speaker -> 3dspeaker embedding clustered into `Remote 1`, `Remote 2`, ...
+//! - Disabled/uninstalled diarization -> single channel-fallback segment (`SpeakerLabel::Mic`
+//!   or `SpeakerLabel::System`, `overlap: false`).
+//! - Single active speaker on either `Mic` or `System` -> `3dspeaker` embedding clustered into
+//!   unified session-local `Speaker 1`, `Speaker 2`, ... (falling back to the channel label on
+//!   extraction error or invalid vector without polluting centroids).
 //! - 2-speaker overlap + `Conv-TasNet` loaded -> separates 4 s (`64_000`-sample) overlap-add
 //!   chunks with cross-correlation permutation alignment into 2 streams, clusters each stream,
 //!   and returns both marked `overlap: true`.
 //! - 2-speaker overlap without `Conv-TasNet` (or if `Conv-TasNet` errors), OR >2 simultaneous
-//!   remote speakers -> degrades cleanly to a single `SpeakerLabel::Remote` segment marked
-//!   `overlap: true` (`[Overlap]`) without polluting speaker centroids.
+//!   speakers -> degrades cleanly to a single channel-fallback segment (`Mic` or `System`)
+//!   marked `overlap: true` (`[Overlap]`) without polluting speaker centroids.
 
 use std::path::Path;
 
 use audex_core::catalog::{
     ExecutionProvider, OVERLAP_SEPARATION_PROFILE_ID, REMOTE_DIARIZATION_PROFILE_ID,
 };
-use audex_core::ports::SpeakerLabel;
+use audex_core::ports::{AudioSource, SpeakerLabel};
 use ort::session::Session;
 use ort::value::{Outlet, TensorRef, ValueType};
 use tracing::{debug, info, warn};
@@ -24,7 +27,7 @@ use tracing::{debug, info, warn};
 use crate::features::{FbankConfig, argmax_f32, extract_kaldi_fbank_flat};
 use crate::runtime::{InferenceError, build_session, resolve_execution_provider, session_run_err};
 
-/// Default cosine-similarity threshold for assigning an embedding to an existing remote speaker.
+/// Default cosine-similarity threshold for assigning an embedding to an existing speaker cluster.
 pub const DEFAULT_SPEAKER_SIMILARITY_THRESHOLD: f32 = 0.65;
 
 /// Chunk size (4 seconds at 16 kHz) used when invoking `Conv-TasNet` on 2-speaker overlap windows.
@@ -42,35 +45,37 @@ const PYANNOTE_MODEL_FILE: &str = "model.int8.onnx";
 const SPEAKER_EMBED_MODEL_FILE: &str = "3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx";
 const CONVTASNET_MODEL_FILE: &str = "convtasnet_16k.onnx";
 
-/// One speaker-attributed segment extracted from a remote playback audio window.
+/// One speaker-attributed segment extracted from a `Mic` or `System` audio window.
 #[derive(Debug, Clone, PartialEq)]
-pub struct RemoteSegment {
+pub struct SpeakerSegment {
     /// Start sample offset relative to the start of the session/stream.
     pub start_sample: usize,
     /// Exclusive end sample offset relative to the start of the session/stream.
     pub end_sample: usize,
-    /// Assigned session-local speaker label (`Remote`, `Remote 1`, `Remote 2`, ...).
+    /// Assigned session-local speaker label (`Mic`, `System`, `Speaker 1`, `Speaker 2`, ...).
     pub speaker: SpeakerLabel,
-    /// `true` when overlapping remote speakers were detected in this window (`[Overlap]`).
+    /// `true` when overlapping speakers were detected in this window (`[Overlap]`).
     pub overlap: bool,
     /// 16 kHz mono PCM waveform ready for ASR transcription.
     pub audio: Vec<f32>,
 }
 
-/// Speaker overlap classification produced by a segmentation model for a remote audio window.
+/// Speaker overlap classification produced by a segmentation model for an audio window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlapState {
-    /// Zero or one remote speaker active across the window.
+    /// Zero active speech frames detected across the window (silence or non-speech noise).
+    NoSpeech,
+    /// One speaker active across the window.
     SingleSpeaker,
-    /// Exactly two remote speakers overlap simultaneously.
+    /// Exactly two speakers overlap simultaneously.
     TwoSpeakerOverlap,
-    /// Three or more remote speakers overlap simultaneously (exceeds 2-speaker separator).
+    /// Three or more speakers overlap simultaneously (exceeds 2-speaker separator).
     MultiSpeakerOverlap,
 }
 
-/// Segmentation model interface detecting remote speaker overlap windows.
+/// Segmentation model interface detecting speaker overlap windows.
 pub trait SpeakerSegmenter: Send {
-    /// Analyzes a 16 kHz mono remote audio window and classifies its overlap state.
+    /// Analyzes a 16 kHz mono audio window and classifies its overlap state.
     fn detect_overlap(&mut self, audio_16k: &[f32]) -> Result<OverlapState, InferenceError>;
 }
 
@@ -135,7 +140,7 @@ fn l2_normalize(vec: &[f32]) -> Option<Vec<f32>> {
 }
 
 /// Pure-Rust cosine-similarity speaker clusterer assigning deterministic session-local
-/// `Remote 1`, `Remote 2`, ... labels.
+/// `Speaker 1`, `Speaker 2`, ... labels across both `Mic` and `System` channels.
 #[derive(Debug, Clone)]
 pub struct SpeakerClusterer {
     similarity_threshold: f32,
@@ -165,7 +170,7 @@ impl SpeakerClusterer {
         }
     }
 
-    /// Returns the number of distinct remote speakers discovered in the current session.
+    /// Returns the number of distinct speakers discovered in the current session.
     pub fn speaker_count(&self) -> usize {
         self.centroids.len()
     }
@@ -177,10 +182,13 @@ impl SpeakerClusterer {
     }
 
     /// Assigns `embedding` to the closest matching speaker cluster or opens a new cluster,
-    /// returning `SpeakerLabel::RemoteSpeaker(1..=255)`.
-    pub fn assign_speaker(&mut self, embedding: &[f32]) -> SpeakerLabel {
+    /// returning unified session-local `SpeakerLabel::Speaker(1..=255)`.
+    ///
+    /// If `embedding` is empty, zero-norm, or contains non-finite values, returns `fallback`
+    /// (`SpeakerLabel::Mic` or `SpeakerLabel::System`) without polluting centroids.
+    pub fn assign_speaker(&mut self, embedding: &[f32], fallback: SpeakerLabel) -> SpeakerLabel {
         let Some(unit) = l2_normalize(embedding) else {
-            return SpeakerLabel::Remote;
+            return fallback;
         };
 
         let mut best_idx: Option<usize> = None;
@@ -201,7 +209,7 @@ impl SpeakerClusterer {
         }
 
         if self.centroids.len() >= usize::from(u8::MAX) {
-            return best_idx.map_or(SpeakerLabel::Remote, speaker_label_from_index);
+            return best_idx.map_or(fallback, speaker_label_from_index);
         }
 
         let new_idx = self.centroids.len();
@@ -226,7 +234,7 @@ impl SpeakerClusterer {
 
 fn speaker_label_from_index(idx: usize) -> SpeakerLabel {
     let id = u8::try_from(idx.saturating_add(1)).unwrap_or(u8::MAX);
-    SpeakerLabel::RemoteSpeaker(id)
+    SpeakerLabel::Speaker(id)
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -277,7 +285,7 @@ impl PyannoteCounts {
 
     fn classify(&self) -> OverlapState {
         if self.speech_frames == 0 {
-            return OverlapState::SingleSpeaker;
+            return OverlapState::NoSpeech;
         }
         if self.powerset_mode {
             let overlap_ratio = self.two_overlap_frames * 100 / self.speech_frames;
@@ -607,8 +615,9 @@ fn cross_dot(a: &[f32], b: &[f32]) -> f64 {
         .sum()
 }
 
-/// Two-stage remote speaker diarizer with optional overlap-gated `Conv-TasNet` separation.
-pub struct RemoteDiarizer {
+/// Two-stage dual-channel speaker diarizer (`Mic` and `System`) with optional overlap-gated
+/// `Conv-TasNet` separation.
+pub struct SpeakerDiarizer {
     segmenter: Option<Box<dyn SpeakerSegmenter>>,
     embedder: Option<Box<dyn SpeakerEmbedder>>,
     separator: Option<Box<dyn OverlapSeparator>>,
@@ -617,9 +626,9 @@ pub struct RemoteDiarizer {
     fallback_reason: Option<String>,
 }
 
-impl std::fmt::Debug for RemoteDiarizer {
+impl std::fmt::Debug for SpeakerDiarizer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RemoteDiarizer")
+        f.debug_struct("SpeakerDiarizer")
             .field("diarization_active", &self.is_diarization_active())
             .field("separation_active", &self.is_separation_active())
             .field("separation_ep", &self.separation_ep)
@@ -629,8 +638,9 @@ impl std::fmt::Debug for RemoteDiarizer {
     }
 }
 
-impl RemoteDiarizer {
-    /// Creates a disabled diarizer that passes remote audio through as `SpeakerLabel::Remote`.
+impl SpeakerDiarizer {
+    /// Creates a disabled diarizer that passes audio through as `SpeakerLabel::Mic` or
+    /// `SpeakerLabel::System`.
     pub fn disabled() -> Self {
         Self {
             segmenter: None,
@@ -642,7 +652,7 @@ impl RemoteDiarizer {
         }
     }
 
-    /// Constructs a [`RemoteDiarizer`] from explicit pluggable components (ideal for unit tests).
+    /// Constructs a [`SpeakerDiarizer`] from explicit pluggable components (ideal for unit tests).
     pub fn with_components(
         segmenter: Option<Box<dyn SpeakerSegmenter>>,
         embedder: Option<Box<dyn SpeakerEmbedder>>,
@@ -677,11 +687,11 @@ impl RemoteDiarizer {
             if seg_path.is_file() && emb_path.is_file() {
                 segmenter = Some(Box::new(OnnxPyannoteSegmenter::load(&seg_path)?));
                 embedder = Some(Box::new(OnnxSpeakerEmbedder::load(&emb_path)?));
-                info!(dir = %dir.display(), "loaded remote diarization pack on CPU");
+                info!(dir = %dir.display(), "loaded dual-channel speaker diarization pack on CPU");
             } else {
                 warn!(
                     dir = %dir.display(),
-                    "remote diarization pack directory incomplete; continuing without diarization"
+                    "speaker diarization pack directory incomplete; continuing without diarization"
                 );
             }
         }
@@ -735,7 +745,7 @@ impl RemoteDiarizer {
         })
     }
 
-    /// Returns `true` when remote speaker diarization (`pyannote` + `3dspeaker`) is active.
+    /// Returns `true` when dual-channel speaker diarization (`pyannote` + `3dspeaker`) is active.
     pub fn is_diarization_active(&self) -> bool {
         self.segmenter.is_some() && self.embedder.is_some()
     }
@@ -755,24 +765,31 @@ impl RemoteDiarizer {
         self.clusterer.reset();
     }
 
-    /// Processes a remote 16 kHz speech window starting at `start_sample` and returns
-    /// one or two attributed [`RemoteSegment`]s.
+    #[cfg(test)]
+    pub(crate) fn speaker_count(&self) -> usize {
+        self.clusterer.speaker_count()
+    }
+
+    /// Processes a `Mic` or `System` 16 kHz speech window starting at `start_sample` and returns
+    /// one or two attributed [`SpeakerSegment`]s.
     pub fn process_window(
         &mut self,
+        source: AudioSource,
         start_sample: usize,
         audio_16k: &[f32],
-    ) -> Result<Vec<RemoteSegment>, InferenceError> {
+    ) -> Result<Vec<SpeakerSegment>, InferenceError> {
         if audio_16k.is_empty() {
             return Ok(Vec::new());
         }
 
+        let fallback = source.default_speaker();
         let end_sample = start_sample.saturating_add(audio_16k.len());
 
         if !self.is_diarization_active() {
-            return Ok(vec![RemoteSegment {
+            return Ok(vec![SpeakerSegment {
                 start_sample,
                 end_sample,
-                speaker: SpeakerLabel::Remote,
+                speaker: fallback,
                 overlap: false,
                 audio: audio_16k.to_vec(),
             }]);
@@ -785,9 +802,16 @@ impl RemoteDiarizer {
             .detect_overlap(audio_16k)?;
 
         match overlap_state {
+            OverlapState::NoSpeech => Ok(vec![SpeakerSegment {
+                start_sample,
+                end_sample,
+                speaker: fallback,
+                overlap: false,
+                audio: audio_16k.to_vec(),
+            }]),
             OverlapState::SingleSpeaker => {
-                let speaker = self.identify_speaker(audio_16k)?;
-                Ok(vec![RemoteSegment {
+                let speaker = self.identify_speaker(audio_16k, fallback);
+                Ok(vec![SpeakerSegment {
                     start_sample,
                     end_sample,
                     speaker,
@@ -799,17 +823,17 @@ impl RemoteDiarizer {
                 if self.separator.is_some() {
                     match self.separate_in_chunks(audio_16k) {
                         Ok([track_a, track_b]) => {
-                            let speaker_a = self.identify_speaker(&track_a)?;
-                            let speaker_b = self.identify_speaker(&track_b)?;
+                            let speaker_a = self.identify_speaker(&track_a, fallback);
+                            let speaker_b = self.identify_speaker(&track_b, fallback);
                             return Ok(vec![
-                                RemoteSegment {
+                                SpeakerSegment {
                                     start_sample,
                                     end_sample,
                                     speaker: speaker_a,
                                     overlap: true,
                                     audio: track_a,
                                 },
-                                RemoteSegment {
+                                SpeakerSegment {
                                     start_sample,
                                     end_sample,
                                     speaker: speaker_b,
@@ -820,6 +844,7 @@ impl RemoteDiarizer {
                         }
                         Err(err) => {
                             warn!(
+                                source = %source,
                                 error = %err,
                                 "Conv-TasNet overlap separation failed; degrading cleanly to single-stream [Overlap]"
                             );
@@ -828,30 +853,39 @@ impl RemoteDiarizer {
                 }
                 // Never run mutating speaker clustering on an unseparated 2-speaker mixture,
                 // so single-speaker centroids remain unpolluted.
-                Ok(vec![RemoteSegment {
+                Ok(vec![SpeakerSegment {
                     start_sample,
                     end_sample,
-                    speaker: SpeakerLabel::Remote,
+                    speaker: fallback,
                     overlap: true,
                     audio: audio_16k.to_vec(),
                 }])
             }
-            OverlapState::MultiSpeakerOverlap => Ok(vec![RemoteSegment {
+            OverlapState::MultiSpeakerOverlap => Ok(vec![SpeakerSegment {
                 start_sample,
                 end_sample,
-                speaker: SpeakerLabel::Remote,
+                speaker: fallback,
                 overlap: true,
                 audio: audio_16k.to_vec(),
             }]),
         }
     }
 
-    fn identify_speaker(&mut self, audio_16k: &[f32]) -> Result<SpeakerLabel, InferenceError> {
+    fn identify_speaker(&mut self, audio_16k: &[f32], fallback: SpeakerLabel) -> SpeakerLabel {
         let Some(embedder) = self.embedder.as_mut() else {
-            return Ok(SpeakerLabel::Remote);
+            return fallback;
         };
-        let emb = embedder.extract_embedding(audio_16k)?;
-        Ok(self.clusterer.assign_speaker(&emb))
+        match embedder.extract_embedding(audio_16k) {
+            Ok(emb) => self.clusterer.assign_speaker(&emb, fallback),
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    fallback = %fallback,
+                    "speaker embedding extraction failed; falling back to channel label without updating centroids"
+                );
+                fallback
+            }
+        }
     }
 
     /// Separates arbitrarily long overlapping audio in `<= 4 s` (`CONVTASNET_CHUNK_SAMPLES`)
@@ -951,6 +985,42 @@ mod tests {
         }
     }
 
+    /// Maps 4 distinct audio amplitude signatures to 4 orthogonal speaker embeddings so tests can
+    /// exercise 2 distinct `Mic` speakers and 2 distinct `System` speakers in a single session.
+    struct FourVoiceEmbedder;
+    impl SpeakerEmbedder for FourVoiceEmbedder {
+        #[allow(clippy::cast_precision_loss)]
+        fn extract_embedding(&mut self, audio_16k: &[f32]) -> Result<Vec<f32>, InferenceError> {
+            let mean = audio_16k.iter().copied().sum::<f32>() / audio_16k.len().max(1) as f32;
+            if mean > 0.3 {
+                Ok(vec![1.0, 0.0, 0.0, 0.0])
+            } else if mean > 0.0 {
+                Ok(vec![0.0, 1.0, 0.0, 0.0])
+            } else if mean > -0.3 {
+                Ok(vec![0.0, 0.0, 1.0, 0.0])
+            } else {
+                Ok(vec![0.0, 0.0, 0.0, 1.0])
+            }
+        }
+    }
+
+    struct FailingEmbedder;
+    impl SpeakerEmbedder for FailingEmbedder {
+        fn extract_embedding(&mut self, _audio_16k: &[f32]) -> Result<Vec<f32>, InferenceError> {
+            Err(InferenceError::SessionRun {
+                stage: "speaker_embed_run",
+                reason: "simulated ultra-short utterance failure".to_owned(),
+            })
+        }
+    }
+
+    struct InvalidVectorEmbedder(Vec<f32>);
+    impl SpeakerEmbedder for InvalidVectorEmbedder {
+        fn extract_embedding(&mut self, _audio_16k: &[f32]) -> Result<Vec<f32>, InferenceError> {
+            Ok(self.0.clone())
+        }
+    }
+
     struct StubTwoSpeakerSeparator {
         calls: usize,
         swap_on_odd_chunk: bool,
@@ -997,13 +1067,17 @@ mod tests {
 
         let mut clusterer = SpeakerClusterer::new(f32::NAN);
         assert_eq!(
-            clusterer.assign_speaker(&[f32::NAN, 1.0]),
-            SpeakerLabel::Remote
+            clusterer.assign_speaker(&[f32::NAN, 1.0], SpeakerLabel::Mic),
+            SpeakerLabel::Mic
+        );
+        assert_eq!(
+            clusterer.assign_speaker(&[0.0, 0.0], SpeakerLabel::System),
+            SpeakerLabel::System
         );
         assert_eq!(clusterer.speaker_count(), 0);
         assert_eq!(
-            clusterer.assign_speaker(&[1.0, 0.0]),
-            SpeakerLabel::RemoteSpeaker(1)
+            clusterer.assign_speaker(&[1.0, 0.0], SpeakerLabel::Mic),
+            SpeakerLabel::Speaker(1)
         );
 
         let norm = peak_normalize(vec![f32::NAN, f32::INFINITY, -0.25, 0.5]);
@@ -1066,23 +1140,23 @@ mod tests {
     }
 
     #[test]
-    fn speaker_clusterer_assigns_deterministic_remote_speaker_ids() {
+    fn speaker_clusterer_assigns_deterministic_unified_speaker_ids() {
         let mut clusterer = SpeakerClusterer::new(0.75);
         assert_eq!(
-            clusterer.assign_speaker(&[1.0, 0.0, 0.0]),
-            SpeakerLabel::RemoteSpeaker(1)
+            clusterer.assign_speaker(&[1.0, 0.0, 0.0], SpeakerLabel::Mic),
+            SpeakerLabel::Speaker(1)
         );
         assert_eq!(
-            clusterer.assign_speaker(&[0.0, 1.0, 0.0]),
-            SpeakerLabel::RemoteSpeaker(2)
+            clusterer.assign_speaker(&[0.0, 1.0, 0.0], SpeakerLabel::System),
+            SpeakerLabel::Speaker(2)
         );
         assert_eq!(
-            clusterer.assign_speaker(&[0.98, 0.05, 0.0]),
-            SpeakerLabel::RemoteSpeaker(1)
+            clusterer.assign_speaker(&[0.98, 0.05, 0.0], SpeakerLabel::Mic),
+            SpeakerLabel::Speaker(1)
         );
         assert_eq!(
-            clusterer.assign_speaker(&[0.05, 0.99, 0.0]),
-            SpeakerLabel::RemoteSpeaker(2)
+            clusterer.assign_speaker(&[0.05, 0.99, 0.0], SpeakerLabel::System),
+            SpeakerLabel::Speaker(2)
         );
         assert_eq!(clusterer.speaker_count(), 2);
 
@@ -1091,132 +1165,279 @@ mod tests {
     }
 
     #[test]
-    fn disabled_diarizer_returns_single_remote_segment() {
-        let mut diarizer = RemoteDiarizer::disabled();
+    fn disabled_diarizer_returns_neutral_mic_and_system_channel_labels() {
+        let mut diarizer = SpeakerDiarizer::disabled();
         assert!(!diarizer.is_diarization_active());
         assert!(!diarizer.is_separation_active());
 
         let audio = vec![0.1_f32; 3_200];
-        let segs = diarizer.process_window(1_000, &audio).expect("process");
-        assert_eq!(segs.len(), 1);
-        assert_eq!(segs[0].start_sample, 1_000);
-        assert_eq!(segs[0].end_sample, 4_200);
-        assert_eq!(segs[0].speaker, SpeakerLabel::Remote);
-        assert!(!segs[0].overlap);
+        let mic_segs = diarizer
+            .process_window(AudioSource::Mic, 1_000, &audio)
+            .expect("process mic");
+        assert_eq!(mic_segs.len(), 1);
+        assert_eq!(mic_segs[0].start_sample, 1_000);
+        assert_eq!(mic_segs[0].end_sample, 4_200);
+        assert_eq!(mic_segs[0].speaker, SpeakerLabel::Mic);
+        assert!(!mic_segs[0].overlap);
+
+        let sys_segs = diarizer
+            .process_window(AudioSource::System, 2_000, &audio)
+            .expect("process system");
+        assert_eq!(sys_segs.len(), 1);
+        assert_eq!(sys_segs[0].start_sample, 2_000);
+        assert_eq!(sys_segs[0].end_sample, 5_200);
+        assert_eq!(sys_segs[0].speaker, SpeakerLabel::System);
+        assert!(!sys_segs[0].overlap);
     }
 
     #[test]
-    fn single_speaker_diarizer_clusters_two_distinct_remote_speakers() {
-        let mut diarizer = RemoteDiarizer::with_components(
+    fn dual_channel_diarizer_assigns_unified_speakers_across_mic_and_system() {
+        let mut diarizer = SpeakerDiarizer::with_components(
             Some(Box::new(FixedSegmenter(OverlapState::SingleSpeaker))),
-            Some(Box::new(PolarityEmbedder)),
+            Some(Box::new(FourVoiceEmbedder)),
             None,
             SpeakerClusterer::default(),
         );
         assert!(diarizer.is_diarization_active());
         assert!(!diarizer.is_separation_active());
 
-        let spk1 = diarizer
-            .process_window(0, &vec![0.2_f32; 4_000])
-            .expect("spk1");
-        let spk2 = diarizer
-            .process_window(4_000, &vec![-0.2_f32; 4_000])
-            .expect("spk2");
-        let spk1_again = diarizer
-            .process_window(8_000, &vec![0.3_f32; 4_000])
-            .expect("spk1 again");
+        // 2 distinct voices near Mic + 2 distinct voices on System -> unified Speaker 1..=4.
+        let mic_a = diarizer
+            .process_window(AudioSource::Mic, 0, &vec![0.5_f32; 4_000])
+            .expect("mic voice A");
+        let mic_b = diarizer
+            .process_window(AudioSource::Mic, 4_000, &vec![0.15_f32; 4_000])
+            .expect("mic voice B");
+        let sys_c = diarizer
+            .process_window(AudioSource::System, 8_000, &vec![-0.15_f32; 4_000])
+            .expect("system voice C");
+        let sys_d = diarizer
+            .process_window(AudioSource::System, 12_000, &vec![-0.5_f32; 4_000])
+            .expect("system voice D");
 
-        assert_eq!(spk1[0].speaker, SpeakerLabel::RemoteSpeaker(1));
-        assert!(!spk1[0].overlap);
-        assert_eq!(spk2[0].speaker, SpeakerLabel::RemoteSpeaker(2));
-        assert!(!spk2[0].overlap);
-        assert_eq!(spk1_again[0].speaker, SpeakerLabel::RemoteSpeaker(1));
+        assert_eq!(mic_a[0].speaker, SpeakerLabel::Speaker(1));
+        assert_eq!(mic_b[0].speaker, SpeakerLabel::Speaker(2));
+        assert_eq!(sys_c[0].speaker, SpeakerLabel::Speaker(3));
+        assert_eq!(sys_d[0].speaker, SpeakerLabel::Speaker(4));
+        assert_eq!(diarizer.clusterer.speaker_count(), 4);
+
+        // Repeated utterances map back to the exact same Speaker N across both channels.
+        let first_mic_repeat = diarizer
+            .process_window(AudioSource::Mic, 16_000, &vec![0.45_f32; 4_000])
+            .expect("mic voice A again");
+        let second_sys_repeat = diarizer
+            .process_window(AudioSource::System, 20_000, &vec![-0.45_f32; 4_000])
+            .expect("system voice D again");
+        let second_mic_repeat = diarizer
+            .process_window(AudioSource::Mic, 24_000, &vec![0.1_f32; 4_000])
+            .expect("mic voice B again");
+
+        assert_eq!(first_mic_repeat[0].speaker, SpeakerLabel::Speaker(1));
+        assert_eq!(second_sys_repeat[0].speaker, SpeakerLabel::Speaker(4));
+        assert_eq!(second_mic_repeat[0].speaker, SpeakerLabel::Speaker(2));
+        assert_eq!(diarizer.clusterer.speaker_count(), 4);
+        assert!(!first_mic_repeat[0].overlap);
+        assert!(!second_sys_repeat[0].overlap);
     }
 
     #[test]
-    fn two_speaker_overlap_aligns_swapped_chunk_permutations_via_overlap_add() {
-        let mut diarizer = RemoteDiarizer::with_components(
-            Some(Box::new(FixedSegmenter(OverlapState::TwoSpeakerOverlap))),
-            Some(Box::new(PolarityEmbedder)),
-            Some(Box::new(StubTwoSpeakerSeparator {
-                calls: 0,
-                swap_on_odd_chunk: true,
-            })),
-            SpeakerClusterer::default(),
-        );
-        assert!(diarizer.is_separation_active());
+    fn embedding_error_or_invalid_vector_falls_back_to_channel_label_without_polluting_centroids() {
+        let embedders: Vec<Box<dyn SpeakerEmbedder>> = vec![
+            Box::new(FailingEmbedder),
+            Box::new(InvalidVectorEmbedder(Vec::new())),
+            Box::new(InvalidVectorEmbedder(vec![0.0, 0.0, 0.0])),
+            Box::new(InvalidVectorEmbedder(vec![f32::NAN, 1.0, 0.0])),
+            Box::new(InvalidVectorEmbedder(vec![f32::INFINITY, 0.0, 0.0])),
+        ];
 
-        // 5 seconds -> 2 overlapping chunks; chunk 1 intentionally swaps channels,
-        // and cross-correlation alignment must un-swap them seamlessly!
-        let overlap_audio = vec![0.1_f32; 80_000];
-        let segs = diarizer
-            .process_window(16_000, &overlap_audio)
-            .expect("separate 2-speaker overlap");
-
-        assert_eq!(segs.len(), 2);
-        assert_eq!(segs[0].speaker, SpeakerLabel::RemoteSpeaker(1));
-        assert_eq!(segs[1].speaker, SpeakerLabel::RemoteSpeaker(2));
-        assert!(segs[0].overlap);
-        assert!(segs[1].overlap);
-        assert_eq!(segs[0].audio.len(), 80_000);
-        assert_eq!(segs[1].audio.len(), 80_000);
-        assert!(
-            segs[0].audio.iter().all(|&v| v > 0.2),
-            "track 0 must remain positive across chunk boundary"
-        );
-        assert!(
-            segs[1].audio.iter().all(|&v| v < -0.2),
-            "track 1 must remain negative across chunk boundary"
-        );
-        assert_eq!(segs[0].start_sample, 16_000);
-        assert_eq!(segs[0].end_sample, 96_000);
-    }
-
-    #[test]
-    fn two_speaker_overlap_without_separator_or_on_separator_error_degrades_without_polluting_clusters()
-     {
-        for separator in [
-            None,
-            Some(Box::new(FailingSeparator) as Box<dyn OverlapSeparator>),
-        ] {
-            let mut diarizer = RemoteDiarizer::with_components(
-                Some(Box::new(FixedSegmenter(OverlapState::TwoSpeakerOverlap))),
-                Some(Box::new(PolarityEmbedder)),
-                separator,
+        for embedder in embedders {
+            let mut diarizer = SpeakerDiarizer::with_components(
+                Some(Box::new(FixedSegmenter(OverlapState::SingleSpeaker))),
+                Some(embedder),
+                None,
                 SpeakerClusterer::default(),
             );
 
-            let segs = diarizer
-                .process_window(0, &vec![0.1_f32; 16_000])
-                .expect("degrade 2-speaker overlap cleanly");
-            assert_eq!(segs.len(), 1);
-            assert!(segs[0].overlap);
-            assert_eq!(segs[0].speaker, SpeakerLabel::Remote);
+            let mic_segs = diarizer
+                .process_window(AudioSource::Mic, 0, &vec![0.2_f32; 4_000])
+                .expect("mic fallback");
+            assert_eq!(mic_segs.len(), 1);
+            assert_eq!(mic_segs[0].speaker, SpeakerLabel::Mic);
+            assert!(!mic_segs[0].overlap);
+
+            let sys_segs = diarizer
+                .process_window(AudioSource::System, 4_000, &vec![-0.2_f32; 4_000])
+                .expect("system fallback");
+            assert_eq!(sys_segs.len(), 1);
+            assert_eq!(sys_segs[0].speaker, SpeakerLabel::System);
+            assert!(!sys_segs[0].overlap);
+
             assert_eq!(
                 diarizer.clusterer.speaker_count(),
                 0,
-                "unseparated 2-speaker mixture must not pollute speaker centroids"
+                "failed or invalid embeddings must not pollute centroids"
             );
         }
     }
 
     #[test]
-    fn three_speaker_overlap_degrades_cleanly_even_when_separator_installed() {
-        let mut diarizer = RemoteDiarizer::with_components(
-            Some(Box::new(FixedSegmenter(OverlapState::MultiSpeakerOverlap))),
-            Some(Box::new(PolarityEmbedder)),
-            Some(Box::new(StubTwoSpeakerSeparator {
-                calls: 0,
-                swap_on_odd_chunk: false,
-            })),
+    fn two_speaker_overlap_aligns_swapped_chunk_permutations_on_both_mic_and_system() {
+        for source in [AudioSource::Mic, AudioSource::System] {
+            let mut diarizer = SpeakerDiarizer::with_components(
+                Some(Box::new(FixedSegmenter(OverlapState::TwoSpeakerOverlap))),
+                Some(Box::new(PolarityEmbedder)),
+                Some(Box::new(StubTwoSpeakerSeparator {
+                    calls: 0,
+                    swap_on_odd_chunk: true,
+                })),
+                SpeakerClusterer::default(),
+            );
+            assert!(diarizer.is_separation_active());
+
+            // 5 seconds -> 2 overlapping chunks; chunk 1 intentionally swaps channels,
+            // and cross-correlation alignment must un-swap them seamlessly!
+            let overlap_audio = vec![0.1_f32; 80_000];
+            let segs = diarizer
+                .process_window(source, 16_000, &overlap_audio)
+                .expect("separate 2-speaker overlap");
+
+            assert_eq!(segs.len(), 2);
+            assert_eq!(segs[0].speaker, SpeakerLabel::Speaker(1));
+            assert_eq!(segs[1].speaker, SpeakerLabel::Speaker(2));
+            assert!(segs[0].overlap);
+            assert!(segs[1].overlap);
+            assert_eq!(segs[0].audio.len(), 80_000);
+            assert_eq!(segs[1].audio.len(), 80_000);
+            assert!(
+                segs[0].audio.iter().all(|&v| v > 0.2),
+                "track 0 must remain positive across chunk boundary for {source}"
+            );
+            assert!(
+                segs[1].audio.iter().all(|&v| v < -0.2),
+                "track 1 must remain negative across chunk boundary for {source}"
+            );
+            assert_eq!(segs[0].start_sample, 16_000);
+            assert_eq!(segs[0].end_sample, 96_000);
+        }
+    }
+
+    #[test]
+    fn two_speaker_overlap_without_separator_or_on_separator_error_degrades_without_polluting_clusters()
+     {
+        for (source, expected_fallback) in [
+            (AudioSource::Mic, SpeakerLabel::Mic),
+            (AudioSource::System, SpeakerLabel::System),
+        ] {
+            for separator in [
+                None,
+                Some(Box::new(FailingSeparator) as Box<dyn OverlapSeparator>),
+            ] {
+                let mut diarizer = SpeakerDiarizer::with_components(
+                    Some(Box::new(FixedSegmenter(OverlapState::TwoSpeakerOverlap))),
+                    Some(Box::new(PolarityEmbedder)),
+                    separator,
+                    SpeakerClusterer::default(),
+                );
+
+                let segs = diarizer
+                    .process_window(source, 0, &vec![0.1_f32; 16_000])
+                    .expect("degrade 2-speaker overlap cleanly");
+                assert_eq!(segs.len(), 1);
+                assert!(segs[0].overlap);
+                assert_eq!(segs[0].speaker, expected_fallback);
+                assert_eq!(
+                    diarizer.clusterer.speaker_count(),
+                    0,
+                    "unseparated 2-speaker mixture on {source} must not pollute speaker centroids"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn three_speaker_overlap_degrades_cleanly_on_both_channels_even_when_separator_installed() {
+        for (source, expected_fallback) in [
+            (AudioSource::Mic, SpeakerLabel::Mic),
+            (AudioSource::System, SpeakerLabel::System),
+        ] {
+            let mut diarizer = SpeakerDiarizer::with_components(
+                Some(Box::new(FixedSegmenter(OverlapState::MultiSpeakerOverlap))),
+                Some(Box::new(PolarityEmbedder)),
+                Some(Box::new(StubTwoSpeakerSeparator {
+                    calls: 0,
+                    swap_on_odd_chunk: false,
+                })),
+                SpeakerClusterer::default(),
+            );
+
+            let segs = diarizer
+                .process_window(source, 500, &vec![0.1_f32; 16_000])
+                .expect("degrade 3+ speaker overlap");
+            assert_eq!(segs.len(), 1);
+            assert!(segs[0].overlap);
+            assert_eq!(segs[0].speaker, expected_fallback);
+            assert_eq!(
+                diarizer.clusterer.speaker_count(),
+                0,
+                "3+ speaker mixture on {source} must not pollute speaker centroids"
+            );
+        }
+    }
+
+    #[test]
+    fn no_speech_classification_returns_channel_fallback_without_mutating_clusterer() {
+        struct PanickingEmbedder;
+        impl SpeakerEmbedder for PanickingEmbedder {
+            fn extract_embedding(
+                &mut self,
+                _audio_16k: &[f32],
+            ) -> Result<Vec<f32>, InferenceError> {
+                panic!("embedder must not be called on OverlapState::NoSpeech windows");
+            }
+        }
+
+        // Powerset 7-class silence-only logits (class 0 wins every frame).
+        let mut powerset_counts = PyannoteCounts::default();
+        let mut silence_logits = Vec::with_capacity(20 * 7);
+        for _ in 0..20 {
+            silence_logits.extend_from_slice(&[10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        }
+        powerset_counts.accumulate(&[1, 20, 7], &silence_logits);
+        assert_eq!(powerset_counts.speech_frames, 0);
+        assert_eq!(powerset_counts.classify(), OverlapState::NoSpeech);
+
+        // Multi-label zero-activation logits also classify as NoSpeech.
+        let mut multilabel_counts = PyannoteCounts::default();
+        multilabel_counts.accumulate(&[1, 10, 3], &[0.1_f32; 30]);
+        assert_eq!(multilabel_counts.speech_frames, 0);
+        assert_eq!(multilabel_counts.classify(), OverlapState::NoSpeech);
+
+        // SpeakerDiarizer::process_window must return neutral channel fallback and never mutate
+        // SpeakerClusterer (or even invoke the embedder) on NoSpeech windows.
+        let mut diarizer = SpeakerDiarizer::with_components(
+            Some(Box::new(FixedSegmenter(OverlapState::NoSpeech))),
+            Some(Box::new(PanickingEmbedder)),
+            None,
             SpeakerClusterer::default(),
         );
 
-        let segs = diarizer
-            .process_window(500, &vec![0.1_f32; 16_000])
-            .expect("degrade 3+ speaker overlap");
-        assert_eq!(segs.len(), 1);
-        assert!(segs[0].overlap);
-        assert_eq!(segs[0].speaker, SpeakerLabel::Remote);
+        for (source, expected_fallback) in [
+            (AudioSource::Mic, SpeakerLabel::Mic),
+            (AudioSource::System, SpeakerLabel::System),
+        ] {
+            let segs = diarizer
+                .process_window(source, 128, &vec![0.02_f32; 4_000])
+                .expect("process NoSpeech window");
+            assert_eq!(segs.len(), 1);
+            assert_eq!(segs[0].speaker, expected_fallback);
+            assert!(!segs[0].overlap);
+            assert_eq!(segs[0].start_sample, 128);
+            assert_eq!(segs[0].end_sample, 4_128);
+            assert_eq!(
+                diarizer.clusterer.speaker_count(),
+                0,
+                "NoSpeech window on {source} must leave SpeakerClusterer empty"
+            );
+        }
     }
 }

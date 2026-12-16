@@ -247,13 +247,53 @@ impl OverlayTextFormats {
     }
 }
 
+/// Deterministic speaker pill color slot for the floating subtitle overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpeakerPillColor {
+    /// Blue `#1d4ed8` (`Mic`, `Speaker 1`, `Speaker 5`, ...).
+    Blue,
+    /// Amber `#b45309` (`System`, `Speaker 2`, `Speaker 6`, ...).
+    Amber,
+    /// Teal `#0f766e` (`Speaker 3`, `Speaker 7`, ...).
+    Teal,
+    /// Violet `#6d28d9` (`Speaker 4`, `Speaker 8`, ...).
+    Violet,
+}
+
+impl SpeakerPillColor {
+    const fn rgba(self) -> D2D1_COLOR_F {
+        match self {
+            Self::Blue => rgba_u8(29, 78, 216, 1.0),
+            Self::Amber => rgba_u8(180, 83, 9, 1.0),
+            Self::Teal => rgba_u8(15, 118, 110, 1.0),
+            Self::Violet => rgba_u8(109, 40, 217, 1.0),
+        }
+    }
+}
+
+/// Maps neutral speaker labels (`Mic`, `System`, `Speaker(id)`) to a deterministic 4-color
+/// pill palette matching `.docs/design/interfaces.md`.
+const fn speaker_pill_color(speaker: SpeakerLabel) -> SpeakerPillColor {
+    match speaker {
+        SpeakerLabel::Mic => SpeakerPillColor::Blue,
+        SpeakerLabel::System => SpeakerPillColor::Amber,
+        SpeakerLabel::Speaker(id) => match id % 4 {
+            1 => SpeakerPillColor::Blue,
+            2 => SpeakerPillColor::Amber,
+            3 => SpeakerPillColor::Teal,
+            _ => SpeakerPillColor::Violet,
+        },
+    }
+}
+
 struct OverlayResources {
     card_bg: ID2D1SolidColorBrush,
     card_border: ID2D1SolidColorBrush,
     timestamp_text: ID2D1SolidColorBrush,
-    pill_me: ID2D1SolidColorBrush,
-    pill_remote_primary: ID2D1SolidColorBrush,
-    pill_remote_secondary: ID2D1SolidColorBrush,
+    pill_blue: ID2D1SolidColorBrush,
+    pill_amber: ID2D1SolidColorBrush,
+    pill_teal: ID2D1SolidColorBrush,
+    pill_violet: ID2D1SolidColorBrush,
     pill_text: ID2D1SolidColorBrush,
     overlap_bg: ID2D1SolidColorBrush,
     overlap_border: ID2D1SolidColorBrush,
@@ -277,16 +317,25 @@ impl OverlayResources {
                 rgba_u8(156, 163, 175, 1.0),
                 "timestamp_text",
             )?,
-            pill_me: create_solid_brush(render_target, rgba_u8(29, 78, 216, 1.0), "pill_me")?,
-            pill_remote_primary: create_solid_brush(
+            pill_blue: create_solid_brush(
                 render_target,
-                rgba_u8(180, 83, 9, 1.0),
-                "pill_remote_primary",
+                SpeakerPillColor::Blue.rgba(),
+                "pill_blue",
             )?,
-            pill_remote_secondary: create_solid_brush(
+            pill_amber: create_solid_brush(
                 render_target,
-                rgba_u8(15, 118, 110, 1.0),
-                "pill_remote_secondary",
+                SpeakerPillColor::Amber.rgba(),
+                "pill_amber",
+            )?,
+            pill_teal: create_solid_brush(
+                render_target,
+                SpeakerPillColor::Teal.rgba(),
+                "pill_teal",
+            )?,
+            pill_violet: create_solid_brush(
+                render_target,
+                SpeakerPillColor::Violet.rgba(),
+                "pill_violet",
             )?,
             pill_text: create_solid_brush(render_target, rgba_u8(255, 255, 255, 1.0), "pill_text")?,
             overlap_bg: create_solid_brush(
@@ -323,10 +372,11 @@ impl OverlayResources {
     }
 
     fn speaker_brush(&self, speaker: SpeakerLabel) -> &ID2D1SolidColorBrush {
-        match speaker {
-            SpeakerLabel::Me => &self.pill_me,
-            SpeakerLabel::Remote | SpeakerLabel::RemoteSpeaker(1) => &self.pill_remote_primary,
-            SpeakerLabel::RemoteSpeaker(_) => &self.pill_remote_secondary,
+        match speaker_pill_color(speaker) {
+            SpeakerPillColor::Blue => &self.pill_blue,
+            SpeakerPillColor::Amber => &self.pill_amber,
+            SpeakerPillColor::Teal => &self.pill_teal,
+            SpeakerPillColor::Violet => &self.pill_violet,
         }
     }
 }
@@ -1645,7 +1695,7 @@ mod tests {
     fn sample_line(idx: usize, overlap: bool) -> SubtitleLine {
         SubtitleLine {
             timestamp_hhmm: format!("14:{idx:02}"),
-            speaker: SpeakerLabel::RemoteSpeaker(1),
+            speaker: SpeakerLabel::Speaker(1),
             text: format!("Line {idx}"),
             is_final: true,
             overlap,
@@ -1657,9 +1707,32 @@ mod tests {
         alpha >= 200 && blue >= 190 && green >= 140 && red <= 100 && blue > green && green > red
     }
 
-    fn is_remote_primary_pill_pixel(rgba: &[u8]) -> bool {
+    fn is_amber_pill_pixel(rgba: &[u8]) -> bool {
         let [red, green, blue, alpha] = [rgba[0], rgba[1], rgba[2], rgba[3]];
         alpha >= 200 && red >= 150 && (60..=110).contains(&green) && blue <= 35
+    }
+
+    fn is_blue_pill_pixel(rgba: &[u8]) -> bool {
+        let [red, green, blue, alpha] = [rgba[0], rgba[1], rgba[2], rgba[3]];
+        alpha >= 200 && red <= 55 && (55..=105).contains(&green) && blue >= 185
+    }
+
+    fn is_teal_pill_pixel(rgba: &[u8]) -> bool {
+        let [red, green, blue, alpha] = [rgba[0], rgba[1], rgba[2], rgba[3]];
+        alpha >= 200 && red <= 40 && (95..=140).contains(&green) && (90..=135).contains(&blue)
+    }
+
+    fn is_violet_pill_pixel(rgba: &[u8]) -> bool {
+        let [red, green, blue, alpha] = [rgba[0], rgba[1], rgba[2], rgba[3]];
+        alpha >= 200 && (85..=135).contains(&red) && (20..=65).contains(&green) && blue >= 185
+    }
+
+    fn count_matching_pixels(rgba: &[u8], predicate: fn(&[u8]) -> bool) -> usize {
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| predicate(px.as_slice()))
+            .count()
     }
 
     fn cyan_pixel_y_positions(width: u32, height: u32, rgba: &[u8]) -> Vec<u32> {
@@ -1697,7 +1770,7 @@ mod tests {
             font_size_pt: 32,
             lines: vec![SubtitleLine {
                 timestamp_hhmm: "2026-12-25 14:32:59.999".to_owned(),
-                speaker: SpeakerLabel::RemoteSpeaker(2),
+                speaker: SpeakerLabel::Speaker(2),
                 text: "Narrow surface test".to_owned(),
                 is_final: false,
                 overlap: true,
@@ -1891,28 +1964,28 @@ mod tests {
             lines: vec![
                 SubtitleLine {
                     timestamp_hhmm: "14:30".to_owned(),
-                    speaker: SpeakerLabel::Me,
+                    speaker: SpeakerLabel::Mic,
                     text: "First utterance wraps across several visual lines inside the compact 420 DIP overlay card to consume vertical budget quickly.".to_owned(),
                     is_final: true,
                     overlap: false,
                 },
                 SubtitleLine {
                     timestamp_hhmm: "14:31".to_owned(),
-                    speaker: SpeakerLabel::RemoteSpeaker(1),
+                    speaker: SpeakerLabel::Speaker(1),
                     text: "Second utterance also wraps across multiple lines so that all four utterances together definitely exceed the 132 DIP ceiling.".to_owned(),
                     is_final: true,
                     overlap: false,
                 },
                 SubtitleLine {
                     timestamp_hhmm: "14:32".to_owned(),
-                    speaker: SpeakerLabel::RemoteSpeaker(2),
+                    speaker: SpeakerLabel::Speaker(2),
                     text: "Third utterance continues the conversation with more wrapped content before the active partial arrives.".to_owned(),
                     is_final: true,
                     overlap: true,
                 },
                 SubtitleLine {
                     timestamp_hhmm: "14:33".to_owned(),
-                    speaker: SpeakerLabel::Me,
+                    speaker: SpeakerLabel::Mic,
                     text: "Newest streaming partial must remain completely visible at the bottom with its cyan indicator dot.".to_owned(),
                     is_final: false,
                     overlap: false,
@@ -1985,7 +2058,7 @@ mod tests {
             font_size_pt: 12,
             lines: vec![SubtitleLine {
                 timestamp_hhmm: "14:35".to_owned(),
-                speaker: SpeakerLabel::RemoteSpeaker(1),
+                speaker: SpeakerLabel::System,
                 text: huge_text,
                 is_final: false,
                 overlap: false,
@@ -2025,13 +2098,13 @@ mod tests {
             "scrolled streaming dot must remain inside bottom card padding (max_cyan_y={max_cyan_y}, h={h})"
         );
 
-        // Speaker pill (Remote 1 amber `#B45309`) remains pinned near the top of the card while
+        // Speaker pill (System amber `#B45309`) remains pinned near the top of the card while
         // the text column scrolls upward.
         let top_third_speaker_pill_pixels = (0..(h / 3))
             .flat_map(|y| (0..(w / 2)).map(move |x| (x, y)))
             .filter(|&(x, y)| {
                 let idx = ((y * w + x) * 4) as usize;
-                is_remote_primary_pill_pixel(&rgba[idx..idx + 4])
+                is_amber_pill_pixel(&rgba[idx..idx + 4])
             })
             .count();
         assert!(
@@ -2056,5 +2129,222 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn speaker_pill_palette_maps_neutral_speakers_deterministically() {
+        let expected_rgb = |color: SpeakerPillColor| -> (u8, u8, u8) {
+            let c = color.rgba();
+            let to_u8 = |v: f32| -> u8 {
+                let scaled = (v * 255.0).round();
+                u8::try_from(format!("{scaled:.0}").parse::<u16>().expect("byte")).expect("fits u8")
+            };
+            (to_u8(c.r), to_u8(c.g), to_u8(c.b))
+        };
+
+        assert_eq!(expected_rgb(SpeakerPillColor::Blue), (29, 78, 216));
+        assert_eq!(expected_rgb(SpeakerPillColor::Amber), (180, 83, 9));
+        assert_eq!(expected_rgb(SpeakerPillColor::Teal), (15, 118, 110));
+        assert_eq!(expected_rgb(SpeakerPillColor::Violet), (109, 40, 217));
+
+        assert_eq!(
+            speaker_pill_color(SpeakerLabel::Mic),
+            SpeakerPillColor::Blue
+        );
+        assert_eq!(
+            speaker_pill_color(SpeakerLabel::System),
+            SpeakerPillColor::Amber
+        );
+
+        let expected_cycle = [
+            (1_u8, SpeakerPillColor::Blue),
+            (2, SpeakerPillColor::Amber),
+            (3, SpeakerPillColor::Teal),
+            (4, SpeakerPillColor::Violet),
+            (5, SpeakerPillColor::Blue),
+            (6, SpeakerPillColor::Amber),
+            (7, SpeakerPillColor::Teal),
+            (8, SpeakerPillColor::Violet),
+        ];
+        for (id, expected) in expected_cycle {
+            assert_eq!(
+                speaker_pill_color(SpeakerLabel::Speaker(id)),
+                expected,
+                "Speaker({id}) must map to {expected:?}"
+            );
+        }
+
+        // Render all four neutral palette colors via WARP and confirm each pill color appears.
+        let palette_snapshot = SubtitleSnapshot {
+            visible: true,
+            font_size_pt: 12,
+            lines: vec![
+                SubtitleLine {
+                    timestamp_hhmm: "14:32".to_owned(),
+                    speaker: SpeakerLabel::Speaker(1),
+                    text: "Blue pill check.".to_owned(),
+                    is_final: true,
+                    overlap: false,
+                },
+                SubtitleLine {
+                    timestamp_hhmm: "14:32".to_owned(),
+                    speaker: SpeakerLabel::Speaker(2),
+                    text: "Amber pill check.".to_owned(),
+                    is_final: true,
+                    overlap: false,
+                },
+                SubtitleLine {
+                    timestamp_hhmm: "14:32".to_owned(),
+                    speaker: SpeakerLabel::Speaker(3),
+                    text: "Teal pill check.".to_owned(),
+                    is_final: true,
+                    overlap: false,
+                },
+                SubtitleLine {
+                    timestamp_hhmm: "14:32".to_owned(),
+                    speaker: SpeakerLabel::Speaker(4),
+                    text: "Violet pill check.".to_owned(),
+                    is_final: true,
+                    overlap: false,
+                },
+            ],
+        };
+        let png = render_subtitle_snapshot_fitted_png(&palette_snapshot, 96.0)
+            .expect("render 4-color neutral speaker palette");
+        let (_, _, rgba) = decode_png_rgba(&png).expect("decode palette PNG");
+        assert!(count_matching_pixels(&rgba, is_blue_pill_pixel) >= 40);
+        assert!(count_matching_pixels(&rgba, is_amber_pill_pixel) >= 40);
+        assert!(count_matching_pixels(&rgba, is_teal_pill_pixel) >= 40);
+        assert!(count_matching_pixels(&rgba, is_violet_pill_pixel) >= 40);
+    }
+
+    fn group_vertical_clusters(mut ys: Vec<u32>) -> Vec<(u32, u32)> {
+        ys.sort_unstable();
+        ys.dedup();
+        let mut clusters: Vec<(u32, u32)> = Vec::new();
+        for y in ys {
+            if let Some(last) = clusters.last_mut()
+                && y <= last.1 + 2
+            {
+                last.1 = y;
+            } else {
+                clusters.push((y, y));
+            }
+        }
+        clusters
+    }
+
+    fn assert_zero_outer_margin_leak(width: u32, height: u32, rgba: &[u8], outer_margin: u32) {
+        for y in 0..height {
+            for x in 0..width {
+                if x < outer_margin
+                    || x >= width - outer_margin
+                    || y < outer_margin
+                    || y >= height - outer_margin
+                {
+                    let alpha = rgba[((y * width + x) * 4 + 3) as usize];
+                    assert_eq!(
+                        alpha, 0,
+                        "pixel ({x}, {y}) outside card rect leaked alpha={alpha}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn simultaneous_dual_channel_partials_render_cleanly_without_overlap_or_clipping() {
+        let snapshot = SubtitleSnapshot {
+            visible: true,
+            font_size_pt: 12,
+            lines: vec![
+                SubtitleLine {
+                    timestamp_hhmm: "14:32".to_owned(),
+                    speaker: SpeakerLabel::Mic,
+                    text: "Audio capture and AEC3 are active.".to_owned(),
+                    is_final: true,
+                    overlap: false,
+                },
+                SubtitleLine {
+                    timestamp_hhmm: "14:32".to_owned(),
+                    speaker: SpeakerLabel::System,
+                    text: "Sounds good, let's test dual live partials.".to_owned(),
+                    is_final: true,
+                    overlap: false,
+                },
+                SubtitleLine {
+                    timestamp_hhmm: "14:32".to_owned(),
+                    speaker: SpeakerLabel::Speaker(1),
+                    text: "Speaking on Mic right now...".to_owned(),
+                    is_final: false,
+                    overlap: false,
+                },
+                SubtitleLine {
+                    timestamp_hhmm: "14:32".to_owned(),
+                    speaker: SpeakerLabel::Speaker(2),
+                    text: "Simultaneous System reply streaming...".to_owned(),
+                    is_final: false,
+                    overlap: false,
+                },
+            ],
+        };
+
+        let (width_dip, max_height_dip) = overlay_dimensions_dip(12);
+        let _com = ComGuard::init_mta().expect("init COM");
+        let dwrite = create_dwrite_factory().expect("create dwrite");
+        let (font_dip, meta_dip) = compute_font_dips(12);
+        let formats = OverlayTextFormats::new(&dwrite, font_dip, meta_dip).expect("formats");
+        let laid_out =
+            layout_overlay_snapshot(&dwrite, &formats, &snapshot, width_dip, max_height_dip)
+                .expect("layout simultaneous partials");
+
+        assert_eq!(laid_out.selected_lines.len(), 4);
+        assert!(laid_out.selected_lines[0].is_final && laid_out.selected_lines[1].is_final);
+        assert!(!laid_out.selected_lines[2].is_final && !laid_out.selected_lines[3].is_final);
+        assert!(laid_out.selected_lines[2].streaming_dot_offset.is_some());
+        assert!(laid_out.selected_lines[3].streaming_dot_offset.is_some());
+        assert!(laid_out.snug_surface_h <= max_height_dip);
+
+        let m = &laid_out.metrics;
+        let mut cursor_y = m.inset + m.pad_y;
+        let mut row_ranges = Vec::new();
+        for line in &laid_out.selected_lines {
+            let top = cursor_y;
+            let bottom = top + line.line_h;
+            row_ranges.push((top, bottom));
+            cursor_y = bottom + m.line_gap;
+        }
+        for pair in row_ranges.windows(2) {
+            assert!(
+                pair[0].1 < pair[1].0,
+                "adjacent subtitle lines must not overlap vertically: {:?} vs {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        let content_bottom = laid_out.snug_surface_h - m.inset - m.pad_y;
+        assert!(
+            row_ranges[3].1 <= content_bottom + 1.0,
+            "second simultaneous partial bottom ({}) must not clip past content_bottom ({content_bottom})",
+            row_ranges[3].1
+        );
+
+        let png = render_subtitle_snapshot_fitted_png(&snapshot, 96.0)
+            .expect("render dual simultaneous partials PNG");
+        let (width, height, rgba) = decode_png_rgba(&png).expect("decode dual partials PNG");
+        assert_eq!(width, 420);
+        assert!(height <= 132);
+
+        let clusters = group_vertical_clusters(cyan_pixel_y_positions(width, height, &rgba));
+        assert_eq!(
+            clusters.len(),
+            2,
+            "expected exactly 2 vertically separated cyan streaming dots, got {clusters:?}"
+        );
+        assert!(
+            clusters[1].0 > clusters[0].1 + 6 && clusters[1].1 < height - 6,
+            "dual partial streaming dots must be separated inside padding (h={height}): {clusters:?}"
+        );
+        assert_zero_outer_margin_leak(width, height, &rgba, 3);
     }
 }

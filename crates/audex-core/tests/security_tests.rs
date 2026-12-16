@@ -82,6 +82,10 @@ fn reserved_windows_names_are_rejected_and_neutralized(#[case] reserved: &str) {
 #[rstest]
 #[case("[17:00] Remote: CON")]
 #[case("[17:00] Me: NUL")]
+#[case("[17:00] Mic: CON")]
+#[case("[17:00] System: NUL")]
+#[case("[17:00] Speaker 1: PRN")]
+#[case("[17:00] Speaker 2 [Overlap]: AUX")]
 #[case("PRN")]
 #[case("AUX")]
 #[case("COM1")]
@@ -112,6 +116,10 @@ fn summarizer_neutralizes_reserved_names_and_traversal_payloads(#[case] maliciou
         malicious_text,
         "[17:00] Remote: CON"
             | "[17:00] Me: NUL"
+            | "[17:00] Mic: CON"
+            | "[17:00] System: NUL"
+            | "[17:00] Speaker 1: PRN"
+            | "[17:00] Speaker 2 [Overlap]: AUX"
             | "PRN"
             | "AUX"
             | "COM1"
@@ -297,6 +305,53 @@ fn scoped_auto_download_denies_non_vad_and_malicious_profile_ids(#[case] profile
         !is_auto_download_allowed(profile_id),
         "profile_id '{profile_id}' must be denied by scoped auto-download policy"
     );
+}
+
+#[test]
+fn neutral_speaker_transcript_session_stays_contained_with_zero_raw_audio_files() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let output_dir = root.path().join("transcripts");
+    let dt: jiff::ZonedDateTime = "2026-12-25T20:31:00+00:00[UTC]".parse().expect("dt");
+
+    let metadata = TranscriptMetadata {
+        started_at: dt.clone(),
+        mode_label: "Auto-listen".to_owned(),
+        model_name: "Streaming Bilingual EN/ZH".to_owned(),
+    };
+    let mut writer = TranscriptSessionWriter::new(output_dir.clone(), None, metadata);
+    let outcome = writer
+        .append_utterance(
+            &dt,
+            "System",
+            "System architecture ..\\..\\CON review with zero network",
+            false,
+        )
+        .expect("append System utterance");
+    let transcript_path = match outcome {
+        WriteOutcome::Primary(path) => path,
+        WriteOutcome::Fallback { .. } => panic!("expected primary output dir write"),
+    };
+    writer
+        .append_utterance(&dt, "Mic", "Confirmed local-only audio path.", false)
+        .expect("append Mic utterance");
+    writer
+        .append_utterance(&dt, "Speaker 1", "Diarized speaker line.", false)
+        .expect("append Speaker 1 utterance");
+    writer
+        .append_utterance(&dt, "Speaker 2", "Concurrent speaker line.", true)
+        .expect("append Speaker 2 overlap utterance");
+
+    let canonical_output = fs::canonicalize(&output_dir).expect("canonical output_dir");
+    assert_eq!(transcript_path.parent(), Some(canonical_output.as_path()));
+    let body = fs::read_to_string(&transcript_path).expect("read saved transcript");
+    assert!(body.contains("[20:31] System: "));
+    assert!(body.contains("[20:31] Mic: "));
+    assert!(body.contains("[20:31] Speaker 1: "));
+    assert!(body.contains("[20:31] Speaker 2 [Overlap]: "));
+    assert!(!body.contains("] Me:"));
+    assert!(!body.contains("] Remote:"));
+
+    assert_no_audio_or_temp_files(root.path());
 }
 
 fn assert_no_audio_or_temp_files(dir: &Path) {

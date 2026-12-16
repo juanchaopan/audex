@@ -18,7 +18,7 @@
 | `launch_at_signin` | `bool` | Yes | `false` | Boolean; synchronizes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Audex` | `Failed to update Windows sign-in startup setting.` |
 | `session_silence_timeout_secs` | `u32` | Yes | `30` | `10..=300` | `Session silence timeout must be between 10 and 300 seconds.` |
 | `worker_idle_timeout_secs` | `u32` | Yes | `60` | `15..=600` | `Worker idle timeout must be between 15 and 600 seconds.` |
-| `enable_remote_diarization` | `bool` | Yes | `true` | Boolean | — |
+| `enable_remote_diarization` | `bool` | Yes | `true` | Boolean; enables dual-channel multi-speaker diarization (`Speaker 1`, `Speaker 2`, …) across both `Mic` and `System` channels while preserving the `V2` TOML key name | — |
 | `enable_overlap_separation` | `bool` | Yes | `true` | Boolean | — |
 
 ### `V1 -> V2` Migration Rules
@@ -29,7 +29,7 @@
   - `balanced` -> `"parakeet-tdt-0.6b-v3-int8"`
   - `high_accuracy` -> `"whisper-base-fp32-gpu"`
 - All new `V2` fields receive their defaults above and `version` becomes `2`.
-- `V1` migration script (`0001_initial_config`) and `V2` (`0002_mvp_settings`) remain immutable with their recorded SHA-256 digests in `migrations.toml`. Already-persisted `V2` `config.toml` values (such as a previously saved `subtitle_font_size = 18`) remain valid and untouched on load with no `V2 -> V3` migration.
+- `V1` migration script (`0001_initial_config`) and `V2` (`0002_mvp_settings`) remain immutable with their recorded SHA-256 digests in `migrations.toml`. Already-persisted `V2` `config.toml` values (including `enable_remote_diarization` and previously saved `subtitle_font_size`) remain valid and untouched on load with no `V2 -> V3` migration; WebRTC AEC3 echo suppression is always active in `audex-audio`.
 
 ## 2. Rebuildable Model Cache (`%LOCALAPPDATA%\Audex\models\`)
 
@@ -47,6 +47,7 @@
 - Active downloads write to `<file>.part` and verify SHA-256 before atomic rename to the final filename.
 - Canceled or failed downloads delete `.part` files immediately without touching existing installed models.
 - `Rebuild Cache` removes all subdirectories under a marked cache directory and recreates `.audex-cache-marker`.
+- The speaker diarization add-on retains its catalog directory ID `remote-diarization-pack` so existing user caches remain valid without re-downloading.
 
 ## 3. Pinned Model Catalog (from Spike `#3`)
 
@@ -60,7 +61,7 @@
 | `whisper-base-int8` | Multilingual 99-Lang Compact | Ultra-light (`<= 300 MB`) | Chunked | 99 languages | 102.4 MB | Apache-2.0 / MIT | CPU |
 | `parakeet-tdt-0.6b-v3-int8` | EU + EN High-Precision | Balanced (`<= 600 MB`) | Chunked | 25 European + EN | 639.0 MB | CC-BY-4.0 (attribution in UI) | CPU (opt CUDA/DML) |
 | `whisper-base-fp32-gpu` | Multilingual 99-Lang GPU | High-accuracy (`<= 2 GB`) | Chunked | 99 languages | 398.0 MB | Apache-2.0 / MIT | Opt-in CUDA (CPU fallback) |
-| `remote-diarization-pack` | Remote Speaker Diarization (`pyannote` + `3dspeaker`) | Add-on (`0 MB` VRAM) | Windowed | Language-agnostic | 39.2 MB | MIT + Apache-2.0 | CPU |
+| `remote-diarization-pack` | Speaker Diarization (`pyannote` + `3dspeaker`) | Add-on (`0 MB` VRAM) | Windowed | Language-agnostic | 39.2 MB | MIT + Apache-2.0 | CPU |
 | `overlap-convtasnet` | 2-Speaker Overlap Separation (`Conv-TasNet`) | Add-on (`<= 400 MB` DML) | Overlap-gated | Language-agnostic | 19.2 MB | CC-BY-SA-4.0 (attribution in UI) | DirectML / CUDA / CPU |
 
 ## 4. Plain-Text Transcript Files
@@ -74,7 +75,7 @@
 
 ### File Body Format
 
-UTF-8 plain text with compact metadata header followed by one line per finalized utterance:
+UTF-8 plain text with compact metadata header followed by one line per finalized utterance using neutral speaker attribution (`Speaker 1`, `Speaker 2`, … when diarization is enabled and installed; `Mic` / `System` when diarization is disabled or uninstalled — never hardcoded `"Me"`):
 
 ```text
 # Audex Transcript
@@ -82,12 +83,13 @@ Date: 2026-12-25 20:31
 Mode: Auto-listen
 Model: Streaming Bilingual EN/ZH
 
-[20:31] Me: Let's confirm the Q4 release checklist before we wrap up.
-[20:31] Remote 1: 下周三发布前完成压力测试，DirectML 显存已稳定在 0 MB 空闲。
-[20:31] Remote 2 [Overlap]: I will verify the Windows installer upgrade path tonight.
+[20:31] Speaker 1: Let's confirm the Q4 release checklist before we wrap up.
+[20:31] Speaker 2: 下周三发布前完成压力测试，DirectML 显存已稳定在 0 MB 空闲。
+[20:31] Speaker 3 [Overlap]: I will verify the Windows installer upgrade path tonight.
 ```
 
+- When speaker diarization is disabled or uninstalled, lines use neutral channel labels (`[20:31] Mic: ...` and `[20:31] System: ...`).
 - Every finalized utterance line is flushed to disk immediately upon finalization.
 - Zero raw audio samples are ever written to disk.
 
-Last changed: #19 (2026-12-15)
+Last changed: #20 (2026-12-15)

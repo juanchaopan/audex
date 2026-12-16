@@ -1,6 +1,8 @@
 //! Audio capture adapter crate (Windows WASAPI dual-source capture, `rubato` 16 kHz mono
-//! resampling, hot-plug/sleep-wake recovery, RMS metering, and deterministic headless stubs).
+//! resampling, WebRTC AEC3 echo suppression, hot-plug/sleep-wake recovery, RMS metering, and
+//! deterministic headless stubs).
 
+pub mod aec;
 pub mod resampler;
 pub mod wasapi;
 
@@ -14,22 +16,25 @@ use audex_core::ports::{
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use windows::Win32::Media::Audio::AUDCLNT_STREAMFLAGS_LOOPBACK;
 
+pub use crate::aec::{
+    AEC3_FRAME_SAMPLES, AEC3_SAMPLE_RATE_HZ, Aec3Error, Aec3Processor, DualAecProcessor,
+    IDLE_HANGOVER_SAMPLES, SYSTEM_ACTIVE_THRESHOLD_DBFS,
+};
 pub use crate::resampler::{
     MAX_SUPPORTED_SAMPLE_RATE_HZ, MIN_SUPPORTED_SAMPLE_RATE_HZ, MonoResampler, ResamplerError,
-    SILENCE_DBFS, SampleFormat, TARGET_SAMPLE_RATE_HZ, VAD_FRAME_SAMPLES, build_mono_resampler,
-    compute_rms_dbfs, decode_pcm_bytes, decode_pcm_to_mono_into, downmix_to_mono,
+    SILENCE_DBFS, SampleFormat, TARGET_SAMPLE_RATE_HZ, VAD_FRAME_DURATION_MS, VAD_FRAME_SAMPLES,
+    build_mono_resampler, compute_rms_dbfs, decode_pcm_bytes, decode_pcm_to_mono_into,
+    downmix_to_mono,
 };
 use crate::wasapi::{AudioTelemetry, CaptureControl};
 pub use crate::wasapi::{
     DEFAULT_EVENT_CHANNEL_CAPACITY, DEFAULT_FRAME_CHANNEL_CAPACITY, DroppedFrameCounts,
-    DualCaptureConfig, DualCaptureHandle, DualWasapiCapture, LiveAudioLevels, send_non_blocking,
+    DualCaptureConfig, DualCaptureHandle, DualWasapiCapture, LiveAudioLevels,
+    WASAPI_CAPTURE_SHARE_MODE, send_non_blocking,
 };
 
 /// WASAPI stream flag required to open a render endpoint in loopback capture mode.
 pub const WASAPI_LOOPBACK_STREAM_FLAG: u32 = AUDCLNT_STREAMFLAGS_LOOPBACK;
-
-/// Duration of one `512`-sample `16 kHz` VAD frame in milliseconds.
-const VAD_FRAME_DURATION_MS: u64 = 32;
 
 /// In-memory stub implementing [`AudioCapture`] over a bounded channel.
 #[derive(Debug)]
@@ -78,7 +83,7 @@ impl AudioCapture for StubAudioCapture {
 
 /// Deterministic dual-source test double for headless CI integration and E2E tests.
 ///
-/// Generates synthetic `Me` and `Remote` [`DualAudioFrame`]s and [`AudioDeviceEvent`]s over
+/// Generates synthetic `Mic` and `System` [`DualAudioFrame`]s and [`AudioDeviceEvent`]s over
 /// bounded non-blocking channels with zero audio hardware dependencies.
 #[derive(Debug)]
 pub struct DualStubAudioCapture {
@@ -98,8 +103,8 @@ impl DualStubAudioCapture {
         let (event_tx, events_rx) = bounded(event_capacity.max(1));
         let control = Arc::new(CaptureControl::new(event_tx.clone()));
         let telemetry = Arc::new(AudioTelemetry::default());
-        telemetry.set_device_name(AudioSource::Me, Some("Stub Microphone".to_owned()));
-        telemetry.set_device_name(AudioSource::Remote, Some("Stub System Audio".to_owned()));
+        telemetry.set_device_name(AudioSource::Mic, Some("Stub Microphone".to_owned()));
+        telemetry.set_device_name(AudioSource::System, Some("Stub System Audio".to_owned()));
 
         Self {
             frame_tx,
@@ -259,30 +264,30 @@ mod tests {
     }
 
     #[test]
-    fn dual_stub_generates_deterministic_me_and_remote_frames_and_events() {
+    fn dual_stub_generates_deterministic_mic_and_system_frames_and_events() {
         let stub = DualStubAudioCapture::new(4, 8);
-        assert_eq!(stub.push_tone(AudioSource::Me, 440.0, 0.5, 2, 0), 2);
-        assert_eq!(stub.push_silence(AudioSource::Remote, 2, 64), 2);
+        assert_eq!(stub.push_tone(AudioSource::Mic, 440.0, 0.5, 2, 0), 2);
+        assert_eq!(stub.push_silence(AudioSource::System, 2, 64), 2);
         // Channel capacity is 4, so pushing one more frame must drop cleanly without blocking.
-        assert_eq!(stub.push_silence(AudioSource::Remote, 1, 128), 0);
+        assert_eq!(stub.push_silence(AudioSource::System, 1, 128), 0);
         assert_eq!(
             stub.dropped_frames(),
-            DroppedFrameCounts { me: 0, remote: 1 }
+            DroppedFrameCounts { mic: 0, system: 1 }
         );
 
         let levels = stub.live_levels();
-        assert!(levels.me_dbfs > -12.0 && levels.me_dbfs < -6.0);
-        assert!((levels.remote_dbfs - SILENCE_DBFS).abs() < f32::EPSILON);
-        assert_eq!(levels.me_device.as_deref(), Some("Stub Microphone"));
-        assert_eq!(levels.remote_device.as_deref(), Some("Stub System Audio"));
+        assert!(levels.mic_dbfs > -12.0 && levels.mic_dbfs < -6.0);
+        assert!((levels.system_dbfs - SILENCE_DBFS).abs() < f32::EPSILON);
+        assert_eq!(levels.mic_device.as_deref(), Some("Stub Microphone"));
+        assert_eq!(levels.system_device.as_deref(), Some("Stub System Audio"));
 
         let f0 = stub.frames_receiver().try_recv().expect("frame 0");
-        assert_eq!(f0.source, AudioSource::Me);
+        assert_eq!(f0.source, AudioSource::Mic);
         assert_eq!(f0.samples.len(), VAD_FRAME_SAMPLES);
         assert_eq!(f0.timestamp_ms, 0);
 
         let f1 = stub.frames_receiver().try_recv().expect("frame 1");
-        assert_eq!(f1.source, AudioSource::Me);
+        assert_eq!(f1.source, AudioSource::Mic);
         assert_eq!(f1.timestamp_ms, 32);
 
         stub.notify_power_event(true);

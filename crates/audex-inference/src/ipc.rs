@@ -23,8 +23,8 @@ pub const FRAME_KIND_JSON: u8 = 0x01;
 /// Frame kind tag for binary 16 kHz mono PCM audio chunks.
 pub const FRAME_KIND_PCM_AUDIO: u8 = 0x02;
 
-const AUDIO_SOURCE_ME: u8 = 0;
-const AUDIO_SOURCE_REMOTE: u8 = 1;
+const AUDIO_SOURCE_MIC: u8 = 0;
+const AUDIO_SOURCE_SYSTEM: u8 = 1;
 const AUDIO_CHUNK_HEADER_BYTES: usize = 1 + 8 + 4;
 
 /// Errors produced while framing, encoding, or decoding parent↔worker stdio IPC messages.
@@ -62,7 +62,7 @@ pub enum IpcError {
 /// Binary 16 kHz mono PCM audio chunk sent from parent to `--inference-worker`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IpcAudioChunk {
-    /// Audio channel (`Me` microphone or `Remote` playback loopback).
+    /// Audio channel (`Mic` microphone or `System` playback loopback).
     pub source: AudioSource,
     /// Monotonic session timestamp in milliseconds.
     pub timestamp_ms: u64,
@@ -79,7 +79,7 @@ pub struct WorkerInitConfig {
     pub model_dir: PathBuf,
     /// Requested execution provider preference.
     pub execution_provider: ExecutionProvider,
-    /// Whether remote multi-speaker diarization is enabled.
+    /// Whether dual-channel multi-speaker diarization is enabled.
     pub enable_remote_diarization: bool,
     /// Whether 2-speaker overlap separation (`Conv-TasNet`) is enabled.
     pub enable_overlap_separation: bool,
@@ -244,8 +244,8 @@ pub fn write_audio_samples<W: Write + ?Sized>(
     frame.extend_from_slice(&len_u32.to_le_bytes());
     frame.push(FRAME_KIND_PCM_AUDIO);
     frame.push(match source {
-        AudioSource::Me => AUDIO_SOURCE_ME,
-        AudioSource::Remote => AUDIO_SOURCE_REMOTE,
+        AudioSource::Mic => AUDIO_SOURCE_MIC,
+        AudioSource::System => AUDIO_SOURCE_SYSTEM,
     });
     frame.extend_from_slice(&timestamp_ms.to_le_bytes());
     frame.extend_from_slice(&sample_count.to_le_bytes());
@@ -400,8 +400,8 @@ fn decode_audio_chunk(body: &[u8]) -> Result<IpcAudioChunk, IpcError> {
     }
 
     let source = match body[0] {
-        AUDIO_SOURCE_ME => AudioSource::Me,
-        AUDIO_SOURCE_REMOTE => AudioSource::Remote,
+        AUDIO_SOURCE_MIC => AudioSource::Mic,
+        AUDIO_SOURCE_SYSTEM => AudioSource::System,
         tag => return Err(IpcError::InvalidAudioSource { tag }),
     };
 
@@ -483,17 +483,17 @@ mod tests {
 
         let chunks = vec![
             IpcAudioChunk {
-                source: AudioSource::Me,
+                source: AudioSource::Mic,
                 timestamp_ms: 1_234,
                 samples: vec![0.0_f32, -0.5, 0.25, 1.0],
             },
             IpcAudioChunk {
-                source: AudioSource::Remote,
+                source: AudioSource::System,
                 timestamp_ms: 5_678,
                 samples: vec![-1.0_f32, 0.125, -0.75],
             },
             IpcAudioChunk {
-                source: AudioSource::Remote,
+                source: AudioSource::System,
                 timestamp_ms: 9_000,
                 samples: Vec::new(),
             },
@@ -537,15 +537,15 @@ mod tests {
                 fallback_reason: Some("CUDA unavailable; fell back to CPU".to_owned()),
             },
             WorkerResponse::Partial {
-                source: AudioSource::Me,
-                speaker_label: SpeakerLabel::Me,
+                source: AudioSource::Mic,
+                speaker_label: SpeakerLabel::Mic,
                 text: "Hello".to_owned(),
                 timestamp_ms: 500,
                 overlap: false,
             },
             WorkerResponse::Final {
-                source: AudioSource::Remote,
-                speaker_label: SpeakerLabel::RemoteSpeaker(2),
+                source: AudioSource::System,
+                speaker_label: SpeakerLabel::Speaker(2),
                 text: "Confirmed".to_owned(),
                 timestamp_ms: 1_250,
                 overlap: true,
@@ -617,7 +617,7 @@ mod tests {
         ));
 
         let mut audio_wire = Vec::new();
-        write_audio_samples(&mut audio_wire, AudioSource::Me, 1, &[0.0]).expect("write audio");
+        write_audio_samples(&mut audio_wire, AudioSource::Mic, 1, &[0.0]).expect("write audio");
         assert!(matches!(
             read_worker_response(&mut Cursor::new(audio_wire)),
             Err(IpcError::UnexpectedFrameKind {
@@ -654,7 +654,7 @@ mod tests {
         let len = u32::try_from(1 + AUDIO_CHUNK_HEADER_BYTES + 8).expect("len");
         truncated_samples.extend_from_slice(&len.to_le_bytes());
         truncated_samples.push(FRAME_KIND_PCM_AUDIO);
-        truncated_samples.push(AUDIO_SOURCE_ME);
+        truncated_samples.push(AUDIO_SOURCE_MIC);
         truncated_samples.extend_from_slice(&100_u64.to_le_bytes());
         truncated_samples.extend_from_slice(&4_u32.to_le_bytes());
         truncated_samples.extend_from_slice(&[0_u8; 8]);
@@ -667,7 +667,7 @@ mod tests {
         let trailing_len = u32::try_from(1 + AUDIO_CHUNK_HEADER_BYTES + 5).expect("len");
         trailing.extend_from_slice(&trailing_len.to_le_bytes());
         trailing.push(FRAME_KIND_PCM_AUDIO);
-        trailing.push(AUDIO_SOURCE_REMOTE);
+        trailing.push(AUDIO_SOURCE_SYSTEM);
         trailing.extend_from_slice(&100_u64.to_le_bytes());
         trailing.extend_from_slice(&1_u32.to_le_bytes());
         trailing.extend_from_slice(&[0_u8; 5]);

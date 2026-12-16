@@ -31,7 +31,7 @@ Communication uses length-prefixed binary frames over anonymous stdin/stdout pip
 Each frame starts with a 1-byte kind tag:
 
 - `0x01`: UTF-8 JSON control/result message (`WorkerRequest` / `WorkerResponse`).
-- `0x02`: Binary PCM audio chunk (`u8` source tag: `0 = Me`, `1 = Remote`; `u64` timestamp ms; `u32` sample count; followed by little-endian `f32` 16 kHz mono samples).
+- `0x02`: Binary PCM audio chunk (`u8` source tag: `0 = Mic`, `1 = System`; `u64` timestamp ms; `u32` sample count; followed by little-endian `f32` 16 kHz mono samples).
 
 ### Control Messages (`0x01`)
 
@@ -51,13 +51,15 @@ Worker -> Parent (`WorkerResponse`):
 
 ## 3. Core Port Traits (`audex-core/src/ports.rs`) & Desktop UI Contracts
 
-- `AudioSource` (`Me` | `Remote`) and `SpeakerLabel` (`Me` | `Remote` | `RemoteSpeaker(u8)`).
+- `AudioSource` (`Mic` | `System`) with display labels `"Mic"` and `"System"` (never hardcoded `"Me"` or `"Remote"`).
+- `SpeakerLabel` (`Mic` | `System` | `Speaker(u8)`) with display labels `"Mic"`, `"System"`, and `"Speaker 1"`, `"Speaker 2"`, … (unified session-local neutral numbering across both `Mic` and `System` channels when diarization is enabled and installed).
 - `DualAudioFrame { source: AudioSource, samples: Vec<f32>, sample_rate_hz: u32, rms_dbfs: f32, timestamp_ms: u64 }`.
 - `UtteranceEvent { source: AudioSource, speaker: SpeakerLabel, text: String, is_final: bool, overlap: bool, timestamp_ms: u64 }`.
-- `AudioCapture` / `DualAudioCapture`: delivers 16 kHz mono frames for `Me` and `Remote`, exposes live RMS levels and device health/recovery events.
-- `VoiceActivityDetector`: processes 512-sample (32 ms) 16 kHz frames on CPU and returns speech probability `0.0..=1.0`.
-- `SpeechRecognizer` / `InferenceBackend`: processes audio frames, flushes utterances, and emits `UtteranceEvent`s.
-- `SubtitleRenderer` / `OverlayPresenter`: renders active subtitle lines (finalized + partial, speaker pills, `[Overlap]` badge, configurable font size `10..=32` pt, default `12` pt, CJK/HiDPI support) or clears/hides when idle.
+- `AudioCapture` / `DualAudioCapture` & `audex-audio::aec`: delivers 16 kHz mono frames for `Mic` and `System`, runs pure-Rust WebRTC AEC3 (`aec3`) inside `audex-audio` using `System` loopback as the render reference and `Mic` capture as the near-end input (adapting between `10 ms` / `160`-sample AEC3 frames and `32 ms` / `512`-sample VAD frames, bypassing AEC3 when `System` playback has been silent `< -60 dBFS` for `> 1.0 s`, and resetting AEC3 filter state on audio device change/recovery or OS wake), exposes live post-AEC `Mic` and `System` RMS levels, and emits neutral `Mic` / `System` device health/recovery events while keeping WASAPI capture in shared mode (`#16`).
+- `VoiceActivityDetector`: processes 512-sample (32 ms) 16 kHz frames on CPU with independent per-source (`Mic` and `System`) recurrent states and returns speech probability `0.0..=1.0`.
+- `SpeechRecognizer` / `InferenceBackend`: processes audio frames, runs dual-channel CPU speaker diarization (`pyannote` + `3dspeaker`) across both `Mic` and `System` utterances when enabled and installed, flushes utterances, and emits `UtteranceEvent`s.
+- `SessionCoordinator` independent per-channel partial tracking (`audex-core/src/pipeline/coordinator.rs`): stores separate `mic_partial` and `system_partial` slots (with monotonic update ordering) so concurrent partials never overwrite each other; renders up to 2 simultaneous live partial lines at the bottom of the 4-line `SubtitleSnapshot` (most-recently-updated last), keeping remaining slots above for recent finalized utterances; finalizing one channel clears only that channel's partial slot.
+- `SubtitleRenderer` / `OverlayPresenter`: renders active subtitle lines (finalized + up to 2 live partials, neutral speaker pills with deterministic palette: `Mic` blue `#1d4ed8`, `System` amber `#b45309`, `Speaker N` cycling `#1d4ed8` -> `#b45309` -> `#0f766e` -> `#6d28d9`, `[Overlap]` badge, configurable font size `10..=32` pt, default `12` pt, CJK/HiDPI support) or clears/hides when idle.
 - **`Win32SubtitleOverlayWindow` Compact Bottom-Anchored & Overflow-Safe Contract (`crates/audex-ui/src/overlay.rs`)**:
   - Stays hidden (`SW_HIDE`) whenever `!snapshot.visible || snapshot.lines.is_empty()`.
   - Uses compact baseline geometry at `12` pt default (`420` DIP width, max `132` DIP height) and scales proportionally across the full `10..=32` pt range (including scaling below `18` pt rather than clamping scale at `1.0`), clamped safely inside the primary monitor work area.
@@ -83,10 +85,13 @@ Worker -> Parent (`WorkerResponse`):
   - Attaches the programmatic Audex `"A"` icon (`ICON_BIG` and `ICON_SMALL`) to the Settings window so `WM_GETICON`, title bar, taskbar button, and Alt+Tab display the Audex icon.
   - **Per-Monitor HiDPI sizing (`100%`–`200%` / `96`–`192` DPI)**: Computes the outer Settings window dimensions from the scaled logical client area via `AdjustWindowRectExForDpi` and scales control bounds, margins, and UI font metrics using `GetDpiForWindow` (updating geometry and font cleanly on `WM_DPICHANGED` across monitors) so the bottom `Save` and `Close` buttons and all three tabs always have full bottom margin and never clip.
   - **Win32 clipping & repaint contract**: Top-level Settings window and sibling controls use `WS_CLIPCHILDREN` / `WS_CLIPSIBLINGS` with consistent tab-control z-order (`HWND_BOTTOM` for the tab frame, child controls above it) and trigger explicit `RedrawWindow` / `InvalidateRect` refreshes on tab switches, window show from the tray, and live download progress updates so both model lists paint immediately without requiring row clicks.
-  - **`Settings -> Audio & Subtitles` font slider contract**: Accepts `10..=32` pt (`default: 12 pt`) with inline error `"Subtitle font size must be between 10 and 32 pt."` for out-of-range values.
+  - **`Settings -> Audio & Subtitles` neutral copy & font slider contract**:
+    - Live meter labels read `Microphone (Mic) — <device> (16 kHz mono · AEC3)` and `System Playback (System) — <device> [Loopback]`.
+    - Multi-speaker section reads `Multi-Speaker Handling` with checkbox `Enable multi-speaker diarization (Speaker 1 / Speaker 2)` (covering both `Mic` and `System` channels) and `Enable on-demand 2-speaker overlap separation (Conv-TasNet)`.
+    - Font slider accepts `10..=32` pt (`default: 12 pt`) with inline error `"Subtitle font size must be between 10 and 32 pt."` for out-of-range values.
   - **Two-list `Settings -> Models` contract**:
     - Compact top `Auto-Listen VAD` status row displays `Silero VAD v6.3` state (`Ready`, `Downloading (N%)`, or `Error: <reason>`) with a `Retry` button emitting `UiEvent::DownloadModel("silero-vad-v6.3")`; `silero-vad-v6.3` never appears in either model list.
-    - **Installed Models** list contains installed ASR profiles and installed optional add-on packs (`Set Active` emits `UiEvent::SetActiveModel(profile_id)` immediately without requiring `Save` or overwriting unsaved edits on other tabs; `Delete` emits `UiEvent::DeleteModel(profile_id)`).
+    - **Installed Models** list contains installed ASR profiles and installed optional add-on packs (`Speaker Diarization`, `2-Speaker Overlap Separation`; `Set Active` emits `UiEvent::SetActiveModel(profile_id)` immediately without requiring `Save` or overwriting unsaved edits on other tabs; `Delete` emits `UiEvent::DeleteModel(profile_id)`).
     - **Available Models Catalog** list contains not-yet-installed ASR profiles and optional add-on packs (`Download` / `Retry` emits `UiEvent::DownloadModel(profile_id)`; `Cancel` emits `UiEvent::CancelDownload(profile_id)`).
 
 ## 4. Scoped Model Download & Offline Import (`audex-inference::downloader`)
@@ -124,4 +129,4 @@ Worker -> Parent (`WorkerResponse`):
   - Optional Desktop shortcut (`DesktopFolder\Audex.lnk`) is created when `INSTALLDESKTOPSHORTCUT="1"` with `Icon="AudexIcon"` and removed cleanly on uninstall.
   - Uninstall (`REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE`) removes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Audex`.
 
-Last changed: #19 (2026-12-15)
+Last changed: #20 (2026-12-15)

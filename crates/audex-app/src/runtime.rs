@@ -1789,18 +1789,18 @@ fn find_offline_source_dir(root: &Path, spec: &ModelProfileSpec) -> Option<PathB
 
 fn push_live_audio_levels(ctx: &mut RuntimeContext, capture: Option<&DualWasapiCapture>) {
     let levels = capture.map_or_else(LiveAudioLevels::default, DualWasapiCapture::live_levels);
-    let (me_fallback, remote_fallback) = if capture.is_some() {
+    let (mic_fallback, system_fallback) = if capture.is_some() {
         ("Microphone Unavailable", "System Playback Unavailable")
     } else {
         ("Microphone (Idle)", "System Playback (Idle)")
     };
     let snapshot = AudioLevelsSnapshot {
-        me_device_name: levels.me_device.unwrap_or_else(|| me_fallback.to_owned()),
-        me_dbfs: levels.me_dbfs,
-        remote_device_name: levels
-            .remote_device
-            .unwrap_or_else(|| remote_fallback.to_owned()),
-        remote_dbfs: levels.remote_dbfs,
+        mic_device_name: levels.mic_device.unwrap_or_else(|| mic_fallback.to_owned()),
+        mic_dbfs: levels.mic_dbfs,
+        system_device_name: levels
+            .system_device
+            .unwrap_or_else(|| system_fallback.to_owned()),
+        system_dbfs: levels.system_dbfs,
         recovery_status: ctx.recovery_status.clone(),
     };
 

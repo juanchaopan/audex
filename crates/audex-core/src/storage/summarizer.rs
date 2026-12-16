@@ -264,18 +264,31 @@ fn strip_overlap_tags(input: &str) -> Cow<'_, str> {
     }
 }
 
+fn is_numbered_speaker_prefix(text: &str, prefix: &str) -> bool {
+    let prefix_len = prefix.len();
+    if text.len() <= prefix_len || !text.is_char_boundary(prefix_len) {
+        return false;
+    }
+    if !text[..prefix_len].eq_ignore_ascii_case(prefix) {
+        return false;
+    }
+    let rest = &text[prefix_len..];
+    let digits = rest.trim_start();
+    rest.len() > digits.len() && !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+}
+
 fn strip_speaker_prefix(line: &str) -> Cow<'_, str> {
     let mut rest = strip_leading_timestamp(line);
     if let Some(colon_idx) = rest.find(':') {
         let candidate = rest[..colon_idx].trim();
         let without_overlap = strip_trailing_overlap(candidate).trim();
 
-        let is_speaker_label = without_overlap.eq_ignore_ascii_case("me")
+        let is_speaker_label = without_overlap.eq_ignore_ascii_case("mic")
+            || without_overlap.eq_ignore_ascii_case("system")
+            || is_numbered_speaker_prefix(without_overlap, "speaker")
+            || without_overlap.eq_ignore_ascii_case("me")
             || without_overlap.eq_ignore_ascii_case("remote")
-            || (without_overlap.len() > 7
-                && without_overlap.is_char_boundary(7)
-                && without_overlap[..7].eq_ignore_ascii_case("remote ")
-                && without_overlap[7..].chars().all(|c| c.is_ascii_digit()))
+            || is_numbered_speaker_prefix(without_overlap, "remote")
             || (without_overlap.is_empty() && candidate.eq_ignore_ascii_case(OVERLAP_TAG));
 
         if is_speaker_label {
@@ -758,6 +771,52 @@ mod tests {
         assert!(!uppercase_overlap.contains("Remote"));
         assert!(!uppercase_overlap.contains("Overlap"));
         assert!(uppercase_overlap.contains("Directml") || uppercase_overlap.contains("Memory"));
+    }
+
+    #[test]
+    fn strips_neutral_and_legacy_speaker_prefixes_while_preserving_system_topic_word() {
+        // Must strip leading "System:" speaker prefix while keeping "System" in the topic body.
+        assert_eq!(
+            summarize_for_filename("System: System architecture review"),
+            "System Architecture Review"
+        );
+        assert_eq!(
+            summarize_for_filename("[09:00] System: System architecture review"),
+            "System Architecture Review"
+        );
+        assert!(
+            !is_english_stopword("system"),
+            "'system' must not be in ENGLISH_STOPWORDS"
+        );
+
+        let mic = summarize_for_filename("[10:15] Mic: Quarterly budget sync");
+        assert!(!mic.contains("Mic"));
+        assert_eq!(mic, "Quarterly Budget Sync");
+
+        let speaker_one = summarize_for_filename("[10:16] Speaker 1: Quarterly roadmap review");
+        assert!(!speaker_one.contains("Speaker"));
+        assert_eq!(speaker_one, "Quarterly Roadmap Review");
+
+        let speaker_overlap =
+            summarize_for_filename("[10:17] Speaker 2 [Overlap]: DirectML memory budget check");
+        assert!(!speaker_overlap.contains("Speaker"));
+        assert!(!speaker_overlap.contains("Overlap"));
+        assert!(speaker_overlap.contains("Directml") && speaker_overlap.contains("Memory"));
+
+        let legacy_me = summarize_for_filename("[10:18] Me: Installer upgrade checklist");
+        assert!(!legacy_me.contains("Me"));
+        assert_eq!(legacy_me, "Installer Upgrade Checklist");
+
+        let legacy_remote = summarize_for_filename("[10:19] Remote 1: Release notes review");
+        assert!(!legacy_remote.contains("Remote"));
+        assert_eq!(legacy_remote, "Release Notes Review");
+
+        // Fallback when only speaker prefix and filler remain.
+        assert_eq!(
+            summarize_for_filename("[10:20] System [Overlap]: um uh okay"),
+            FALLBACK_SUMMARY
+        );
+        assert_eq!(summarize_for_filename("[10:21] Mic: NUL"), FALLBACK_SUMMARY);
     }
 
     #[rstest]

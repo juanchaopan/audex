@@ -30,6 +30,7 @@ directories = "6.0.0"
 sha2 = "0.11.3"
 jiff = { version = "1.1.1", features = ["serde"] }
 rubato = { version = "5.1.1", default-features = false, features = ["fft_resampler"] }
+aec3 = "0.5.0"
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "cuda", "directml"] }
 rustfft = "6.4.1"
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }

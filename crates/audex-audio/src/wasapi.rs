@@ -7,17 +7,17 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use audex_core::ports::{AudioDeviceEvent, AudioSource, DualAudioFrame, PortError};
-use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded};
 use thiserror::Error;
 use tracing::{debug, info, warn};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_RESOURCES_INVALIDATED,
-    AUDCLNT_E_SERVICE_NOT_RUNNING, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
-    IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator, IMMNotificationClient,
-    MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture,
-    eCommunications, eConsole, eRender,
+    AUDCLNT_E_SERVICE_NOT_RUNNING, AUDCLNT_SHAREMODE, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, IAudioCaptureClient, IAudioClient, IMMDevice,
+    IMMDeviceEnumerator, IMMNotificationClient, MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX,
+    WAVEFORMATEXTENSIBLE, eCapture, eCommunications, eConsole, eRender,
 };
 use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE};
 use windows::Win32::Media::Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT};
@@ -30,10 +30,11 @@ use windows::Win32::System::Com::{
 };
 use windows_core::PWSTR;
 
+use crate::aec::DualAecProcessor;
 use crate::resampler::{
     MAX_SUPPORTED_SAMPLE_RATE_HZ, MIN_SUPPORTED_SAMPLE_RATE_HZ, MonoResampler, ResamplerError,
-    SILENCE_DBFS, SampleFormat, TARGET_SAMPLE_RATE_HZ, VAD_FRAME_SAMPLES, compute_rms_dbfs,
-    decode_pcm_to_mono_into,
+    SILENCE_DBFS, SampleFormat, TARGET_SAMPLE_RATE_HZ, VAD_FRAME_DURATION_MS, VAD_FRAME_SAMPLES,
+    compute_rms_dbfs, decode_pcm_to_mono_into,
 };
 
 /// Default bounded capacity of the captured 16 kHz mono frame channel.
@@ -42,11 +43,12 @@ pub const DEFAULT_FRAME_CHANNEL_CAPACITY: usize = 256;
 /// Default bounded capacity of the device hot-plug / power lifecycle event channel.
 pub const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 64;
 
+/// WASAPI share mode enforced for microphone and system loopback capture so Audex coexists
+/// cleanly with other Windows voice applications (`#16`).
+pub const WASAPI_CAPTURE_SHARE_MODE: AUDCLNT_SHAREMODE = AUDCLNT_SHAREMODE_SHARED;
+
 /// Shared-mode WASAPI buffer duration in 100-nanosecond units (`100 ms`).
 const WASAPI_BUFFER_DURATION_HNS: i64 = 1_000_000;
-
-/// Duration of one `512`-sample `16 kHz` VAD frame in milliseconds.
-const VAD_FRAME_DURATION_MS: u64 = 32;
 
 /// Duration of zero-packet loopback idleness before resetting the live meter to silence.
 const IDLE_METER_RESET_MS: u64 = 150;
@@ -54,24 +56,24 @@ const IDLE_METER_RESET_MS: u64 = 150;
 /// Maximum sleep slice while backing off or suspended so stop/hot-plug wakes promptly.
 const WAKE_POLL_SLICE_MS: u64 = 20;
 
-/// Snapshot of live microphone and system playback RMS levels and active device names.
+/// Snapshot of live microphone (post-AEC3) and system playback RMS levels and active device names.
 ///
 /// Read lock-free for RMS meters while active device names update only on device open/loss.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LiveAudioLevels {
-    pub me_dbfs: f32,
-    pub remote_dbfs: f32,
-    pub me_device: Option<String>,
-    pub remote_device: Option<String>,
+    pub mic_dbfs: f32,
+    pub system_dbfs: f32,
+    pub mic_device: Option<String>,
+    pub system_device: Option<String>,
 }
 
 impl Default for LiveAudioLevels {
     fn default() -> Self {
         Self {
-            me_dbfs: SILENCE_DBFS,
-            remote_dbfs: SILENCE_DBFS,
-            me_device: None,
-            remote_device: None,
+            mic_dbfs: SILENCE_DBFS,
+            system_dbfs: SILENCE_DBFS,
+            mic_device: None,
+            system_device: None,
         }
     }
 }
@@ -79,8 +81,8 @@ impl Default for LiveAudioLevels {
 /// Counts of frames dropped due to bounded-channel backpressure per audio source.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DroppedFrameCounts {
-    pub me: u64,
-    pub remote: u64,
+    pub mic: u64,
+    pub system: u64,
 }
 
 /// Tunable parameters for [`DualWasapiCapture`].
@@ -105,26 +107,26 @@ impl Default for DualCaptureConfig {
     }
 }
 
-/// Lock-free hot-path audio telemetry shared between capture threads and UI readers.
+/// Lock-free hot-path audio telemetry shared between capture/AEC threads and UI readers.
 #[derive(Debug)]
 pub(crate) struct AudioTelemetry {
-    me_dbfs_bits: AtomicU32,
-    remote_dbfs_bits: AtomicU32,
-    me_dropped_frames: AtomicU64,
-    remote_dropped_frames: AtomicU64,
-    me_device: RwLock<Option<String>>,
-    remote_device: RwLock<Option<String>>,
+    mic_dbfs_bits: AtomicU32,
+    system_dbfs_bits: AtomicU32,
+    mic_dropped_frames: AtomicU64,
+    system_dropped_frames: AtomicU64,
+    mic_device: RwLock<Option<String>>,
+    system_device: RwLock<Option<String>>,
 }
 
 impl Default for AudioTelemetry {
     fn default() -> Self {
         Self {
-            me_dbfs_bits: AtomicU32::new(SILENCE_DBFS.to_bits()),
-            remote_dbfs_bits: AtomicU32::new(SILENCE_DBFS.to_bits()),
-            me_dropped_frames: AtomicU64::new(0),
-            remote_dropped_frames: AtomicU64::new(0),
-            me_device: RwLock::new(None),
-            remote_device: RwLock::new(None),
+            mic_dbfs_bits: AtomicU32::new(SILENCE_DBFS.to_bits()),
+            system_dbfs_bits: AtomicU32::new(SILENCE_DBFS.to_bits()),
+            mic_dropped_frames: AtomicU64::new(0),
+            system_dropped_frames: AtomicU64::new(0),
+            mic_device: RwLock::new(None),
+            system_device: RwLock::new(None),
         }
     }
 }
@@ -135,8 +137,8 @@ impl AudioTelemetry {
     pub(crate) fn set_rms_dbfs(&self, source: AudioSource, dbfs: f32) {
         let bits = dbfs.to_bits();
         match source {
-            AudioSource::Me => self.me_dbfs_bits.store(bits, Ordering::Relaxed),
-            AudioSource::Remote => self.remote_dbfs_bits.store(bits, Ordering::Relaxed),
+            AudioSource::Mic => self.mic_dbfs_bits.store(bits, Ordering::Relaxed),
+            AudioSource::System => self.system_dbfs_bits.store(bits, Ordering::Relaxed),
         }
     }
 
@@ -144,16 +146,16 @@ impl AudioTelemetry {
     #[inline]
     pub(crate) fn dropped_counter(&self, source: AudioSource) -> &AtomicU64 {
         match source {
-            AudioSource::Me => &self.me_dropped_frames,
-            AudioSource::Remote => &self.remote_dropped_frames,
+            AudioSource::Mic => &self.mic_dropped_frames,
+            AudioSource::System => &self.system_dropped_frames,
         }
     }
 
     /// Updates the active device display name on cold open/close transitions.
     pub(crate) fn set_device_name(&self, source: AudioSource, name: Option<String>) {
         let lock = match source {
-            AudioSource::Me => &self.me_device,
-            AudioSource::Remote => &self.remote_device,
+            AudioSource::Mic => &self.mic_device,
+            AudioSource::System => &self.system_device,
         };
         if let Ok(mut guard) = lock.write() {
             *guard = name;
@@ -162,60 +164,74 @@ impl AudioTelemetry {
 
     /// Reads the current live audio levels and device names.
     pub(crate) fn snapshot(&self) -> LiveAudioLevels {
-        let me_device = self.me_device.read().ok().and_then(|g| g.clone());
-        let remote_device = self.remote_device.read().ok().and_then(|g| g.clone());
+        let mic_device = self.mic_device.read().ok().and_then(|g| g.clone());
+        let system_device = self.system_device.read().ok().and_then(|g| g.clone());
         LiveAudioLevels {
-            me_dbfs: f32::from_bits(self.me_dbfs_bits.load(Ordering::Relaxed)),
-            remote_dbfs: f32::from_bits(self.remote_dbfs_bits.load(Ordering::Relaxed)),
-            me_device,
-            remote_device,
+            mic_dbfs: f32::from_bits(self.mic_dbfs_bits.load(Ordering::Relaxed)),
+            system_dbfs: f32::from_bits(self.system_dbfs_bits.load(Ordering::Relaxed)),
+            mic_device,
+            system_device,
         }
     }
 
     /// Reads cumulative non-blocking dropped frame counts.
     pub(crate) fn dropped_frames(&self) -> DroppedFrameCounts {
         DroppedFrameCounts {
-            me: self.me_dropped_frames.load(Ordering::Relaxed),
-            remote: self.remote_dropped_frames.load(Ordering::Relaxed),
+            mic: self.mic_dropped_frames.load(Ordering::Relaxed),
+            system: self.system_dropped_frames.load(Ordering::Relaxed),
         }
     }
 }
 
-/// Shared atomic control flags coordinating shutdown, hot-plug rebinds, and sleep/wake.
+/// In-band message delivered from WASAPI capture threads and lifecycle hooks to `audex-aec`.
+#[derive(Debug)]
+enum AecWorkerMessage {
+    /// Captured `16 kHz` mono frame tagged with the `aec_reset_epoch` active when read.
+    Frame { epoch: u64, frame: DualAudioFrame },
+    /// Explicit in-band reset barrier emitted on device open/switch/loss or OS suspend/wake.
+    Reset { epoch: u64 },
+}
+
+/// Shared atomic control flags coordinating shutdown, hot-plug rebinds, AEC resets, and sleep/wake.
 #[derive(Debug)]
 pub(crate) struct CaptureControl {
     stop: AtomicBool,
     suspended: AtomicBool,
-    me_rebind: AtomicBool,
-    remote_rebind: AtomicBool,
-    me_wake_recovery: AtomicBool,
-    remote_wake_recovery: AtomicBool,
+    mic_rebind: AtomicBool,
+    system_rebind: AtomicBool,
+    mic_wake_recovery: AtomicBool,
+    system_wake_recovery: AtomicBool,
     topology_epoch: AtomicU64,
+    aec_reset_epoch: AtomicU64,
     dropped_events: AtomicU64,
     start_instant: Instant,
     event_tx: Sender<AudioDeviceEvent>,
+    aec_tx: Option<Sender<AecWorkerMessage>>,
 }
 
 impl CaptureControl {
     pub(crate) fn new(event_tx: Sender<AudioDeviceEvent>) -> Self {
-        Self::with_start_instant(event_tx, Instant::now())
+        Self::with_start_instant_and_aec(event_tx, Instant::now(), None)
     }
 
-    pub(crate) fn with_start_instant(
+    fn with_start_instant_and_aec(
         event_tx: Sender<AudioDeviceEvent>,
         start_instant: Instant,
+        aec_tx: Option<Sender<AecWorkerMessage>>,
     ) -> Self {
         Self {
             stop: AtomicBool::new(false),
             suspended: AtomicBool::new(false),
-            me_rebind: AtomicBool::new(false),
-            remote_rebind: AtomicBool::new(false),
-            me_wake_recovery: AtomicBool::new(false),
-            remote_wake_recovery: AtomicBool::new(false),
+            mic_rebind: AtomicBool::new(false),
+            system_rebind: AtomicBool::new(false),
+            mic_wake_recovery: AtomicBool::new(false),
+            system_wake_recovery: AtomicBool::new(false),
             topology_epoch: AtomicU64::new(0),
+            aec_reset_epoch: AtomicU64::new(0),
             dropped_events: AtomicU64::new(0),
             start_instant,
             event_tx,
+            aec_tx,
         }
     }
 
@@ -235,29 +251,29 @@ impl CaptureControl {
 
     pub(crate) fn request_rebind(&self, source: AudioSource) {
         match source {
-            AudioSource::Me => self.me_rebind.store(true, Ordering::Release),
-            AudioSource::Remote => self.remote_rebind.store(true, Ordering::Release),
+            AudioSource::Mic => self.mic_rebind.store(true, Ordering::Release),
+            AudioSource::System => self.system_rebind.store(true, Ordering::Release),
         }
     }
 
     fn take_rebind(&self, source: AudioSource) -> bool {
         match source {
-            AudioSource::Me => self.me_rebind.swap(false, Ordering::AcqRel),
-            AudioSource::Remote => self.remote_rebind.swap(false, Ordering::AcqRel),
+            AudioSource::Mic => self.mic_rebind.swap(false, Ordering::AcqRel),
+            AudioSource::System => self.system_rebind.swap(false, Ordering::AcqRel),
         }
     }
 
     fn has_rebind(&self, source: AudioSource) -> bool {
         match source {
-            AudioSource::Me => self.me_rebind.load(Ordering::Acquire),
-            AudioSource::Remote => self.remote_rebind.load(Ordering::Acquire),
+            AudioSource::Mic => self.mic_rebind.load(Ordering::Acquire),
+            AudioSource::System => self.system_rebind.load(Ordering::Acquire),
         }
     }
 
     fn take_wake_recovery(&self, source: AudioSource) -> bool {
         match source {
-            AudioSource::Me => self.me_wake_recovery.swap(false, Ordering::AcqRel),
-            AudioSource::Remote => self.remote_wake_recovery.swap(false, Ordering::AcqRel),
+            AudioSource::Mic => self.mic_wake_recovery.swap(false, Ordering::AcqRel),
+            AudioSource::System => self.system_wake_recovery.swap(false, Ordering::AcqRel),
         }
     }
 
@@ -267,6 +283,21 @@ impl CaptureControl {
 
     fn topology_epoch(&self) -> u64 {
         self.topology_epoch.load(Ordering::Acquire)
+    }
+
+    /// Signals the dedicated AEC3 worker to reset its adaptive filter and partial chunk buffers,
+    /// returning the new monotonic reset epoch without ever blocking the caller.
+    pub(crate) fn bump_aec_reset_epoch(&self) -> u64 {
+        let new_epoch = self.aec_reset_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(tx) = &self.aec_tx {
+            let _ = tx.try_send(AecWorkerMessage::Reset { epoch: new_epoch });
+        }
+        new_epoch
+    }
+
+    /// Returns the monotonic AEC3 reset epoch observed by the `audex-aec` thread.
+    pub(crate) fn aec_reset_epoch(&self) -> u64 {
+        self.aec_reset_epoch.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -284,13 +315,14 @@ impl CaptureControl {
 
     /// Handles Windows `WM_POWERBROADCAST` suspend/resume notifications.
     ///
-    /// On wake (`suspended == false`), always schedules rebind and wake recovery for both sources
-    /// even when `suspended` was previously `false` (Windows S0ix Modern Standby may deliver wake
-    /// broadcasts without a preceding `PBT_APMSUSPEND`).
+    /// On wake (`suspended == false`), always schedules rebind, wake recovery, and an AEC3 filter
+    /// reset for both sources even when `suspended` was previously `false` (Windows S0ix Modern
+    /// Standby may deliver wake broadcasts without a preceding `PBT_APMSUSPEND`).
     pub(crate) fn notify_power_event(&self, suspended: bool) {
         if suspended {
             if !self.suspended.swap(true, Ordering::AcqRel) {
                 info!("audio capture suspending due to OS power event");
+                self.bump_aec_reset_epoch();
                 self.emit_event(AudioDeviceEvent::SystemSuspended);
             }
         } else {
@@ -299,11 +331,12 @@ impl CaptureControl {
                 was_suspended,
                 "audio capture resuming after OS wake; scheduling device rebind"
             );
-            self.me_wake_recovery.store(true, Ordering::Release);
-            self.remote_wake_recovery.store(true, Ordering::Release);
-            self.request_rebind(AudioSource::Me);
-            self.request_rebind(AudioSource::Remote);
+            self.mic_wake_recovery.store(true, Ordering::Release);
+            self.system_wake_recovery.store(true, Ordering::Release);
+            self.request_rebind(AudioSource::Mic);
+            self.request_rebind(AudioSource::System);
             self.bump_topology_epoch();
+            self.bump_aec_reset_epoch();
             self.emit_event(AudioDeviceEvent::SystemResumed);
         }
     }
@@ -440,7 +473,7 @@ fn open_endpoint_with_resampler<S: EndpointSession>(
     }
 }
 
-/// Runs one dedicated capture thread for either [`AudioSource::Me`] or [`AudioSource::Remote`].
+/// Runs one dedicated capture thread for either [`AudioSource::Mic`] or [`AudioSource::System`].
 fn run_source_worker<F: EndpointFactory>(
     source: AudioSource,
     mut factory: F,
@@ -448,7 +481,7 @@ fn run_source_worker<F: EndpointFactory>(
     config: DualCaptureConfig,
     control: &Arc<CaptureControl>,
     telemetry: &AudioTelemetry,
-    frame_tx: &Sender<DualAudioFrame>,
+    frame_tx: &Sender<AecWorkerMessage>,
 ) {
     let mut session: Option<F::Session> = None;
     let mut currently_lost = false;
@@ -508,8 +541,9 @@ fn run_source_worker<F: EndpointFactory>(
                 }
             };
 
-        // Reset retry backoff only after both endpoint open and resampler initialization succeed.
+        // Reset retry backoff and AEC3 filter state after opening or rebinding an endpoint.
         backoff_ms = config.initial_retry_backoff_ms.max(1);
+        control.bump_aec_reset_epoch();
         let device_id = endpoint.device_id().to_owned();
         let device_name = endpoint.device_name().to_owned();
         let sample_rate_hz = endpoint.sample_rate_hz();
@@ -572,11 +606,12 @@ fn run_source_worker<F: EndpointFactory>(
 #[allow(clippy::too_many_arguments)]
 fn emit_produced_frames(
     source: AudioSource,
+    aec_epoch: u64,
     produced_frames: &mut Vec<Vec<f32>>,
     now_ms: u64,
     last_emitted_ts_ms: &mut Option<u64>,
     telemetry: &AudioTelemetry,
-    frame_tx: &Sender<DualAudioFrame>,
+    frame_tx: &Sender<AecWorkerMessage>,
 ) {
     let count = produced_frames.len();
     if count == 0 {
@@ -586,7 +621,6 @@ fn emit_produced_frames(
     let dropped_counter = telemetry.dropped_counter(source);
     for (idx, samples) in produced_frames.drain(..).enumerate() {
         let rms_dbfs = compute_rms_dbfs(&samples);
-        telemetry.set_rms_dbfs(source, rms_dbfs);
 
         let frames_behind = u64::try_from(count - 1 - idx).unwrap_or(0);
         let raw_ts = now_ms.saturating_sub(frames_behind.saturating_mul(VAD_FRAME_DURATION_MS));
@@ -603,7 +637,14 @@ fn emit_produced_frames(
             rms_dbfs,
             timestamp_ms,
         };
-        let _ = send_non_blocking(frame_tx, frame, dropped_counter);
+        let _ = send_non_blocking(
+            frame_tx,
+            AecWorkerMessage::Frame {
+                epoch: aec_epoch,
+                frame,
+            },
+            dropped_counter,
+        );
     }
 }
 
@@ -619,7 +660,7 @@ fn pump_endpoint_loop<S: EndpointSession>(
     poll_interval_ms: u64,
     control: &CaptureControl,
     telemetry: &AudioTelemetry,
-    frame_tx: &Sender<DualAudioFrame>,
+    frame_tx: &Sender<AecWorkerMessage>,
     scratch_mono: &mut Vec<f32>,
     produced_frames: &mut Vec<Vec<f32>>,
 ) -> Result<(), EndpointError> {
@@ -646,6 +687,10 @@ fn pump_endpoint_loop<S: EndpointSession>(
             }
         }
 
+        // Snapshot the AEC reset epoch before reading packets so any frame captured prior to
+        // a concurrent device loss, switch, or OS suspend is tagged with the pre-reset epoch
+        // and dropped cleanly by `audex-aec`.
+        let frame_epoch = control.aec_reset_epoch();
         scratch_mono.clear();
         match endpoint.read_packets(scratch_mono, control)? {
             ReadStatus::Data => {
@@ -657,6 +702,7 @@ fn pump_endpoint_loop<S: EndpointSession>(
                 let now_ms = control.elapsed_ms();
                 emit_produced_frames(
                     source,
+                    frame_epoch,
                     produced_frames,
                     now_ms,
                     last_emitted_ts_ms,
@@ -668,13 +714,14 @@ fn pump_endpoint_loop<S: EndpointSession>(
                 if last_packet_at.elapsed() >= Duration::from_millis(IDLE_METER_RESET_MS) {
                     telemetry.set_rms_dbfs(source, SILENCE_DBFS);
 
-                    if source == AudioSource::Remote && had_recent_audio {
+                    if source == AudioSource::System && had_recent_audio {
                         produced_frames.clear();
                         resampler.flush_tail_zero_padded(produced_frames)?;
                         if !produced_frames.is_empty() {
                             let now_ms = control.elapsed_ms();
                             emit_produced_frames(
                                 source,
+                                frame_epoch,
                                 produced_frames,
                                 now_ms,
                                 last_emitted_ts_ms,
@@ -689,6 +736,7 @@ fn pump_endpoint_loop<S: EndpointSession>(
                             let now_ms = control.elapsed_ms();
                             emit_produced_frames(
                                 source,
+                                frame_epoch,
                                 produced_frames,
                                 now_ms,
                                 last_emitted_ts_ms,
@@ -733,6 +781,7 @@ fn handle_device_loss(
     telemetry.set_rms_dbfs(source, SILENCE_DBFS);
     telemetry.set_device_name(source, None);
     if !*currently_lost {
+        control.bump_aec_reset_epoch();
         control.emit_event(AudioDeviceEvent::DeviceLost {
             source,
             reason: reason.to_owned(),
@@ -777,8 +826,116 @@ fn sleep_interruptible(
     }
 }
 
-/// Real Windows WASAPI dual-source capture session running microphone (`Me`) and system playback
-/// loopback (`Remote`) on two dedicated threads with `IMMNotificationClient` hot-plug recovery.
+/// Runs the dedicated `!Send` WebRTC AEC3 processing thread (`audex-aec`).
+///
+/// Consumes epoch-tagged `16 kHz` mono frames and in-band reset barriers from WASAPI capture
+/// threads and lifecycle hooks, drops stale pre-reset frames, resets AEC3 state whenever
+/// `CaptureControl::aec_reset_epoch` advances (device switch, loss, recovery, or OS suspend/wake),
+/// updates live post-AEC `Mic` and `System` RMS telemetry, and emits processed frames non-blockingly.
+fn run_aec_worker(
+    control: &CaptureControl,
+    telemetry: &AudioTelemetry,
+    raw_frame_rx: &Receiver<AecWorkerMessage>,
+    out_frame_tx: &Sender<DualAudioFrame>,
+) {
+    let mut processor = match DualAecProcessor::new() {
+        Ok(proc) => Some(proc),
+        Err(err) => {
+            warn!(
+                error = %err,
+                "failed to initialize WebRTC AEC3 processor; falling back to raw audio passthrough"
+            );
+            None
+        }
+    };
+    let mut last_reset_epoch = control.aec_reset_epoch();
+
+    while !control.is_stopped() {
+        match raw_frame_rx.recv_timeout(Duration::from_millis(WAKE_POLL_SLICE_MS)) {
+            Ok(message) => {
+                handle_aec_message(
+                    message,
+                    control,
+                    &mut last_reset_epoch,
+                    &mut processor,
+                    telemetry,
+                    out_frame_tx,
+                );
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                apply_aec_reset(
+                    control.aec_reset_epoch(),
+                    &mut last_reset_epoch,
+                    &mut processor,
+                );
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+}
+
+fn apply_aec_reset(
+    target_epoch: u64,
+    last_reset_epoch: &mut u64,
+    processor: &mut Option<DualAecProcessor>,
+) {
+    if target_epoch > *last_reset_epoch {
+        *last_reset_epoch = target_epoch;
+        if let Some(proc) = processor.as_mut() {
+            debug!(
+                aec_reset_epoch = target_epoch,
+                "resetting WebRTC AEC3 filter state"
+            );
+            proc.reset();
+        }
+    }
+}
+
+fn handle_aec_message(
+    message: AecWorkerMessage,
+    control: &CaptureControl,
+    last_reset_epoch: &mut u64,
+    processor: &mut Option<DualAecProcessor>,
+    telemetry: &AudioTelemetry,
+    out_frame_tx: &Sender<DualAudioFrame>,
+) {
+    let current_epoch = control.aec_reset_epoch();
+    match message {
+        AecWorkerMessage::Reset { epoch } => {
+            apply_aec_reset(epoch.max(current_epoch), last_reset_epoch, processor);
+        }
+        AecWorkerMessage::Frame { epoch, frame } => {
+            if epoch < *last_reset_epoch || epoch < current_epoch {
+                apply_aec_reset(current_epoch, last_reset_epoch, processor);
+                return;
+            }
+            if epoch > *last_reset_epoch {
+                apply_aec_reset(epoch, last_reset_epoch, processor);
+            }
+            if let Some(proc) = processor.as_mut() {
+                for processed in proc.process_frame(frame) {
+                    emit_processed_frame(processed, telemetry, out_frame_tx);
+                }
+            } else {
+                emit_processed_frame(frame, telemetry, out_frame_tx);
+            }
+        }
+    }
+}
+
+fn emit_processed_frame(
+    frame: DualAudioFrame,
+    telemetry: &AudioTelemetry,
+    out_frame_tx: &Sender<DualAudioFrame>,
+) {
+    telemetry.set_rms_dbfs(frame.source, frame.rms_dbfs);
+    let dropped_counter = telemetry.dropped_counter(frame.source);
+    let _ = send_non_blocking(out_frame_tx, frame, dropped_counter);
+}
+
+/// Real Windows WASAPI dual-source capture session running microphone (`Mic`), system playback
+/// loopback (`System`), and WebRTC AEC3 (`audex-aec`) on dedicated OS threads with
+/// `IMMNotificationClient` hot-plug recovery.
 pub struct DualWasapiCapture {
     frames_rx: Receiver<DualAudioFrame>,
     events_rx: Receiver<AudioDeviceEvent>,
@@ -825,62 +982,89 @@ impl DualWasapiCapture {
         )
     }
 
-    fn start_with_factories<FMe, FRemote>(
-        me_factory: FMe,
-        remote_factory: FRemote,
+    fn start_with_factories<FMic, FSystem>(
+        mic_factory: FMic,
+        system_factory: FSystem,
         config: DualCaptureConfig,
         start_instant: Instant,
     ) -> Result<Self, PortError>
     where
-        FMe: EndpointFactory,
-        FRemote: EndpointFactory,
+        FMic: EndpointFactory,
+        FSystem: EndpointFactory,
     {
-        let (frame_tx, frames_rx) = bounded(config.frame_channel_capacity.max(1));
+        let frame_capacity = config.frame_channel_capacity.max(1);
+        let (raw_frame_tx, raw_frame_rx) = bounded::<AecWorkerMessage>(frame_capacity);
+        let (out_frame_tx, frames_rx) = bounded(frame_capacity);
         let (event_tx, events_rx) = bounded(config.event_channel_capacity.max(1));
-        let control = Arc::new(CaptureControl::with_start_instant(event_tx, start_instant));
+        let control = Arc::new(CaptureControl::with_start_instant_and_aec(
+            event_tx,
+            start_instant,
+            Some(raw_frame_tx.clone()),
+        ));
         let telemetry = Arc::new(AudioTelemetry::default());
 
-        let me_worker = thread::Builder::new()
-            .name("audex-wasapi-me".to_owned())
+        let aec_worker = thread::Builder::new()
+            .name("audex-aec".to_owned())
             .spawn({
                 let control = Arc::clone(&control);
                 let telemetry = Arc::clone(&telemetry);
-                let frame_tx = frame_tx.clone();
+                move || {
+                    run_aec_worker(&control, &telemetry, &raw_frame_rx, &out_frame_tx);
+                }
+            })
+            .map_err(|err| PortError::Audio(format!("failed to spawn AEC3 thread: {err}")))?;
+
+        let mic_worker = match thread::Builder::new()
+            .name("audex-wasapi-mic".to_owned())
+            .spawn({
+                let control = Arc::clone(&control);
+                let telemetry = Arc::clone(&telemetry);
+                let raw_frame_tx = raw_frame_tx.clone();
                 move || {
                     run_source_worker(
-                        AudioSource::Me,
-                        me_factory,
+                        AudioSource::Mic,
+                        mic_factory,
                         true,
                         config,
                         &control,
                         &telemetry,
-                        &frame_tx,
-                    );
-                }
-            })
-            .map_err(|err| PortError::Audio(format!("failed to spawn microphone thread: {err}")))?;
-
-        let remote_worker = match thread::Builder::new()
-            .name("audex-wasapi-remote".to_owned())
-            .spawn({
-                let control = Arc::clone(&control);
-                let telemetry = Arc::clone(&telemetry);
-                move || {
-                    run_source_worker(
-                        AudioSource::Remote,
-                        remote_factory,
-                        false,
-                        config,
-                        &control,
-                        &telemetry,
-                        &frame_tx,
+                        &raw_frame_tx,
                     );
                 }
             }) {
             Ok(handle) => handle,
             Err(err) => {
                 control.signal_stop();
-                let _ = me_worker.join();
+                drop(raw_frame_tx);
+                let _ = aec_worker.join();
+                return Err(PortError::Audio(format!(
+                    "failed to spawn microphone thread: {err}"
+                )));
+            }
+        };
+
+        let system_worker = match thread::Builder::new()
+            .name("audex-wasapi-system".to_owned())
+            .spawn({
+                let control = Arc::clone(&control);
+                let telemetry = Arc::clone(&telemetry);
+                move || {
+                    run_source_worker(
+                        AudioSource::System,
+                        system_factory,
+                        false,
+                        config,
+                        &control,
+                        &telemetry,
+                        &raw_frame_tx,
+                    );
+                }
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                control.signal_stop();
+                let _ = mic_worker.join();
+                let _ = aec_worker.join();
                 return Err(PortError::Audio(format!(
                     "failed to spawn loopback thread: {err}"
                 )));
@@ -892,7 +1076,8 @@ impl DualWasapiCapture {
             events_rx,
             control,
             telemetry,
-            workers: vec![me_worker, remote_worker],
+            // Join capture workers before `aec_worker` so dropping their raw senders wakes AEC3 promptly.
+            workers: vec![mic_worker, system_worker, aec_worker],
         })
     }
 
@@ -1130,12 +1315,12 @@ mod notification_client {
         ) -> windows_core::Result<()> {
             if role == eConsole {
                 if flow == eCapture {
-                    self.control.request_rebind(AudioSource::Me);
+                    self.control.request_rebind(AudioSource::Mic);
                 } else if flow == eRender {
-                    self.control.request_rebind(AudioSource::Remote);
+                    self.control.request_rebind(AudioSource::System);
                 } else if flow == eAll {
-                    self.control.request_rebind(AudioSource::Me);
-                    self.control.request_rebind(AudioSource::Remote);
+                    self.control.request_rebind(AudioSource::Mic);
+                    self.control.request_rebind(AudioSource::System);
                 }
                 self.control.bump_topology_epoch();
             } else if role == eCommunications {
@@ -1297,8 +1482,8 @@ fn read_device_id(device: &IMMDevice) -> Result<String, EndpointError> {
 
 fn read_device_friendly_name(device: &IMMDevice, source: AudioSource) -> String {
     let fallback = match source {
-        AudioSource::Me => "Default Microphone",
-        AudioSource::Remote => "Default System Audio",
+        AudioSource::Mic => "Default Microphone",
+        AudioSource::System => "Default System Audio",
     };
 
     // SAFETY: `device` is a valid COM `IMMDevice`; `STGM_READ` requests read-only property access.
@@ -1330,8 +1515,8 @@ fn get_default_endpoint(
     source: AudioSource,
 ) -> Result<IMMDevice, EndpointError> {
     let flow = match source {
-        AudioSource::Me => eCapture,
-        AudioSource::Remote => eRender,
+        AudioSource::Mic => eCapture,
+        AudioSource::System => eRender,
     };
     // SAFETY: `enumerator` is a valid COM `IMMDeviceEnumerator` on an initialized MTA thread.
     let console_res = unsafe { enumerator.GetDefaultAudioEndpoint(flow, eConsole) };
@@ -1535,13 +1720,13 @@ impl EndpointSession for WasapiSession {
         let mix_format = unsafe { parse_wave_format(format_guard.as_ptr()) }?;
 
         let stream_flags = match source {
-            AudioSource::Me => 0,
-            AudioSource::Remote => AUDCLNT_STREAMFLAGS_LOOPBACK,
+            AudioSource::Mic => 0,
+            AudioSource::System => AUDCLNT_STREAMFLAGS_LOOPBACK,
         };
         // SAFETY: `format_guard.as_ptr()` is the exact shared-mode mix format returned by WASAPI.
         unsafe {
             audio_client.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
+                WASAPI_CAPTURE_SHARE_MODE,
                 stream_flags,
                 WASAPI_BUFFER_DURATION_HNS,
                 0,
@@ -1844,7 +2029,7 @@ mod tests {
                     matches!(
                         e,
                         AudioDeviceEvent::DeviceChanged {
-                            source: AudioSource::Remote,
+                            source: AudioSource::System,
                             ..
                         }
                     )
@@ -1852,7 +2037,7 @@ mod tests {
                     matches!(
                         e,
                         AudioDeviceEvent::DeviceLost {
-                            source: AudioSource::Me,
+                            source: AudioSource::Mic,
                             ..
                         }
                     )
@@ -1861,13 +2046,13 @@ mod tests {
         assert!(initial.iter().any(|e| matches!(
             e,
             AudioDeviceEvent::DeviceLost {
-                source: AudioSource::Me,
+                source: AudioSource::Mic,
                 ..
             }
         )));
         let remote_frame = wait_for_source_frame(
             capture.frames_receiver(),
-            AudioSource::Remote,
+            AudioSource::System,
             Duration::from_secs(1),
         )
         .expect("remote loopback frame must arrive even without mic");
@@ -1877,14 +2062,14 @@ mod tests {
 
         // 2. Hot-plug microphone -> Me auto-recovers and emits DeviceRecovered.
         me_state.lock().expect("lock me").present = true;
-        capture.request_rebind(AudioSource::Me);
+        capture.request_rebind(AudioSource::Mic);
         let recovered =
             collect_events_until(capture.events_receiver(), Duration::from_secs(2), |evs| {
                 evs.iter().any(|e| {
                     matches!(
                         e,
                         AudioDeviceEvent::DeviceRecovered {
-                            source: AudioSource::Me,
+                            source: AudioSource::Mic,
                             device_name,
                         } if device_name == "USB Studio Mic"
                     )
@@ -1893,22 +2078,22 @@ mod tests {
         assert!(recovered.iter().any(|e| matches!(
             e,
             AudioDeviceEvent::DeviceRecovered {
-                source: AudioSource::Me,
+                source: AudioSource::Mic,
                 ..
             }
         )));
         assert!(
             wait_for_source_frame(
                 capture.frames_receiver(),
-                AudioSource::Me,
+                AudioSource::Mic,
                 Duration::from_secs(1),
             )
             .is_some(),
             "expected microphone frame after hot-plug recovery"
         );
         let levels = capture.live_levels();
-        assert_eq!(levels.me_device.as_deref(), Some("USB Studio Mic"));
-        assert_eq!(levels.remote_device.as_deref(), Some("Desktop Speakers"));
+        assert_eq!(levels.mic_device.as_deref(), Some("USB Studio Mic"));
+        assert_eq!(levels.system_device.as_deref(), Some("Desktop Speakers"));
 
         // 3. Switch default remote device -> emits DeviceChanged for Remote.
         {
@@ -1916,14 +2101,14 @@ mod tests {
             guard.device_id = "spk-2".to_owned();
             guard.device_name = "Bluetooth Headset".to_owned();
         }
-        capture.request_rebind(AudioSource::Remote);
+        capture.request_rebind(AudioSource::System);
         let switched =
             collect_events_until(capture.events_receiver(), Duration::from_secs(2), |evs| {
                 evs.iter().any(|e| {
                     matches!(
                         e,
                         AudioDeviceEvent::DeviceChanged {
-                            source: AudioSource::Remote,
+                            source: AudioSource::System,
                             device_name,
                         } if device_name == "Bluetooth Headset"
                     )
@@ -1932,7 +2117,7 @@ mod tests {
         assert!(switched.iter().any(|e| matches!(
             e,
             AudioDeviceEvent::DeviceChanged {
-                source: AudioSource::Remote,
+                source: AudioSource::System,
                 ..
             }
         )));
@@ -1959,7 +2144,7 @@ mod tests {
         assert!(
             wait_for_source_frame(
                 capture.frames_receiver(),
-                AudioSource::Me,
+                AudioSource::Mic,
                 Duration::from_secs(1),
             )
             .is_some()
@@ -1978,7 +2163,7 @@ mod tests {
         assert!(
             wait_for_source_frame(
                 capture.frames_receiver(),
-                AudioSource::Remote,
+                AudioSource::System,
                 Duration::from_secs(1),
             )
             .is_some()
@@ -2014,7 +2199,7 @@ mod tests {
                     matches!(
                         e,
                         AudioDeviceEvent::DeviceLost {
-                            source: AudioSource::Me,
+                            source: AudioSource::Mic,
                             ..
                         }
                     )
@@ -2024,7 +2209,7 @@ mod tests {
         assert!(lost_events.iter().any(|e| matches!(
             e,
             AudioDeviceEvent::DeviceLost {
-                source: AudioSource::Me,
+                source: AudioSource::Mic,
                 ..
             }
         )));
@@ -2036,7 +2221,7 @@ mod tests {
             guard.device_id = "mic-b".to_owned();
             guard.device_name = "Fallback Array Mic".to_owned();
         }
-        capture.request_rebind(AudioSource::Me);
+        capture.request_rebind(AudioSource::Mic);
 
         let recovered_events = collect_events_until(
             capture.events_receiver(),
@@ -2046,7 +2231,7 @@ mod tests {
                     matches!(
                         e,
                         AudioDeviceEvent::DeviceRecovered {
-                            source: AudioSource::Me,
+                            source: AudioSource::Mic,
                             device_name,
                         } if device_name == "Fallback Array Mic"
                     )
@@ -2056,7 +2241,7 @@ mod tests {
         assert!(recovered_events.iter().any(|e| matches!(
             e,
             AudioDeviceEvent::DeviceRecovered {
-                source: AudioSource::Me,
+                source: AudioSource::Mic,
                 ..
             }
         )));
@@ -2067,7 +2252,7 @@ mod tests {
                 .any(|e| matches!(
                     e,
                     AudioDeviceEvent::DeviceLost {
-                        source: AudioSource::Remote,
+                        source: AudioSource::System,
                         ..
                     }
                 )),
@@ -2092,8 +2277,8 @@ mod tests {
                 .OnDefaultDeviceChanged(eCapture, eConsole, PCWSTR::null())
                 .expect("capture default change");
         }
-        assert!(control.take_rebind(AudioSource::Me));
-        assert!(!control.take_rebind(AudioSource::Remote));
+        assert!(control.take_rebind(AudioSource::Mic));
+        assert!(!control.take_rebind(AudioSource::System));
 
         // SAFETY: Invoking COM notification callbacks directly on our in-process object with null PCWSTR.
         unsafe {
@@ -2101,8 +2286,8 @@ mod tests {
                 .OnDefaultDeviceChanged(eRender, eConsole, PCWSTR::null())
                 .expect("render default change");
         }
-        assert!(!control.take_rebind(AudioSource::Me));
-        assert!(control.take_rebind(AudioSource::Remote));
+        assert!(!control.take_rebind(AudioSource::Mic));
+        assert!(control.take_rebind(AudioSource::System));
 
         // eCommunications-only default switches must bump topology_epoch without forcing rebind.
         let epoch_before_comm = control.topology_epoch();
@@ -2112,8 +2297,8 @@ mod tests {
                 .OnDefaultDeviceChanged(eCapture, eCommunications, PCWSTR::null())
                 .expect("communications default change");
         }
-        assert!(!control.take_rebind(AudioSource::Me));
-        assert!(!control.take_rebind(AudioSource::Remote));
+        assert!(!control.take_rebind(AudioSource::Mic));
+        assert!(!control.take_rebind(AudioSource::System));
         assert_eq!(control.topology_epoch(), epoch_before_comm + 1);
 
         let before = control.topology_epoch();
@@ -2198,9 +2383,9 @@ mod tests {
         let (event_tx, _event_rx) = bounded(8);
         let control = Arc::new(CaptureControl::new(event_tx));
         control.notify_power_event(true);
-        control.request_rebind(AudioSource::Me);
+        control.request_rebind(AudioSource::Mic);
         assert!(control.is_suspended());
-        assert!(control.has_rebind(AudioSource::Me));
+        assert!(control.has_rebind(AudioSource::Mic));
 
         let control_bg = Arc::clone(&control);
         let start = Instant::now();
@@ -2240,7 +2425,7 @@ mod tests {
                     matches!(
                         e,
                         AudioDeviceEvent::DeviceRecovered {
-                            source: AudioSource::Me,
+                            source: AudioSource::Mic,
                             device_name,
                         } if device_name == "USB Mic"
                     )
@@ -2249,14 +2434,14 @@ mod tests {
         assert!(startup.iter().any(|e| matches!(
             e,
             AudioDeviceEvent::DeviceLost {
-                source: AudioSource::Me,
+                source: AudioSource::Mic,
                 ..
             }
         )));
         assert!(startup.iter().any(|e| matches!(
             e,
             AudioDeviceEvent::DeviceRecovered {
-                source: AudioSource::Me,
+                source: AudioSource::Mic,
                 ..
             }
         )));
@@ -2271,7 +2456,7 @@ mod tests {
                         matches!(
                             e,
                             AudioDeviceEvent::DeviceRecovered {
-                                source: AudioSource::Remote,
+                                source: AudioSource::System,
                                 device_name,
                             } if device_name == "Desk Speakers"
                         )
@@ -2281,7 +2466,7 @@ mod tests {
         assert!(wake_events.iter().any(|e| matches!(
             e,
             AudioDeviceEvent::DeviceRecovered {
-                source: AudioSource::Remote,
+                source: AudioSource::System,
                 ..
             }
         )));
@@ -2312,7 +2497,7 @@ mod tests {
             if let Ok(frame) = capture
                 .frames_receiver()
                 .recv_timeout(Duration::from_millis(50))
-                && frame.source == AudioSource::Remote
+                && frame.source == AudioSource::System
             {
                 remote_frames.push(frame);
             }
@@ -2338,5 +2523,236 @@ mod tests {
                 pair[1].timestamp_ms
             );
         }
+    }
+
+    #[test]
+    fn shared_mode_capture_invariant_aec_thread_lifecycle_and_reset_epoch() {
+        // Issue #16 invariant: WASAPI capture must stay strictly in shared mode.
+        assert_eq!(WASAPI_CAPTURE_SHARE_MODE, AUDCLNT_SHAREMODE_SHARED);
+
+        let mic_state = Arc::new(Mutex::new(SyntheticDeviceState {
+            device_id: "mic-aec".to_owned(),
+            device_name: "Desk Mic".to_owned(),
+            sample_value: 0.25,
+            ..SyntheticDeviceState::default()
+        }));
+        let system_state = Arc::new(Mutex::new(SyntheticDeviceState {
+            device_id: "sys-aec".to_owned(),
+            device_name: "Desk Speakers".to_owned(),
+            sample_value: 0.0, // silent playback -> AEC3 idle bypass
+            ..SyntheticDeviceState::default()
+        }));
+
+        let capture = start_synthetic_capture(&mic_state, &system_state);
+        assert_eq!(
+            capture.workers.len(),
+            3,
+            "DualWasapiCapture must run Mic, System, and dedicated audex-aec threads"
+        );
+
+        let mic_frame = wait_for_source_frame(
+            capture.frames_receiver(),
+            AudioSource::Mic,
+            Duration::from_secs(2),
+        )
+        .expect("expected Mic frame through audex-aec thread");
+        assert_eq!(mic_frame.samples.len(), VAD_FRAME_SAMPLES);
+        assert!(mic_frame.rms_dbfs > -15.0);
+
+        let system_frame = wait_for_source_frame(
+            capture.frames_receiver(),
+            AudioSource::System,
+            Duration::from_secs(2),
+        )
+        .expect("expected System frame through audex-aec thread");
+        assert_eq!(system_frame.samples.len(), VAD_FRAME_SAMPLES);
+
+        let levels_deadline = Instant::now() + Duration::from_secs(2);
+        let levels = loop {
+            let snapshot = capture.live_levels();
+            if snapshot.mic_device.as_deref() == Some("Desk Mic")
+                && snapshot.system_device.as_deref() == Some("Desk Speakers")
+                && snapshot.mic_dbfs > -15.0
+            {
+                break snapshot;
+            }
+            if Instant::now() >= levels_deadline {
+                break snapshot;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(levels.mic_device.as_deref(), Some("Desk Mic"));
+        assert_eq!(levels.system_device.as_deref(), Some("Desk Speakers"));
+        assert!(
+            levels.mic_dbfs > -15.0,
+            "live mic_dbfs should be updated by audex-aec thread, got {}",
+            levels.mic_dbfs
+        );
+
+        let epoch_before_wake = capture.control.aec_reset_epoch();
+        capture.notify_power_event(true);
+        assert!(
+            capture.control.aec_reset_epoch() > epoch_before_wake,
+            "suspend must bump aec_reset_epoch"
+        );
+        let epoch_after_suspend = capture.control.aec_reset_epoch();
+        capture.notify_power_event(false);
+        assert!(
+            capture.control.aec_reset_epoch() > epoch_after_suspend,
+            "OS wake must bump aec_reset_epoch"
+        );
+
+        // Dropping capture must signal stop and join all 3 worker threads promptly without hanging.
+        let handle = capture.handle();
+        let drop_start = Instant::now();
+        drop(capture);
+        assert!(!handle.is_running());
+        assert!(
+            drop_start.elapsed() < Duration::from_secs(2),
+            "DualWasapiCapture::drop must join all capture + AEC3 threads promptly"
+        );
+    }
+
+    fn make_aec_test_frame(source: AudioSource, amplitude: f32, ts_ms: u64) -> DualAudioFrame {
+        let samples = vec![amplitude; VAD_FRAME_SAMPLES];
+        let rms_dbfs = compute_rms_dbfs(&samples);
+        DualAudioFrame {
+            source,
+            samples,
+            sample_rate_hz: TARGET_SAMPLE_RATE_HZ,
+            rms_dbfs,
+            timestamp_ms: ts_ms,
+        }
+    }
+
+    fn drain_aec_test_messages(
+        raw_rx: &Receiver<AecWorkerMessage>,
+        control: &CaptureControl,
+        last_reset_epoch: &mut u64,
+        processor: &mut Option<DualAecProcessor>,
+        telemetry: &AudioTelemetry,
+        out_tx: &Sender<DualAudioFrame>,
+    ) {
+        while let Ok(msg) = raw_rx.try_recv() {
+            handle_aec_message(msg, control, last_reset_epoch, processor, telemetry, out_tx);
+        }
+    }
+
+    #[test]
+    fn aec_worker_drops_stale_pre_loss_and_pre_switch_frames_without_rearming_aec() {
+        let (raw_tx, raw_rx) = bounded::<AecWorkerMessage>(16);
+        let (out_tx, out_rx) = bounded::<DualAudioFrame>(16);
+        let (event_tx, _event_rx) = bounded::<AudioDeviceEvent>(8);
+        let control = CaptureControl::with_start_instant_and_aec(
+            event_tx,
+            Instant::now(),
+            Some(raw_tx.clone()),
+        );
+        let telemetry = AudioTelemetry::default();
+        let mut processor = Some(DualAecProcessor::new().expect("construct DualAecProcessor"));
+        let mut last_reset_epoch = control.aec_reset_epoch();
+        assert_eq!(last_reset_epoch, 0);
+
+        // 1. Pre-loss active System frame queued with epoch = 0, then System device loss bumps
+        //    aec_reset_epoch to 1 (enqueueing Reset { epoch: 1 }), followed by Mic with epoch = 1.
+        raw_tx
+            .try_send(AecWorkerMessage::Frame {
+                epoch: 0,
+                frame: make_aec_test_frame(AudioSource::System, 0.4, 0),
+            })
+            .expect("enqueue pre-loss System frame");
+        assert_eq!(control.bump_aec_reset_epoch(), 1);
+        let post_loss_mic = make_aec_test_frame(AudioSource::Mic, 0.25, 32);
+        raw_tx
+            .try_send(AecWorkerMessage::Frame {
+                epoch: 1,
+                frame: post_loss_mic.clone(),
+            })
+            .expect("enqueue post-loss Mic frame");
+        drain_aec_test_messages(
+            &raw_rx,
+            &control,
+            &mut last_reset_epoch,
+            &mut processor,
+            &telemetry,
+            &out_tx,
+        );
+
+        assert_eq!(last_reset_epoch, 1);
+        assert!(
+            !processor.as_ref().expect("processor").is_aec_active(),
+            "stale pre-loss System frame must be dropped and must NOT re-arm AEC3"
+        );
+        assert_eq!(
+            out_rx.try_recv().expect("post-loss Mic frame emitted"),
+            post_loss_mic,
+            "post-loss Mic frame must pass through bit-for-bit in idle bypass"
+        );
+        assert!(out_rx.try_recv().is_err());
+
+        // 2. Arm AEC3 at epoch = 1 with active System + Mic frames, then queue a stale pre-switch
+        //    active System frame (epoch = 1) right before device switch bumps epoch to 2.
+        for frame in [
+            make_aec_test_frame(AudioSource::System, 0.4, 64),
+            make_aec_test_frame(AudioSource::Mic, 0.2, 64),
+        ] {
+            raw_tx
+                .try_send(AecWorkerMessage::Frame { epoch: 1, frame })
+                .expect("enqueue active epoch 1 frame");
+        }
+        drain_aec_test_messages(
+            &raw_rx,
+            &control,
+            &mut last_reset_epoch,
+            &mut processor,
+            &telemetry,
+            &out_tx,
+        );
+        assert!(processor.as_ref().expect("processor").is_aec_active());
+        assert!(
+            processor
+                .as_ref()
+                .expect("processor")
+                .buffered_mic_samples()
+                > 0
+        );
+        while out_rx.try_recv().is_ok() {}
+
+        raw_tx
+            .try_send(AecWorkerMessage::Frame {
+                epoch: 1,
+                frame: make_aec_test_frame(AudioSource::System, 0.45, 96),
+            })
+            .expect("enqueue stale pre-switch System frame");
+        assert_eq!(control.bump_aec_reset_epoch(), 2);
+        let post_switch_mic = make_aec_test_frame(AudioSource::Mic, 0.3, 128);
+        raw_tx
+            .try_send(AecWorkerMessage::Frame {
+                epoch: 2,
+                frame: post_switch_mic.clone(),
+            })
+            .expect("enqueue post-switch Mic frame");
+        drain_aec_test_messages(
+            &raw_rx,
+            &control,
+            &mut last_reset_epoch,
+            &mut processor,
+            &telemetry,
+            &out_tx,
+        );
+
+        let proc_ref = processor.as_ref().expect("processor");
+        assert_eq!(last_reset_epoch, 2);
+        assert!(
+            !proc_ref.is_aec_active(),
+            "stale pre-switch System frame must not poison or re-arm post-switch AEC3 state"
+        );
+        assert_eq!(proc_ref.buffered_mic_samples(), 0);
+        assert_eq!(proc_ref.buffered_render_samples(), 0);
+        assert_eq!(
+            out_rx.try_recv().expect("post-switch Mic frame emitted"),
+            post_switch_mic
+        );
+        assert!(out_rx.try_recv().is_err());
     }
 }

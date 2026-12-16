@@ -28,7 +28,7 @@ stateDiagram-v2
 - **Scoped automatic `Silero VAD v6.3` download (`Auto-listen` only)**:
   - Whenever Audex launches in `Auto-listen` mode (`voice_activated`), switches from `Always-on` to `Auto-listen`, or receives a user `Start Listening` click while in `Auto-listen`, and `silero-vad-v6.3` is not installed (and not already downloading), Audex automatically starts downloading and SHA-256-verifying `Silero VAD v6.3` (1.2 MB, MIT) in the background through `audex-inference::downloader`.
   - Automatic download starting updates the compact `Auto-Listen VAD` status row in `Settings -> Models` silently (no extra startup download-started balloon).
-  - ASR model profiles and optional add-on packs (`Remote Speaker Diarization`, `2-Speaker Overlap Separation`) are **never** downloaded automatically; they require an explicit user `Download` / `Retry` click or `Import Offline Folder…`.
+  - ASR model profiles and optional add-on packs (`Speaker Diarization`, `2-Speaker Overlap Separation`) are **never** downloaded automatically; they require an explicit user `Download` / `Retry` click or `Import Offline Folder…`.
   - `Rebuild Cache` clears cached models (including VAD) without immediately triggering an automatic re-download loop; while in `Auto-listen`, listening stops cleanly as waiting-for-models so the user can trigger `Retry`, `Start Listening`, or `Import Offline Folder…`.
 - **Startup auto-listening (`CliAction::Run`)**:
   - On desktop application launch, Audex checks whether all required local models for the persisted `listening_mode` and `active_model_profile` are installed (`silero-vad-v6.3` + active ASR profile for `Auto-listen`, or active ASR profile for `Always-on`).
@@ -46,9 +46,16 @@ stateDiagram-v2
   - Manual pause clears only when the user explicitly clicks `Start Listening` in the tray menu or restarts Audex.
   - Stopping active listening due to missing required models (deleting the active ASR model, rebuilding the model cache, or switching to a mode/model whose files are missing) does **not** set manual pause; it releases capture/worker and arms waiting-for-models so listening resumes automatically once required models are ready again.
 
-### Pre-Speech Buffering & Idle VRAM Release
+### Pre-Speech Buffering, Speaker-to-Mic AEC3 Echo Suppression & Idle VRAM Release
 
-- **Pre-speech ring buffer**: While in `Monitoring`, the parent retains the latest `1.5 s` of 16 kHz PCM in RAM (zero disk writes) for both `Me` and `Remote`. Upon Silero VAD speech onset (`prob >= 0.5`), the parent spawns `audex.exe --inference-worker` and replays the buffered `1.5 s` audio first so opening words during worker cold start are never lost.
+- **Speaker-to-microphone acoustic echo / bleed suppression (WebRTC AEC3 in `audex-audio`)**:
+  - `audex-audio` aligns 16 kHz mono `System` playback loopback frames (render reference) with `Mic` capture frames (near-end input) inside a pure-Rust WebRTC AEC3 processor (`aec3`, fixed `10 ms` / `160`-sample frames with high-pass filter, automatic delay estimation, linear adaptive filter, and built-in non-linear residual echo suppressor) before re-chunking into `512`-sample `DualAudioFrame`s for Silero VAD and `--inference-worker`.
+  - When `System` playback has been continuously silent (`< -60 dBFS`) for more than `1.0 s`, or when no `System` loopback device is active, AEC3 bypasses `Mic` frames straight through for negligible idle CPU (`<= 2%` idle CPU, `0 MB` idle VRAM).
+  - When `System` audio plays through speakers and leaks acoustically into the microphone, AEC3 cancels the echo from the `Mic` channel so playback speech is transcribed once on the `System` channel without triggering duplicate `Mic` utterances, while naturally preserving genuine local speech during double-talk without hard-gating the microphone.
+  - Live `Mic` RMS telemetry reflects post-AEC microphone energy.
+  - On any `Mic` or `System` device hot-plug switch, reconnection, or OS wake event, `audex-audio` resets AEC3's adaptive filter state so stale acoustic delay or room impulse estimates never carry over to a different microphone/speaker pair.
+  - WASAPI microphone capture remains strictly in shared mode (`AUDCLNT_SHAREMODE_SHARED`), preserving full coexistence with other Windows voice applications (`#16`).
+- **Pre-speech ring buffer**: While in `Monitoring`, the parent retains the latest `1.5 s` of 16 kHz PCM in RAM (zero disk writes) for both `Mic` (post-AEC) and `System`. Upon Silero VAD speech onset (`prob >= 0.5`), the parent spawns `audex.exe --inference-worker` and replays the buffered `1.5 s` audio first so opening words during worker cold start are never lost.
 - **Session end**: When continuous silence across both sources reaches `session_silence_timeout_secs` (default `30 s`), the session closes cleanly, the floating subtitle overlay auto-hides, and a clickable `Transcript Saved` tray notification confirms the saved transcript filename.
 - **Worker idle VRAM release**: In `Auto-listen` mode, if no new speech arrives within `worker_idle_timeout_secs` (default `60 s`) after the last speech activity, the parent sends `Shutdown` to `--inference-worker` and waits for process exit, releasing GPU VRAM to `0 MB`. In `Always-on` mode, the worker stays running until listening is turned off.
 
@@ -60,14 +67,14 @@ stateDiagram-v2
 
 ## 3. Pure-Rust Extractive Filename Summarizer
 
-- Strips `[HH:MM]` timestamps and speaker labels (`Me:`, `Remote:`, `Remote N:`, `[Overlap]`).
+- Strips `[HH:MM]` timestamps and speaker prefixes (`Mic:`, `System:`, `Speaker N:`, legacy `Me:`, `Remote:`, `Remote N:`, and `[Overlap]`) without adding `"system"` to the English stopwords list so meeting topics containing `"System"` remain intact.
 - Tokenizes Unicode Latin/alphanumeric words and CJK runs; filters English and Chinese stopwords:
   - Short CJK runs (`<= 6` consecutive CJK characters, such as `"尽量合并"`) are preserved intact as whole phrases rather than split into overlapping 2-character bigrams (`"尽量 量合 合并"`).
   - Longer CJK runs (`> 6` consecutive CJK characters) extract scored CJK candidate spans while tracking source character positions so overlapping CJK spans are never selected simultaneously.
 - Scores unigrams and bigrams by positional boost, term frequency, and token length; selects top non-overlapping keyphrases up to `48` characters.
 - Sanitizes through `sanitize_filename_segment` (forbidding path separators, control chars, `<>:"/\|?*`, `..`, trailing dots/spaces, and Windows reserved device names) with `"Transcript"` fallback when no meaningful tokens remain.
 
-## 4. Per-Profile EP Routing, Zipformer Casing & Remote Multi-Speaker Rules
+## 4. Per-Profile EP Routing, Zipformer Casing & Dual-Channel Neutral Multi-Speaker Rules
 
 - **Execution provider routing**:
   - Silero VAD v6.3: always CPU (`intra_threads = 1`, `inter_threads = 1`, spinning disabled).
@@ -80,14 +87,19 @@ stateDiagram-v2
   - Normalizes all-uppercase English text into natural sentence case: capitalizes the first alphabetic character at utterance start and after sentence-ending punctuation (`.`, `!`, `?`, `。`, `！`, `？`), capitalizes standalone pronoun `I` and contractions (`I'm`, `I'll`, `I've`, `I'd`), and lowercases ordinary all-caps English words while leaving CJK characters, digits, and punctuation intact.
   - Runs at the Zipformer decode output boundary so both live floating subtitles (`Partial`) and saved `.txt` transcripts (`Final`) show identical normalized casing.
   - Naturally cased models (`SenseVoice`, `Moonshine`, `Whisper`, `Parakeet`) bypass this normalization and pass through unchanged.
-- **Two-stage remote diarization & overlap handling**:
-  - `Me` (microphone) and `Remote` (system playback) are always separated at the WASAPI capture level.
-  - When `enable_remote_diarization` is on and `remote-diarization-pack` is installed, remote audio runs through CPU `pyannote-segmentation-3-0` + `3dspeaker_eres2net_base` to assign session-local speaker IDs (`Remote 1`, `Remote 2`, …) and detect overlap windows.
-  - When `enable_overlap_separation` is on, `overlap-convtasnet` is installed, and `pyannote` detects a 2-speaker overlap window, that window is separated into two streams via `Conv-TasNet` (4 s chunks) and transcribed independently, tagged with `[Overlap]`.
-  - If `overlap-convtasnet` is not installed or >2 remote speakers overlap simultaneously, Audex degrades cleanly to single-stream ASR annotated with `[Overlap]`.
+- **Dual-channel neutral speaker attribution, diarization & overlap handling**:
+  - `Mic` (microphone, post-AEC3) and `System` (system playback loopback) are always separated at the WASAPI capture level; Audex never hardcodes `"Me"` for microphone audio.
+  - When `enable_remote_diarization` is off or `remote-diarization-pack` is not installed, `Mic` utterances carry `SpeakerLabel::Mic` (`Mic`) and `System` utterances carry `SpeakerLabel::System` (`System`).
+  - When `enable_remote_diarization` is on and `remote-diarization-pack` is installed, utterances on **both** `Mic` and `System` channels run through CPU `pyannote-segmentation-3-0` + `3dspeaker_eres2net_base` and share a session-local cosine-similarity speaker clusterer assigning unified neutral labels (`Speaker 1`, `Speaker 2`, …). If an embedding cannot be extracted (e.g., ultra-short audio), the utterance falls back to its channel label (`Mic` or `System`) without polluting centroids.
+  - When `enable_overlap_separation` is on, `overlap-convtasnet` is installed, and `pyannote` detects a 2-speaker overlap window on a channel, that window is separated into two streams via `Conv-TasNet` (4 s chunks), clustered into neutral speaker labels, and transcribed independently tagged with `[Overlap]`.
+  - If `overlap-convtasnet` is not installed or `> 2` speakers overlap simultaneously, Audex degrades cleanly to single-stream ASR labeled with the channel label (`Mic` or `System`) and annotated with `[Overlap]`.
 
-## 5. Concurrent Changes, Overlay Layout, Settings Models Rules, Single-Instance & MSI Upgrade Lifecycle
+## 5. Concurrent Changes, Independent Dual-Channel Partials, Overlay Layout, Settings Models Rules, Single-Instance & MSI Upgrade Lifecycle
 
+- **Independent per-channel live partial tracking**:
+  - `SessionCoordinator` maintains separate partial utterance slots for `Mic` and `System` (each stamped with a monotonic update sequence) so simultaneous partial hypotheses from both channels never overwrite each other or cause speaker pills to flicker back and forth.
+  - `SubtitleSnapshot` shows up to 2 simultaneous live partial lines at the bottom of the 4-line overlay (ordered by most-recently-updated last), allocating the remaining `MAX_SUBTITLE_LINES - active_partial_count` slots above to the newest finalized lines.
+  - Finalizing a `Mic` utterance clears only the `Mic` partial slot (leaving an active `System` partial untouched), and vice versa.
 - **Compact bottom-anchored subtitle overlay & overflow eviction**:
   - Default `subtitle_font_size` is `12` pt (allowed range `10..=32` pt); existing saved `config.toml` values (such as `18` pt) load untouched.
   - The overlay card starts at `420` DIP width and up to `132` DIP max height at `12` pt and scales proportionally across `10..=32` pt (without clamping scale at `1.0` below `18` pt), clamped to the primary monitor work area.
@@ -112,7 +124,7 @@ stateDiagram-v2
   - Proper Win32 clipping (`WS_CLIPCHILDREN` / `WS_CLIPSIBLINGS`), tab/control z-order, and explicit redraw invalidation ensure switching tabs or reopening Settings from the tray (including during active downloads) paints both model lists immediately without requiring clicks on individual rows.
 - **Two-list `Settings -> Models` & compact VAD row rules**:
   - **Compact `Auto-Listen VAD` row (top, outside both lists)**: Shows `Silero VAD v6.3` status (`Ready`, `Downloading (N%)`, `Not installed`, or `Error: <reason>`) with a `Retry` button enabled when VAD is not installed or failed (disabled while ready or actively downloading). `Silero VAD v6.3` is excluded from both lists below.
-  - **Installed Models list**: Displays all installed ASR profiles and installed optional add-on packs (`Remote Speaker Diarization`, `2-Speaker Overlap Separation`).
+  - **Installed Models list**: Displays all installed ASR profiles and installed optional add-on packs (`Speaker Diarization`, `2-Speaker Overlap Separation`).
     - Active installed ASR profile displays `[Active · Installed]`.
     - Non-active installed ASR profiles display `[Installed]`; `Set Active` is enabled ONLY when an installed non-active ASR profile is selected.
     - Installed optional add-on packs display `[Installed · Auto-used]` (so users know they are used automatically and do not need `Set Active`).
@@ -146,7 +158,8 @@ stateDiagram-v2
 | Missing active ASR model (or missing `Silero VAD v6.3` when not auto-downloading) on startup or `Start Listening` | Tray switches to `Error`; `Models Required` notification explicitly names every missing required model and directs the user to `Settings -> Models` (Download / Retry / Import Offline) | No ASR/add-on auto-downloads; no WASAPI handles opened; no transcript lost |
 | Automatic `Silero VAD v6.3` download fails (offline, proxy, TLS, HTTP, SHA-256 mismatch) | Compact `Auto-Listen VAD` row shows concise English error with `Retry` enabled; tray switches to `Error` (in `Auto-listen`, unless manually paused) and posts a tray notification with the error reason | Partial `.part` file deleted immediately; TLS verification never bypassed; `Import Offline Folder…` can still install VAD offline |
 | Audio hardware unavailable or Silero VAD load fails on startup or when enabling listening | Tray switches to `Error`; tray notification names the audio/VAD failure | Zero WASAPI handles opened; no retry loop on unrelated model downloads; no transcript lost |
-| Audio device unplugged or Windows sleep/wake | Tray notification of device change/recovery; Settings meter shows reconnecting status | Surviving audio stream (e.g., loopback without mic) keeps transcribing; `IMMNotificationClient` / `WM_POWERBROADCAST` rebinds automatically; active transcript preserved |
+| Audio device unplugged or Windows sleep/wake | Tray notification using neutral `Mic` / `System` names; Settings meter shows reconnecting status | Surviving audio stream keeps transcribing (AEC3 bypasses cleanly when `System` is unavailable and resets filter state on device recovery); `IMMNotificationClient` / `WM_POWERBROADCAST` rebinds automatically; active transcript preserved |
+| Unexpected AEC3 frame processing error in `audex-audio` | Warning logged locally; no modal or crash | Raw `Mic` frame passes through cleanly so transcription never stalls or drops audio |
 | User-initiated model download network drop, TLS/certificate or proxy error, HTTP error, SHA-256 mismatch, or Cancel | Clear, actionable English diagnostic in Available Models Catalog with `Retry` (never exposing proxy credentials); notification on failure | Partial `.part` file deleted immediately; TLS verification is never bypassed; previously installed models untouched |
 | `Set Active` fails because profile is no longer installed on disk or `config.toml` cannot be written | Concise English error notification; Installed and Available lists refresh install statuses | Previous valid `config.toml` and active model remain unchanged |
 | Worker crash / DirectML or CUDA GPU error | Tray notification naming fallback reason | Finalized utterances already flushed on disk; parent stays alive and restarts worker on CPU fallback |
@@ -158,11 +171,11 @@ stateDiagram-v2
 - **Permissions**:
   - **Runtime (`audex.exe`)**: Runs strictly under the signed-in Windows user account with zero elevation/admin requirements (including when launched from the MSI Completion page via `WixShellExec`). Writes only inside `%APPDATA%\Audex\`, `%LOCALAPPDATA%\Audex\models\`, `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Audex` (only when `launch_at_signin` is enabled), and the user-configured output folder. Windows system proxy discovery reads the current user's WinHTTP/Internet Settings only.
   - **Installer (`audex-*.msi`)**: Uses `perMachine` scope and requests UAC elevation only during installation/upgrade/uninstall to write `C:\Program Files\Audex\` and shortcuts.
-- **Notifications**: Tray tooltip always shows current state and active model (or `Downloading Silero VAD v6.3...` while waiting for initial auto-VAD download), with the 5-state tray icon using healthy cool/green tones (`Idle` gray, `Monitoring` blue `#0067C0`, `Listening` green `#0F7B0F`, `Transcribing` cyan `#0891B2`) and reserving red (`#C42B1C`) strictly for `Error`. Launching with required models installed auto-starts listening silently (tray icon and tooltip update without a startup balloon). Non-blocking Windows tray balloon/toast notifications fire for: clickable `Transcript Saved` (session end; clicking opens File Explorer maximized selecting the saved `.txt` file or its parent directory), audio device lost/recovered, model download finished/failed (including automatic `Silero VAD v6.3` failures and completions noting when listening started automatically), offline import finished/failed (noting when listening started automatically), explicit `Models Required` prompt naming every missing required model (on startup or manual start), and worker/storage/Explorer-launch errors.
+- **Notifications**: Tray tooltip always shows current state and active model (or `Downloading Silero VAD v6.3...` while waiting for initial auto-VAD download), with the 5-state tray icon using healthy cool/green tones (`Idle` gray, `Monitoring` blue `#0067C0`, `Listening` green `#0F7B0F`, `Transcribing` cyan `#0891B2`) and reserving red (`#C42B1C`) strictly for `Error`. Launching with required models installed auto-starts listening silently (tray icon and tooltip update without a startup balloon). Non-blocking Windows tray balloon/toast notifications fire for: clickable `Transcript Saved` (session end; clicking opens File Explorer maximized selecting the saved `.txt` file or its parent directory), neutral `Mic` / `System` audio device lost/recovered/changed events, model download finished/failed (including automatic `Silero VAD v6.3` failures and completions noting when listening started automatically), offline import finished/failed (noting when listening started automatically), explicit `Models Required` prompt naming every missing required model (on startup or manual start), and worker/storage/Explorer-launch errors.
 
 ## 8. Animations
 
 - Floating subtitle overlay fade-in / fade-out on idle auto-hide and live WASAPI audio meter smoothing are lightweight visual polish only.
 - Because Direct2D WARP offscreen component tests render deterministic static frames, screenshot baselines capture **start and end states only** (overlay visible with sample utterances vs. idle auto-hidden state; static meter levels), not intermediate animation frames.
 
-Last changed: #19 (2026-12-15)
+Last changed: #20 (2026-12-15)
