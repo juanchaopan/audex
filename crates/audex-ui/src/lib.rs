@@ -48,9 +48,9 @@ pub use settings::{
     ModelInstallStatus, ModelsSelectionView, SETTINGS_LOGICAL_CLIENT_HEIGHT,
     SETTINGS_LOGICAL_CLIENT_WIDTH, SettingsFormState, SettingsTab, SettingsValidation, VadRowView,
     Win32SettingsWindow, build_explorer_select_args, compute_settings_outer_size,
-    compute_settings_outer_size_for_work_area, dbfs_to_meter_percent, open_folder_in_explorer,
-    pick_folder_dialog, progress_percent, resolve_explorer_reveal_target,
-    reveal_transcript_in_explorer_maximized, scale_logical_px,
+    compute_settings_outer_size_for_work_area, dbfs_to_meter_percent, format_mic_meter_label,
+    format_system_meter_label, open_folder_in_explorer, pick_folder_dialog, progress_percent,
+    resolve_explorer_reveal_target, reveal_transcript_in_explorer_maximized, scale_logical_px,
 };
 pub use tray::{
     ALL_TRAY_STATES, Win32TrayHost, create_tray_hicon, create_tray_hicon_sized,
@@ -673,7 +673,7 @@ mod tests {
         for i in 0..500_u16 {
             handle
                 .update_audio_levels(AudioLevelsSnapshot {
-                    me_dbfs: -60.0 + f32::from(i % 60),
+                    mic_dbfs: -60.0 + f32::from(i % 60),
                     ..AudioLevelsSnapshot::default()
                 })
                 .expect("coalesced audio level update never fills command queue");
@@ -712,7 +712,7 @@ mod tests {
         let latest_levels = loop_rx
             .take_latest_audio_levels()
             .expect("latest audio levels");
-        assert!((latest_levels.me_dbfs - (-60.0 + f32::from(499_u16 % 60))).abs() < f32::EPSILON);
+        assert!((latest_levels.mic_dbfs - (-60.0 + f32::from(499_u16 % 60))).abs() < f32::EPSILON);
     }
 
     #[test]

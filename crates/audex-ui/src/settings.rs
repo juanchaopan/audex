@@ -125,10 +125,10 @@ const IDC_DOWNLOAD_STATUS: isize = 2113;
 const IDC_ATTRIBUTIONS_LABEL: isize = 2114;
 
 const IDC_AUDIO_RECOVERY_STATUS: isize = 2201;
-const IDC_ME_LEVEL_LABEL: isize = 2202;
-const IDC_ME_LEVEL_BAR: isize = 2203;
-const IDC_REMOTE_LEVEL_LABEL: isize = 2204;
-const IDC_REMOTE_LEVEL_BAR: isize = 2205;
+const IDC_MIC_LEVEL_LABEL: isize = 2202;
+const IDC_MIC_LEVEL_BAR: isize = 2203;
+const IDC_SYSTEM_LEVEL_LABEL: isize = 2204;
+const IDC_SYSTEM_LEVEL_BAR: isize = 2205;
 const IDC_ENABLE_DIARIZATION: isize = 2206;
 const IDC_ENABLE_OVERLAP: isize = 2207;
 const IDC_FONT_SLIDER: isize = 2208;
@@ -146,6 +146,14 @@ const IDLE_DOWNLOAD_STATUS: &str =
 const EMPTY_INSTALLED_MODELS_PLACEHOLDER: &str = "No models installed yet \u{2014} download from Available Models Catalog below or import offline.";
 const EMPTY_AVAILABLE_MODELS_PLACEHOLDER: &str =
     "All catalog models and optional add-on packs are installed.";
+const MULTI_SPEAKER_SECTION_LABEL: &str = "Multi-Speaker Handling";
+const DIARIZATION_CHECKBOX_LABEL: &str = "Enable multi-speaker diarization (Speaker 1 / Speaker 2)";
+const DIARIZATION_HINT_LABEL: &str =
+    "Runs pyannote + 3dspeaker on CPU (0 MB VRAM) across both Mic and System channels.";
+const OVERLAP_CHECKBOX_LABEL: &str = "Enable on-demand 2-speaker overlap separation (Conv-TasNet)";
+const OVERLAP_HINT_LABEL: &str =
+    "Triggered only on 2-speaker overlaps; degrades cleanly to [Overlap] if unavailable.";
+const AUDIO_TAB_FOOTER_STATUS: &str = "Dual capture & AEC3 \u{00b7} Zero raw audio written to disk";
 
 /// Install and download state for one catalog model profile.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -185,21 +193,53 @@ impl ModelInstallStatus {
 /// Live dual-source audio level and device status snapshot shown in `Audio & Subtitles`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioLevelsSnapshot {
-    pub me_device_name: String,
-    pub me_dbfs: f32,
-    pub remote_device_name: String,
-    pub remote_dbfs: f32,
+    pub mic_device_name: String,
+    pub mic_dbfs: f32,
+    pub system_device_name: String,
+    pub system_dbfs: f32,
     pub recovery_status: String,
 }
 
 impl Default for AudioLevelsSnapshot {
     fn default() -> Self {
         Self {
-            me_device_name: "Default Microphone".to_owned(),
-            me_dbfs: -60.0,
-            remote_device_name: "Default System Playback [Loopback]".to_owned(),
-            remote_dbfs: -60.0,
+            mic_device_name: "Default Microphone".to_owned(),
+            mic_dbfs: -60.0,
+            system_device_name: "Default System Playback".to_owned(),
+            system_dbfs: -60.0,
             recovery_status: "Hot-plug & Sleep/Wake Recovery Active".to_owned(),
+        }
+    }
+}
+
+/// Formats the neutral live Microphone (`Mic`) meter label for `Settings -> Audio & Subtitles`.
+pub fn format_mic_meter_label(device_name: &str, dbfs: f32) -> String {
+    format!(
+        "Microphone (Mic) \u{2014} {} (16 kHz mono \u{00b7} AEC3) \u{00b7} {dbfs:.0} dBFS",
+        device_name.trim()
+    )
+}
+
+/// Formats the neutral live System Playback (`System`) loopback meter label for
+/// `Settings -> Audio & Subtitles`.
+pub fn format_system_meter_label(device_name: &str, dbfs: f32) -> String {
+    let trimmed = device_name.trim();
+    if trimmed.ends_with("[Loopback]") {
+        format!("System Playback (System) \u{2014} {trimmed} \u{00b7} {dbfs:.0} dBFS")
+    } else {
+        format!("System Playback (System) \u{2014} {trimmed} [Loopback] \u{00b7} {dbfs:.0} dBFS")
+    }
+}
+
+fn format_footer_status(
+    active_tab: SettingsTab,
+    listening_label: &str,
+    profile_name: &str,
+) -> String {
+    match active_tab {
+        SettingsTab::AudioSubtitles => AUDIO_TAB_FOOTER_STATUS.to_owned(),
+        SettingsTab::General | SettingsTab::Models => {
+            format!("{listening_label} \u{00b7} {profile_name} \u{00b7} AEC3")
         }
     }
 }
@@ -1665,12 +1705,18 @@ struct SettingsControls {
     download_status: HWND,
     attributions_label: HWND,
     audio_recovery_status: HWND,
-    me_level_label: HWND,
-    me_level_bar: HWND,
-    remote_level_label: HWND,
-    remote_level_bar: HWND,
+    mic_level_label: HWND,
+    mic_level_bar: HWND,
+    system_level_label: HWND,
+    system_level_bar: HWND,
+    #[cfg_attr(not(test), allow(dead_code))]
+    multi_speaker_section_label: HWND,
     enable_diarization: HWND,
+    #[cfg_attr(not(test), allow(dead_code))]
+    diarization_hint_label: HWND,
     enable_overlap: HWND,
+    #[cfg_attr(not(test), allow(dead_code))]
+    overlap_hint_label: HWND,
     font_slider: HWND,
     font_value_label: HWND,
     footer_status: HWND,
@@ -2331,12 +2377,15 @@ fn build_settings_controls(
         download_status: models.download_status,
         attributions_label: models.attributions_label,
         audio_recovery_status: audio.recovery_status,
-        me_level_label: audio.me_label,
-        me_level_bar: audio.me_bar,
-        remote_level_label: audio.remote_label,
-        remote_level_bar: audio.remote_bar,
+        mic_level_label: audio.mic_label,
+        mic_level_bar: audio.mic_bar,
+        system_level_label: audio.system_label,
+        system_level_bar: audio.system_bar,
+        multi_speaker_section_label: audio.multi_speaker_section_label,
         enable_diarization: audio.enable_diarization,
+        diarization_hint_label: audio.diarization_hint_label,
         enable_overlap: audio.enable_overlap,
+        overlap_hint_label: audio.overlap_hint_label,
         font_slider: audio.font_slider,
         font_value_label: audio.font_value_label,
         footer_status,
@@ -2647,54 +2696,61 @@ fn build_models_tab(
 struct AudioTabHandles {
     all: Vec<HWND>,
     recovery_status: HWND,
-    me_label: HWND,
-    me_bar: HWND,
-    remote_label: HWND,
-    remote_bar: HWND,
+    mic_label: HWND,
+    mic_bar: HWND,
+    system_label: HWND,
+    system_bar: HWND,
+    multi_speaker_section_label: HWND,
     enable_diarization: HWND,
+    diarization_hint_label: HWND,
     enable_overlap: HWND,
+    overlap_hint_label: HWND,
     font_slider: HWND,
     font_value_label: HWND,
 }
 
 fn build_audio_tab(f: &mut ControlFactory) -> Result<AudioTabHandles, UiError> {
     let check = u32::try_from(BS_AUTOCHECKBOX).unwrap_or(3);
-    let lbl_capture = f.label("Live Dual-Source WASAPI Capture", [36, 48, 320, 20], 0)?;
+    let defaults = AudioLevelsSnapshot::default();
+    let lbl_capture = f.label("Live Dual-Source WASAPI Capture", [36, 46, 320, 20], 0)?;
     let recovery_status = f.label(
-        "Hot-plug & Sleep/Wake Recovery Active",
-        [380, 48, 324, 20],
+        &defaults.recovery_status,
+        [380, 46, 324, 20],
         IDC_AUDIO_RECOVERY_STATUS,
     )?;
-    let me_label = f.label(
-        "Microphone (Me) — -60 dBFS",
-        [36, 78, 668, 20],
-        IDC_ME_LEVEL_LABEL,
+    let mic_label = f.label(
+        &format_mic_meter_label(&defaults.mic_device_name, defaults.mic_dbfs),
+        [36, 74, 668, 20],
+        IDC_MIC_LEVEL_LABEL,
     )?;
-    let me_bar = f.progress([36, 102, 668, 18], IDC_ME_LEVEL_BAR)?;
-    let remote_label = f.label(
-        "System Playback (Remote) [Loopback] — -60 dBFS",
-        [36, 132, 668, 20],
-        IDC_REMOTE_LEVEL_LABEL,
+    let mic_bar = f.progress([36, 96, 668, 18], IDC_MIC_LEVEL_BAR)?;
+    let system_label = f.label(
+        &format_system_meter_label(&defaults.system_device_name, defaults.system_dbfs),
+        [36, 124, 668, 20],
+        IDC_SYSTEM_LEVEL_LABEL,
     )?;
-    let remote_bar = f.progress([36, 156, 668, 18], IDC_REMOTE_LEVEL_BAR)?;
+    let system_bar = f.progress([36, 146, 668, 18], IDC_SYSTEM_LEVEL_BAR)?;
 
-    let lbl_remote = f.label("Remote Multi-Speaker Handling", [36, 196, 400, 20], 0)?;
+    let multi_speaker_section_label =
+        f.label(MULTI_SPEAKER_SECTION_LABEL, [36, 180, 400, 20], 0)?;
     let enable_diarization = f.button(
-        "Enable remote speaker diarization (Remote 1 / Remote 2, CPU 0 MB VRAM)",
-        [36, 222, 668, 22],
+        DIARIZATION_CHECKBOX_LABEL,
+        [36, 204, 668, 22],
         IDC_ENABLE_DIARIZATION,
         check,
     )?;
+    let diarization_hint_label = f.label(DIARIZATION_HINT_LABEL, [56, 226, 648, 18], 0)?;
     let enable_overlap = f.button(
-        "Enable on-demand 2-speaker overlap separation (Conv-TasNet; degrades to [Overlap])",
+        OVERLAP_CHECKBOX_LABEL,
         [36, 250, 668, 22],
         IDC_ENABLE_OVERLAP,
         check,
     )?;
+    let overlap_hint_label = f.label(OVERLAP_HINT_LABEL, [56, 272, 648, 18], 0)?;
 
     let lbl_overlay = f.label(
         "Floating Subtitle Overlay — Font Size (10–32 pt, default: 12 pt, HiDPI + CJK fallback):",
-        [36, 298, 668, 20],
+        [36, 304, 668, 20],
         0,
     )?;
     let font_slider = f.child(
@@ -2702,7 +2758,7 @@ fn build_audio_tab(f: &mut ControlFactory) -> Result<AudioTabHandles, UiError> {
         "",
         WS_TABSTOP,
         WINDOW_EX_STYLE(0),
-        [36, 324, 560, 34],
+        [36, 328, 560, 34],
         IDC_FONT_SLIDER,
     )?;
     let font_range = (isize::from(MAX_SUBTITLE_FONT_SIZE.cast_signed()) << 16)
@@ -2716,30 +2772,35 @@ fn build_audio_tab(f: &mut ControlFactory) -> Result<AudioTabHandles, UiError> {
             Some(LPARAM(font_range)),
         );
     }
-    let font_value_label = f.label("12 pt", [612, 330, 90, 22], IDC_FONT_VALUE_LABEL)?;
+    let font_value_label = f.label("12 pt", [612, 334, 90, 22], IDC_FONT_VALUE_LABEL)?;
 
     Ok(AudioTabHandles {
         all: vec![
             lbl_capture,
             recovery_status,
-            me_label,
-            me_bar,
-            remote_label,
-            remote_bar,
-            lbl_remote,
+            mic_label,
+            mic_bar,
+            system_label,
+            system_bar,
+            multi_speaker_section_label,
             enable_diarization,
+            diarization_hint_label,
             enable_overlap,
+            overlap_hint_label,
             lbl_overlay,
             font_slider,
             font_value_label,
         ],
         recovery_status,
-        me_label,
-        me_bar,
-        remote_label,
-        remote_bar,
+        mic_label,
+        mic_bar,
+        system_label,
+        system_bar,
+        multi_speaker_section_label,
         enable_diarization,
+        diarization_hint_label,
         enable_overlap,
+        overlap_hint_label,
         font_slider,
         font_value_label,
     })
@@ -2932,7 +2993,7 @@ fn refresh_validation_ui(ctx_rc: &Rc<RefCell<SettingsWindowContext>>) {
         set_window_text(controls.error_banner, "");
         set_window_text(
             controls.footer_status,
-            &format!("{listening_label} · {profile_name}"),
+            &format_footer_status(active_tab, listening_label, &profile_name),
         );
         // SAFETY: `error_banner` is hidden whenever there are no validation errors.
         let _ = unsafe { ShowWindow(controls.error_banner, SW_HIDE) };
@@ -3146,33 +3207,27 @@ fn refresh_audio_meters_from_ctx(ctx_rc: &Rc<RefCell<SettingsWindowContext>>) {
 fn refresh_audio_meters(controls: &SettingsControls, levels: &AudioLevelsSnapshot) {
     set_window_text(controls.audio_recovery_status, &levels.recovery_status);
     set_window_text(
-        controls.me_level_label,
-        &format!(
-            "Microphone (Me) — {} ({:.0} dBFS)",
-            levels.me_device_name, levels.me_dbfs
-        ),
+        controls.mic_level_label,
+        &format_mic_meter_label(&levels.mic_device_name, levels.mic_dbfs),
     );
     set_window_text(
-        controls.remote_level_label,
-        &format!(
-            "System Playback (Remote) — {} ({:.0} dBFS)",
-            levels.remote_device_name, levels.remote_dbfs
-        ),
+        controls.system_level_label,
+        &format_system_meter_label(&levels.system_device_name, levels.system_dbfs),
     );
-    let me_pct = usize::try_from(dbfs_to_meter_percent(levels.me_dbfs)).unwrap_or(0);
-    let remote_pct = usize::try_from(dbfs_to_meter_percent(levels.remote_dbfs)).unwrap_or(0);
+    let mic_pct = usize::try_from(dbfs_to_meter_percent(levels.mic_dbfs)).unwrap_or(0);
+    let system_pct = usize::try_from(dbfs_to_meter_percent(levels.system_dbfs)).unwrap_or(0);
     // SAFETY: Both handles are valid `PROGRESS_CLASSW` controls.
     unsafe {
         SendMessageW(
-            controls.me_level_bar,
+            controls.mic_level_bar,
             PBM_SETPOS,
-            Some(WPARAM(me_pct)),
+            Some(WPARAM(mic_pct)),
             None,
         );
         SendMessageW(
-            controls.remote_level_bar,
+            controls.system_level_bar,
             PBM_SETPOS,
-            Some(WPARAM(remote_pct)),
+            Some(WPARAM(system_pct)),
             None,
         );
     }
@@ -3942,7 +3997,7 @@ mod tests {
         );
         form.model_statuses
             .insert(installed_id.to_owned(), ModelInstallStatus::Installed);
-        form.audio_levels.me_dbfs = -18.0;
+        form.audio_levels.mic_dbfs = -18.0;
 
         let updated = AppConfig {
             listening_mode: ListeningMode::AlwaysOn,
@@ -3962,7 +4017,7 @@ mod tests {
         assert_eq!(form.active_tab, SettingsTab::Models);
         assert_eq!(form.listening_mode, ListeningMode::AlwaysOn);
         assert_eq!(form.subtitle_font_size, 22);
-        assert!((form.audio_levels.me_dbfs - (-18.0)).abs() < f32::EPSILON);
+        assert!((form.audio_levels.mic_dbfs - (-18.0)).abs() < f32::EPSILON);
 
         let view = form.models_selection_view();
         assert_eq!(view.download_button, DownloadButtonState::Retry);
@@ -4012,7 +4067,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base_dir);
         fs::create_dir_all(&base_dir).expect("create temp transcript dir");
         let transcript = base_dir.join("202612151930 Release Sync.txt");
-        fs::write(&transcript, b"[19:30] Me: Hello").expect("write transcript");
+        fs::write(&transcript, b"[19:30] Speaker 1: Hello").expect("write transcript");
 
         let target = resolve_explorer_reveal_target(&transcript).expect("resolve existing file");
         let clean_expected = fs::canonicalize(&transcript)
@@ -4107,7 +4162,8 @@ mod tests {
         let _ = fs::remove_dir_all(&base_dir);
         fs::create_dir_all(&base_dir).expect("create temp transcript dir");
         let transcript = base_dir.join("202612151930 Verbatim.txt");
-        fs::write(&transcript, b"[19:30] Me: Canonical path test").expect("write transcript");
+        fs::write(&transcript, b"[19:30] Speaker 1: Canonical path test")
+            .expect("write transcript");
 
         // Real `fs::canonicalize` produces a `\\?\<Drive>:\...` verbatim disk path on Windows.
         let canonical_file = fs::canonicalize(&transcript).expect("canonicalize transcript");
@@ -5445,5 +5501,107 @@ mod tests {
             inst_top_after, inst_top_before,
             "VAD and Available progress ticks must never reset Installed listbox scroll position"
         );
+    }
+
+    #[test]
+    fn neutral_audio_meter_labels_checkbox_copy_and_diarization_catalog_row_have_zero_me_or_remote()
+    {
+        // 1. Verify pure meter label formatting matches `.docs/design/interfaces.md`.
+        let mic_label = format_mic_meter_label("Shure MV7 USB", -14.0);
+        assert_eq!(
+            mic_label,
+            "Microphone (Mic) \u{2014} Shure MV7 USB (16 kHz mono \u{00b7} AEC3) \u{00b7} -14 dBFS"
+        );
+        let sys_label = format_system_meter_label("Speakers (Realtek Audio)", -9.0);
+        assert_eq!(
+            sys_label,
+            "System Playback (System) \u{2014} Speakers (Realtek Audio) [Loopback] \u{00b7} -9 dBFS"
+        );
+        // Avoid duplicating `[Loopback]` if a device name already ends with it.
+        let sys_dedup = format_system_meter_label("Speakers (Realtek Audio) [Loopback]", -12.0);
+        assert_eq!(
+            sys_dedup,
+            "System Playback (System) \u{2014} Speakers (Realtek Audio) [Loopback] \u{00b7} -12 dBFS"
+        );
+
+        // 2. Verify catalog row for `remote-diarization-pack` displays neutral `Speaker Diarization`.
+        let form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
+        let diarization_row = form
+            .catalog_rows()
+            .into_iter()
+            .find(|row| row.id == "remote-diarization-pack")
+            .expect("diarization pack must exist in catalog");
+        assert!(
+            diarization_row.display_name.contains("Speaker Diarization"),
+            "expected 'Speaker Diarization' in catalog row display_name, got '{}'",
+            diarization_row.display_name
+        );
+        let formatted_row = diarization_row.format_list_line();
+        assert!(formatted_row.contains("Speaker Diarization"));
+        assert!(!formatted_row.contains("Remote"));
+
+        // 3. Verify live Win32 Settings window controls render exact neutral copy & live meter updates.
+        let (event_tx, _event_rx) = crossbeam_channel::bounded::<UiEvent>(8);
+        let mut window =
+            Win32SettingsWindow::create(&AppConfig::default(), default_docs(), event_tx)
+                .expect("create hidden Win32SettingsWindow");
+        let controls = Rc::clone(&window.context.borrow().controls);
+
+        let section_text = get_window_text(controls.multi_speaker_section_label);
+        let diarization_text = get_window_text(controls.enable_diarization);
+        let diarization_hint = get_window_text(controls.diarization_hint_label);
+        let overlap_text = get_window_text(controls.enable_overlap);
+        let overlap_hint = get_window_text(controls.overlap_hint_label);
+
+        assert_eq!(section_text, "Multi-Speaker Handling");
+        assert_eq!(
+            diarization_text,
+            "Enable multi-speaker diarization (Speaker 1 / Speaker 2)"
+        );
+        assert!(diarization_hint.contains("Mic") && diarization_hint.contains("System"));
+        assert!(diarization_hint.contains("0 MB VRAM"));
+        assert_eq!(
+            overlap_text,
+            "Enable on-demand 2-speaker overlap separation (Conv-TasNet)"
+        );
+        assert!(overlap_hint.contains("[Overlap]"));
+
+        // Switch to Audio & Subtitles tab and push live audio levels.
+        switch_tab_via_notify(window.hwnd(), controls.tab, SettingsTab::AudioSubtitles);
+        window.update_audio_levels(AudioLevelsSnapshot {
+            mic_device_name: "Shure MV7 USB".to_owned(),
+            mic_dbfs: -14.0,
+            system_device_name: "Speakers (Realtek Audio)".to_owned(),
+            system_dbfs: -9.0,
+            recovery_status: "Hot-plug & Sleep/Wake Recovery Active".to_owned(),
+        });
+        refresh_audio_meters_from_ctx(&window.context);
+
+        let live_mic = get_window_text(controls.mic_level_label);
+        let live_sys = get_window_text(controls.system_level_label);
+        let footer = get_window_text(controls.footer_status);
+
+        assert_eq!(live_mic, mic_label);
+        assert_eq!(live_sys, sys_label);
+        assert!(
+            footer.contains("Dual capture & AEC3"),
+            "Audio & Subtitles footer must mention Dual capture & AEC3, got '{footer}'"
+        );
+
+        for text in [
+            section_text,
+            diarization_text,
+            diarization_hint,
+            overlap_text,
+            overlap_hint,
+            live_mic,
+            live_sys,
+            footer,
+        ] {
+            assert!(
+                !text.contains("(Me)") && !text.contains("Remote"),
+                "stale Me/Remote speaker copy found in Settings UI text: '{text}'"
+            );
+        }
     }
 }

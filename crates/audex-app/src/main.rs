@@ -163,8 +163,8 @@ impl Drop for ThrowawayDir {
 #[derive(Default)]
 struct SmokeInferenceBackend {
     running: bool,
-    emitted_me: bool,
-    emitted_remote: bool,
+    emitted_mic: bool,
+    emitted_system: bool,
 }
 
 impl InferenceBackend for SmokeInferenceBackend {
@@ -180,24 +180,24 @@ impl InferenceBackend for SmokeInferenceBackend {
             ));
         }
         let mut events = Vec::new();
-        if frame.source == AudioSource::Mic && !self.emitted_me && frame.rms_dbfs > -40.0 {
-            self.emitted_me = true;
+        if frame.source == AudioSource::Mic && !self.emitted_mic && frame.rms_dbfs > -40.0 {
+            self.emitted_mic = true;
             events.push(UtteranceEvent {
                 source: AudioSource::Mic,
-                speaker: SpeakerLabel::Mic,
+                speaker: SpeakerLabel::Speaker(1),
                 text: "Confirming Audex Q4 architecture checklist.".to_owned(),
                 is_final: true,
                 overlap: false,
                 timestamp_ms: frame.timestamp_ms,
             });
         } else if frame.source == AudioSource::System
-            && !self.emitted_remote
+            && !self.emitted_system
             && frame.rms_dbfs > -40.0
         {
-            self.emitted_remote = true;
+            self.emitted_system = true;
             events.push(UtteranceEvent {
                 source: AudioSource::System,
-                speaker: SpeakerLabel::Speaker(1),
+                speaker: SpeakerLabel::Speaker(2),
                 text: "DirectML idle VRAM check verified.".to_owned(),
                 is_final: true,
                 overlap: false,
@@ -354,10 +354,10 @@ fn run_smoke(config_dir: &Path) -> Result<()> {
     let transcript_body =
         fs::read_to_string(&transcript_path).context("failed to read smoke transcript output")?;
     if transcript_body.trim().is_empty()
-        || !transcript_body.contains("Me:")
-        || !transcript_body.contains("Remote 1:")
+        || !transcript_body.contains("Speaker 1:")
+        || !transcript_body.contains("Speaker 2:")
     {
-        bail!("smoke transcript output missing expected speaker lines");
+        bail!("smoke transcript output missing expected neutral speaker lines");
     }
 
     if contains_raw_audio_files(scratch.path())? || contains_raw_audio_files(config_dir)? {
