@@ -2484,13 +2484,34 @@ mod tests {
         let mic_frame = wait_for_source_frame(
             capture.frames_receiver(),
             AudioSource::Mic,
-            Duration::from_secs(1),
+            Duration::from_secs(2),
         )
         .expect("expected Mic frame through audex-aec thread");
         assert_eq!(mic_frame.samples.len(), VAD_FRAME_SAMPLES);
         assert!(mic_frame.rms_dbfs > -15.0);
 
-        let levels = capture.live_levels();
+        let system_frame = wait_for_source_frame(
+            capture.frames_receiver(),
+            AudioSource::System,
+            Duration::from_secs(2),
+        )
+        .expect("expected System frame through audex-aec thread");
+        assert_eq!(system_frame.samples.len(), VAD_FRAME_SAMPLES);
+
+        let levels_deadline = Instant::now() + Duration::from_secs(2);
+        let levels = loop {
+            let snapshot = capture.live_levels();
+            if snapshot.mic_device.as_deref() == Some("Desk Mic")
+                && snapshot.system_device.as_deref() == Some("Desk Speakers")
+                && snapshot.mic_dbfs > -15.0
+            {
+                break snapshot;
+            }
+            if Instant::now() >= levels_deadline {
+                break snapshot;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
         assert_eq!(levels.mic_device.as_deref(), Some("Desk Mic"));
         assert_eq!(levels.system_device.as_deref(), Some("Desk Speakers"));
         assert!(

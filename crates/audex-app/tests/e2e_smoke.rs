@@ -11,7 +11,7 @@ use audex_core::cache::CACHE_MARKER_FILE;
 use audex_core::catalog::ExecutionProvider;
 use audex_core::config::{AppConfig, CONFIG_FILE_NAME};
 use audex_core::migrations::SCHEMA_STATE_FILE_NAME;
-use audex_core::ports::AudioSource;
+use audex_core::ports::{AudioSource, SpeakerLabel};
 use audex_inference::ENV_SYNTHETIC_WORKER;
 use audex_inference::ipc::{
     IpcAudioChunk, WorkerInitConfig, WorkerRequest, WorkerResponse, read_worker_response,
@@ -138,6 +138,25 @@ fn rebuild_cache_flag_resets_marked_directory_and_refuses_unmarked_directory() {
     assert!(user_file.exists());
 }
 
+fn contains_raw_audio_files(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if contains_raw_audio_files(&path) {
+                return true;
+            }
+        } else if let Some(ext) = path.extension().and_then(|e| e.to_str())
+            && matches!(ext.to_ascii_lowercase().as_str(), "wav" | "pcm" | "raw")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[test]
 fn smoke_flag_runs_full_headless_desktop_smoke_check() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -166,6 +185,10 @@ fn smoke_flag_runs_full_headless_desktop_smoke_check() {
     let cfg =
         AppConfig::load_from_file(&config_dir.join(CONFIG_FILE_NAME)).expect("load V2 config");
     assert_eq!(cfg.version, 2);
+    assert!(
+        !contains_raw_audio_files(temp.path()),
+        "audex --smoke must never write raw audio files to disk"
+    );
 }
 
 #[test]
@@ -240,8 +263,10 @@ fn smoke_binary_uses_windows_gui_subsystem() {
     );
 }
 
-#[test]
-fn inference_worker_flag_round_trips_binary_ipc_and_exits_cleanly() {
+fn run_synthetic_worker_ipc_roundtrip(
+    enable_remote_diarization: bool,
+    diarization_dir: Option<PathBuf>,
+) -> Vec<WorkerResponse> {
     let mut child = audex_std_cmd()
         .arg("--inference-worker")
         .env(ENV_SYNTHETIC_WORKER, "1")
@@ -260,30 +285,41 @@ fn inference_worker_flag_round_trips_binary_ipc_and_exits_cleanly() {
             profile_id: "streaming-bilingual-zh-en".to_owned(),
             model_dir: PathBuf::from("C:/Models/streaming-bilingual-zh-en"),
             execution_provider: ExecutionProvider::Auto,
-            enable_remote_diarization: true,
+            enable_remote_diarization,
             enable_overlap_separation: false,
-            diarization_dir: Some(PathBuf::from("C:/Models/remote-diarization-pack")),
+            diarization_dir,
             separation_dir: None,
         }),
     )
     .expect("write Init frame");
 
-    let samples: Vec<f32> = (0..1_600)
-        .map(|i| {
-            #[allow(clippy::cast_precision_loss)]
-            let t = i as f32 / 16_000.0;
-            0.25 * (2.0 * PI * 440.0 * t).sin()
-        })
-        .collect();
+    let tone = |freq_hz: f32| -> Vec<f32> {
+        (0..1_600)
+            .map(|i| {
+                #[allow(clippy::cast_precision_loss)]
+                let t = i as f32 / 16_000.0;
+                0.25 * (2.0 * PI * freq_hz * t).sin()
+            })
+            .collect()
+    };
     write_audio_chunk(
         &mut stdin,
         &IpcAudioChunk {
             source: AudioSource::Mic,
             timestamp_ms: 100,
-            samples,
+            samples: tone(440.0),
         },
     )
-    .expect("write PCM audio chunk");
+    .expect("write Mic PCM audio chunk");
+    write_audio_chunk(
+        &mut stdin,
+        &IpcAudioChunk {
+            source: AudioSource::System,
+            timestamp_ms: 200,
+            samples: tone(520.0),
+        },
+    )
+    .expect("write System PCM audio chunk");
     write_request(&mut stdin, &WorkerRequest::FlushSession).expect("write FlushSession");
     write_request(&mut stdin, &WorkerRequest::Shutdown).expect("write Shutdown");
     drop(stdin);
@@ -295,6 +331,15 @@ fn inference_worker_flag_round_trips_binary_ipc_and_exits_cleanly() {
 
     let status = child.wait().expect("wait for worker exit");
     assert_eq!(status.code(), Some(0), "expected clean exit code 0");
+    responses
+}
+
+#[test]
+fn inference_worker_flag_round_trips_binary_ipc_and_exits_cleanly() {
+    let responses = run_synthetic_worker_ipc_roundtrip(
+        true,
+        Some(PathBuf::from("C:/Models/remote-diarization-pack")),
+    );
 
     assert!(
         matches!(
@@ -302,20 +347,78 @@ fn inference_worker_flag_round_trips_binary_ipc_and_exits_cleanly() {
             Some(WorkerResponse::Ready {
                 profile_id,
                 active_ep: ExecutionProvider::Cpu,
+                diarization_active: true,
                 ..
             }) if profile_id == "streaming-bilingual-zh-en"
         ),
-        "expected Ready as first response, got: {responses:?}"
+        "expected Ready with diarization_active=true as first response, got: {responses:?}"
     );
     assert!(
         responses.iter().any(|r| matches!(
             r,
             WorkerResponse::Final {
                 source: AudioSource::Mic,
+                speaker_label: SpeakerLabel::Speaker(1),
                 ..
             }
         )),
-        "expected Final utterance response, got: {responses:?}"
+        "expected Final Mic utterance with neutral Speaker(1) label, got: {responses:?}"
+    );
+    assert!(
+        responses.iter().any(|r| matches!(
+            r,
+            WorkerResponse::Final {
+                source: AudioSource::System,
+                speaker_label: SpeakerLabel::Speaker(2),
+                ..
+            }
+        )),
+        "expected Final System utterance with neutral Speaker(2) label, got: {responses:?}"
+    );
+    assert_eq!(
+        responses.last(),
+        Some(&WorkerResponse::ShutdownAck),
+        "expected ShutdownAck as final response, got: {responses:?}"
+    );
+}
+
+#[test]
+fn inference_worker_flag_uses_neutral_channel_labels_when_diarization_disabled() {
+    let responses = run_synthetic_worker_ipc_roundtrip(false, None);
+
+    assert!(
+        matches!(
+            responses.first(),
+            Some(WorkerResponse::Ready {
+                profile_id,
+                active_ep: ExecutionProvider::Cpu,
+                diarization_active: false,
+                ..
+            }) if profile_id == "streaming-bilingual-zh-en"
+        ),
+        "expected Ready with diarization_active=false, got: {responses:?}"
+    );
+    assert!(
+        responses.iter().any(|r| matches!(
+            r,
+            WorkerResponse::Final {
+                source: AudioSource::Mic,
+                speaker_label: SpeakerLabel::Mic,
+                ..
+            }
+        )),
+        "expected Final Mic utterance with neutral SpeakerLabel::Mic, got: {responses:?}"
+    );
+    assert!(
+        responses.iter().any(|r| matches!(
+            r,
+            WorkerResponse::Final {
+                source: AudioSource::System,
+                speaker_label: SpeakerLabel::System,
+                ..
+            }
+        )),
+        "expected Final System utterance with neutral SpeakerLabel::System, got: {responses:?}"
     );
     assert_eq!(
         responses.last(),

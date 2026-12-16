@@ -9,15 +9,19 @@
 //! 4. Startup auto-listening, staged offline import model-ready auto-start, and
 //!    manual `Stop Listening` worker release + manual-pause protection.
 
+use std::f32::consts::TAU;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use audex_audio::DualStubAudioCapture;
+use audex_audio::{
+    AEC3_SAMPLE_RATE_HZ, DualAecProcessor, DualStubAudioCapture, VAD_FRAME_SAMPLES,
+    compute_rms_dbfs,
+};
 use audex_core::catalog::{
     ExecutionProvider, InstalledModelManifest, MANIFEST_FILE_NAME, ModelArtifactSpec,
-    ModelFileSpec, ModelProfileSpec, SILERO_VAD_PROFILE_ID, find_profile,
-    required_profiles_for_mode,
+    ModelFileSpec, ModelProfileSpec, REMOTE_DIARIZATION_PROFILE_ID, SILERO_VAD_PROFILE_ID,
+    find_profile, required_profiles_for_mode,
 };
 use audex_core::config::{AppConfig, CONFIG_FILE_NAME, ListeningMode};
 use audex_core::migrations::MigrationRunner;
@@ -27,10 +31,12 @@ use audex_core::pipeline::{
 };
 use audex_core::ports::{
     AudioSource, DualAudioFrame, InferenceBackend, PortError, SpeakerLabel, TrayNotification,
-    TrayNotifier, TrayState, UtteranceEvent,
+    TrayNotifier, TrayState, UtteranceEvent, VoiceActivityDetector,
 };
+use audex_core::storage::summarize_for_filename;
 use audex_inference::{
-    ChildWorkerBackend, DownloadError, ENV_SYNTHETIC_WORKER, EnergyVad, WorkerLaunchSpec,
+    ChildWorkerBackend, DownloadError, ENV_SYNTHETIC_WORKER, EnergyVad, IpcAudioChunk,
+    SyntheticWorkerFactory, WorkerEngineFactory, WorkerInitConfig, WorkerLaunchSpec, WorkerSession,
     delete_installed_profile, import_offline_profile, is_profile_installed,
     is_profile_spec_installed, verify_installed_profile,
 };
@@ -833,6 +839,616 @@ fn manual_stop_listening_releases_worker_and_blocks_auto_start_after_model_impor
     assert_eq!(
         tray_states,
         vec![TrayState::Listening, TrayState::Idle, TrayState::Listening]
+    );
+    assert!(!contains_raw_audio_files(temp.path()));
+}
+
+const SYNTHETIC_DIARIZATION_FILES: &[ModelFileSpec] = &[
+    ModelFileSpec {
+        relative_path: "model.int8.onnx",
+        download_path: "model.int8.onnx",
+        sha256: SYNTHETIC_MODEL_SHA256,
+        size_bytes: SYNTHETIC_MODEL_BYTES.len() as u64,
+    },
+    ModelFileSpec {
+        relative_path: "3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",
+        download_path: "3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",
+        sha256: SYNTHETIC_MODEL_SHA256,
+        size_bytes: SYNTHETIC_MODEL_BYTES.len() as u64,
+    },
+];
+
+const VAD_FRAME_DURATION_MS: u64 = 32;
+
+/// Deterministic speech-band broadband signal (`~250 Hz..2.8 kHz` shaped PRNG noise with
+/// syllable-rate amplitude modulation) for realistic WebRTC AEC3 convergence and double-talk tests.
+fn generate_speech_like_signal(num_samples: usize, seed: u64, amplitude: f32) -> Vec<f32> {
+    let mut state = seed.max(1);
+    let mut lp_state = 0.0_f32;
+    let mut hp_prev_in = 0.0_f32;
+    let mut hp_prev_out = 0.0_f32;
+    let mut out = Vec::with_capacity(num_samples);
+    #[allow(clippy::cast_precision_loss)]
+    let sample_rate = AEC3_SAMPLE_RATE_HZ as f32;
+
+    for idx in 0..num_samples {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let raw = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        #[allow(clippy::cast_precision_loss)]
+        let white = ((raw >> 40) as f32 / ((1_u32 << 24) as f32)) * 2.0 - 1.0;
+
+        lp_state += 0.55 * (white - lp_state);
+        let hp_out = 0.90 * (hp_prev_out + lp_state - hp_prev_in);
+        hp_prev_in = lp_state;
+        hp_prev_out = hp_out;
+
+        #[allow(clippy::cast_precision_loss)]
+        let t = (idx as f32) / sample_rate;
+        let env = 0.65 + 0.25 * (TAU * 3.5 * t).sin() + 0.10 * (TAU * 7.2 * t).cos();
+        out.push((hp_out * env * amplitude).clamp(-0.95, 0.95));
+    }
+    out
+}
+
+fn make_audio_frame(source: AudioSource, samples: Vec<f32>, timestamp_ms: u64) -> DualAudioFrame {
+    let rms_dbfs = compute_rms_dbfs(&samples);
+    DualAudioFrame {
+        source,
+        samples,
+        sample_rate_hz: AEC3_SAMPLE_RATE_HZ,
+        rms_dbfs,
+        timestamp_ms,
+    }
+}
+
+/// Synchronous in-process [`InferenceBackend`] wrapping [`SyntheticWorkerFactory`] so cross-crate
+/// AEC3 + `SessionCoordinator` tests observe exact per-frame partial and final behavior with zero
+/// pipe-scheduling nondeterminism.
+struct SyntheticSessionBackend {
+    diarization_dir: Option<PathBuf>,
+    session: Option<Box<dyn WorkerSession>>,
+    emitted_events: Vec<UtteranceEvent>,
+}
+
+impl SyntheticSessionBackend {
+    fn new(diarization_dir: Option<PathBuf>) -> Self {
+        Self {
+            diarization_dir,
+            session: None,
+            emitted_events: Vec::new(),
+        }
+    }
+}
+
+impl InferenceBackend for SyntheticSessionBackend {
+    fn ensure_started(&mut self, config: &AppConfig) -> Result<(), PortError> {
+        if self.session.is_some() {
+            return Ok(());
+        }
+        let init = WorkerInitConfig {
+            profile_id: config.active_model_profile.clone(),
+            model_dir: PathBuf::from("synthetic-model"),
+            execution_provider: config.execution_provider,
+            enable_remote_diarization: config.enable_remote_diarization,
+            enable_overlap_separation: config.enable_overlap_separation,
+            diarization_dir: if config.enable_remote_diarization {
+                self.diarization_dir.clone()
+            } else {
+                None
+            },
+            separation_dir: None,
+        };
+        let session = SyntheticWorkerFactory
+            .create_session(&init)
+            .map_err(PortError::from)?;
+        self.session = Some(session);
+        Ok(())
+    }
+
+    fn process_frame(&mut self, frame: &DualAudioFrame) -> Result<Vec<UtteranceEvent>, PortError> {
+        let Some(session) = self.session.as_mut() else {
+            return Err(PortError::Inference(
+                "synthetic worker session not running".to_owned(),
+            ));
+        };
+        let chunk = IpcAudioChunk {
+            source: frame.source,
+            timestamp_ms: frame.timestamp_ms,
+            samples: frame.samples.clone(),
+        };
+        let responses = session.process_audio(&chunk).map_err(PortError::from)?;
+        let events: Vec<UtteranceEvent> = responses
+            .into_iter()
+            .filter_map(audex_inference::WorkerResponse::into_utterance_event)
+            .collect();
+        self.emitted_events.extend(events.iter().cloned());
+        Ok(events)
+    }
+
+    fn flush_session(&mut self) -> Result<Vec<UtteranceEvent>, PortError> {
+        let Some(session) = self.session.as_mut() else {
+            return Ok(Vec::new());
+        };
+        let responses = session.flush().map_err(PortError::from)?;
+        let events: Vec<UtteranceEvent> = responses
+            .into_iter()
+            .filter_map(audex_inference::WorkerResponse::into_utterance_event)
+            .collect();
+        self.emitted_events.extend(events.iter().cloned());
+        Ok(events)
+    }
+
+    fn shutdown_worker(&mut self) -> Result<(), PortError> {
+        self.session = None;
+        Ok(())
+    }
+
+    fn is_worker_running(&self) -> bool {
+        self.session.is_some()
+    }
+}
+
+fn build_delayed_echo_signal(system_signal: &[f32], delay_samples: usize, gain: f32) -> Vec<f32> {
+    let mut mic_signal = vec![0.0_f32; system_signal.len()];
+    for i in delay_samples..system_signal.len() {
+        mic_signal[i] = gain * system_signal[i - delay_samples];
+    }
+    mic_signal
+}
+
+type AecStepFrames = (usize, Vec<DualAudioFrame>, Vec<DualAudioFrame>);
+
+fn run_dual_aec_stream(
+    system_signal: &[f32],
+    mic_signal: &[f32],
+    converge_frame: usize,
+) -> (Vec<AecStepFrames>, Vec<f32>) {
+    assert_eq!(system_signal.len(), mic_signal.len());
+    let total_frames = system_signal.len() / VAD_FRAME_SAMPLES;
+    let mut aec = DualAecProcessor::new().expect("construct DualAecProcessor");
+    let mut steps = Vec::with_capacity(total_frames.saturating_sub(converge_frame));
+    let mut cleaned_mic_samples = Vec::with_capacity(system_signal.len());
+
+    for frame_idx in 0..total_frames {
+        let start = frame_idx * VAD_FRAME_SAMPLES;
+        let end = start + VAD_FRAME_SAMPLES;
+        let ts = (frame_idx as u64) * VAD_FRAME_DURATION_MS;
+
+        let sys_out = aec.process_frame(make_audio_frame(
+            AudioSource::System,
+            system_signal[start..end].to_vec(),
+            ts,
+        ));
+        let mic_out = aec.process_frame(make_audio_frame(
+            AudioSource::Mic,
+            mic_signal[start..end].to_vec(),
+            ts,
+        ));
+        for emitted in &mic_out {
+            cleaned_mic_samples.extend_from_slice(&emitted.samples);
+        }
+        if frame_idx >= converge_frame {
+            steps.push((frame_idx, sys_out, mic_out));
+        }
+    }
+    (steps, cleaned_mic_samples)
+}
+
+fn build_synthetic_coordinator(
+    temp_root: &Path,
+    config_dir: &Path,
+    output_dir: PathBuf,
+    enable_remote_diarization: bool,
+    diarization_dir: Option<PathBuf>,
+) -> SessionCoordinator<
+    EnergyVad,
+    SyntheticSessionBackend,
+    WarpOverlayPresenter,
+    RecordingTrayNotifier,
+> {
+    let config = AppConfig {
+        listening_mode: ListeningMode::VoiceActivated,
+        output_dir: Some(output_dir),
+        enable_remote_diarization,
+        session_silence_timeout_secs: 30,
+        ..AppConfig::default()
+    };
+    let paths = SessionPaths::from_app_dirs(temp_root.join("Documents"), config_dir);
+    SessionCoordinator::new(
+        config,
+        paths,
+        EnergyVad::default(),
+        SyntheticSessionBackend::new(diarization_dir),
+        WarpOverlayPresenter::new(420, 132, 96.0),
+        RecordingTrayNotifier::default(),
+    )
+    .with_clock(fixed_clock)
+}
+
+fn has_live_partial_for(
+    snapshot: &audex_core::ports::SubtitleSnapshot,
+    speaker: SpeakerLabel,
+) -> bool {
+    snapshot
+        .lines
+        .iter()
+        .any(|line| !line.is_final && line.speaker == speaker)
+}
+
+fn run_real_worker_attribution_session(
+    temp_root: &Path,
+    label: &str,
+    install_diarization_pack: bool,
+    enable_remote_diarization: bool,
+) -> (bool, String) {
+    let config_dir = temp_root.join(format!("config-{label}"));
+    let cache_dir = temp_root.join(format!("models-{label}"));
+    let output_dir = temp_root.join(format!("transcripts-{label}"));
+    fs::create_dir_all(&cache_dir).expect("create cache dir");
+
+    if install_diarization_pack {
+        import_offline_and_register_catalog_manifest(
+            &temp_root.join(format!("offline-diar-{label}")),
+            &cache_dir,
+            REMOTE_DIARIZATION_PROFILE_ID,
+            SYNTHETIC_DIARIZATION_FILES,
+        );
+    }
+
+    let spec = WorkerLaunchSpec::custom(
+        env!("CARGO_BIN_EXE_audex"),
+        vec!["--inference-worker".to_owned()],
+        &cache_dir,
+    )
+    .with_env(ENV_SYNTHETIC_WORKER, "1")
+    .with_startup_timeout(Duration::from_secs(10))
+    .with_shutdown_timeout(Duration::from_secs(5))
+    .with_flush_timeout(Duration::from_secs(2));
+
+    let config = AppConfig {
+        listening_mode: ListeningMode::AlwaysOn,
+        output_dir: Some(output_dir.clone()),
+        enable_remote_diarization,
+        session_silence_timeout_secs: 30,
+        ..AppConfig::default()
+    };
+    let paths = SessionPaths::from_app_dirs(temp_root.join("Documents"), &config_dir);
+    let mut coordinator = SessionCoordinator::new(
+        config,
+        paths,
+        EnergyVad::default(),
+        ChildWorkerBackend::new(spec),
+        WarpOverlayPresenter::new(420, 132, 96.0),
+        RecordingTrayNotifier::default(),
+    )
+    .with_clock(fixed_clock);
+
+    coordinator
+        .start_listening(true)
+        .expect("start Always-on session");
+    let diarization_active = coordinator
+        .inference_mut()
+        .active_info()
+        .expect("active worker info")
+        .diarization_active;
+
+    let stub = DualStubAudioCapture::with_defaults();
+    stub.push_tone(AudioSource::Mic, 440.0, 0.35, 4, 1_000);
+    stub.push_tone(AudioSource::System, 520.0, 0.35, 4, 1_200);
+    while let Ok(frame) = stub.frames_receiver().try_recv() {
+        coordinator.on_audio_frame(frame).expect("process frame");
+    }
+    coordinator
+        .stop_listening()
+        .expect("flush and shut down worker");
+
+    let saved = fs::read_dir(&output_dir)
+        .expect("read transcript output dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+        })
+        .expect(".txt transcript must be persisted");
+    let body = fs::read_to_string(&saved).expect("read saved transcript");
+    (diarization_active, body)
+}
+
+#[test]
+fn synthetic_speaker_to_mic_acoustic_bleed_is_suppressed_end_to_end() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let config_dir = temp.path().join("config");
+    let output_dir = temp.path().join("transcripts");
+
+    let total_frames = 125_usize; // 4.0 s at 16 kHz (512 samples/frame)
+    let converge_frames = 62_usize; // ~2.0 s warm-up for AEC3 convergence
+    let total_samples = total_frames * VAD_FRAME_SAMPLES;
+
+    let system_signal = generate_speech_like_signal(total_samples, 0xA0DE_2001, 0.45);
+    let mic_bleed_signal = build_delayed_echo_signal(&system_signal, 480, 0.5);
+
+    // Prove raw un-cancelled Mic echo bleed WOULD trigger EnergyVad without AEC3.
+    let mut raw_vad = EnergyVad::default();
+    let raw_mic_triggers = (converge_frames..total_frames)
+        .filter(|&frame_idx| {
+            let start = frame_idx * VAD_FRAME_SAMPLES;
+            raw_vad
+                .speech_probability_for(
+                    AudioSource::Mic,
+                    &mic_bleed_signal[start..start + VAD_FRAME_SAMPLES],
+                )
+                .expect("raw mic vad")
+                >= 0.5
+        })
+        .count();
+    assert!(
+        raw_mic_triggers > 20,
+        "raw un-cancelled Mic echo bleed must trigger VAD, got {raw_mic_triggers} frames"
+    );
+
+    let (post_aec_steps, cleaned_mic_samples) =
+        run_dual_aec_stream(&system_signal, &mic_bleed_signal, converge_frames);
+    let half = cleaned_mic_samples.len() / 2;
+    let raw_echo_db = compute_rms_dbfs(&mic_bleed_signal[half..cleaned_mic_samples.len()]);
+    let post_aec_db = compute_rms_dbfs(&cleaned_mic_samples[half..]);
+    let erle_db = raw_echo_db - post_aec_db;
+    assert!(
+        erle_db >= 12.0,
+        "expected >= 12 dB converged ERLE, raw={raw_echo_db:.2} dBFS, post={post_aec_db:.2} dBFS, ERLE={erle_db:.2} dB"
+    );
+
+    let mut coordinator =
+        build_synthetic_coordinator(temp.path(), &config_dir, output_dir, false, None);
+    coordinator
+        .start_listening(true)
+        .expect("start Auto-listen");
+    assert_eq!(coordinator.state(), &ListeningState::Monitoring);
+
+    let mut last_ts = 0_u64;
+    for (_idx, sys_frames, mic_frames) in post_aec_steps {
+        for frame in sys_frames.into_iter().chain(mic_frames) {
+            last_ts = last_ts.max(frame.timestamp_ms);
+            coordinator
+                .on_audio_frame(frame)
+                .expect("process converged post-AEC frame");
+        }
+    }
+    for i in 1..=3_u64 {
+        let ts = last_ts + i * VAD_FRAME_DURATION_MS;
+        coordinator
+            .on_audio_frame(make_audio_frame(
+                AudioSource::System,
+                vec![0.0_f32; VAD_FRAME_SAMPLES],
+                ts,
+            ))
+            .expect("trailing System silence");
+        coordinator
+            .on_audio_frame(make_audio_frame(
+                AudioSource::Mic,
+                vec![0.0_f32; VAD_FRAME_SAMPLES],
+                ts + 1,
+            ))
+            .expect("trailing Mic silence");
+    }
+
+    let transcript_path = coordinator
+        .current_transcript_path()
+        .expect("System playback utterance must create transcript file")
+        .to_path_buf();
+    assert!(
+        coordinator
+            .on_tick(last_ts + 35_000)
+            .expect("session silence timeout")
+            .close_session
+    );
+
+    let body = fs::read_to_string(&transcript_path).expect("read persisted transcript");
+    assert!(
+        body.contains("[20:31] System: Synthetic system utterance 1"),
+        "expected System playback utterance persisted in transcript, got:\n{body}"
+    );
+    assert!(
+        !body.contains("] Mic:") && !body.contains("Synthetic mic"),
+        "post-AEC converged Mic echo bleed must NOT trigger Mic utterances, got:\n{body}"
+    );
+
+    let (_vad, backend, overlay, _tray) = coordinator.into_parts();
+    assert!(
+        backend
+            .emitted_events
+            .iter()
+            .any(|e| e.source == AudioSource::System && e.is_final)
+    );
+    assert!(
+        backend
+            .emitted_events
+            .iter()
+            .all(|e| e.source != AudioSource::Mic),
+        "post-AEC converged Mic echo bleed must produce zero Mic events, got: {:?}",
+        backend.emitted_events
+    );
+    assert!(
+        overlay
+            .last_png()
+            .expect("WARP overlay PNG rendered")
+            .starts_with(&PNG_MAGIC)
+    );
+    assert!(!contains_raw_audio_files(temp.path()));
+}
+
+#[test]
+fn synthetic_double_talk_preserves_near_end_mic_and_shows_simultaneous_non_flickering_partials() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let config_dir = temp.path().join("config");
+    let output_dir = temp.path().join("transcripts");
+
+    let total_samples = 140 * VAD_FRAME_SAMPLES; // 4.48 s at 16 kHz
+    let burst_start = 40_000_usize; // 2.5 s (frame 78)
+    let burst_end = 59_200_usize; // 3.7 s (frame 116)
+
+    let system_signal = generate_speech_like_signal(total_samples, 0xCAFE_2020, 0.45);
+    let near_end_burst = generate_speech_like_signal(burst_end - burst_start, 0xBEEF_3030, 0.65);
+    let mut mic_signal = build_delayed_echo_signal(&system_signal, 480, 0.5);
+    for (offset, &sample) in near_end_burst.iter().enumerate() {
+        mic_signal[burst_start + offset] += sample;
+    }
+
+    let (frames_by_step, _cleaned) = run_dual_aec_stream(&system_signal, &mic_signal, 48);
+    let mut coordinator = build_synthetic_coordinator(
+        temp.path(),
+        &config_dir,
+        output_dir,
+        true,
+        Some(temp.path().join("diarization")),
+    );
+    coordinator
+        .start_listening(true)
+        .expect("start Auto-listen");
+
+    let mut echo_only_mic_events = 0_usize;
+    let mut simultaneous_dual_partial_steps = 0_usize;
+    let mut saw_mic_final_while_system_partial_active = false;
+    let mut last_ts = 0_u64;
+
+    for (frame_idx, sys_frames, mic_frames) in frames_by_step {
+        for frame in sys_frames {
+            let had_mic =
+                has_live_partial_for(&coordinator.subtitle_snapshot(), SpeakerLabel::Speaker(1));
+            last_ts = last_ts.max(frame.timestamp_ms);
+            coordinator.on_audio_frame(frame).expect("System frame");
+            if had_mic {
+                assert!(
+                    has_live_partial_for(
+                        &coordinator.subtitle_snapshot(),
+                        SpeakerLabel::Speaker(1)
+                    ),
+                    "System frame update must never overwrite an active Mic partial (frame {frame_idx})"
+                );
+            }
+        }
+        for frame in mic_frames {
+            let had_sys =
+                has_live_partial_for(&coordinator.subtitle_snapshot(), SpeakerLabel::Speaker(2));
+            last_ts = last_ts.max(frame.timestamp_ms);
+            coordinator.on_audio_frame(frame).expect("Mic frame");
+            if had_sys {
+                assert!(
+                    has_live_partial_for(
+                        &coordinator.subtitle_snapshot(),
+                        SpeakerLabel::Speaker(2)
+                    ),
+                    "Mic frame update/finalization must preserve an active System partial (frame {frame_idx})"
+                );
+            }
+        }
+
+        let snapshot = coordinator.subtitle_snapshot();
+        let active_partials: Vec<_> = snapshot.lines.iter().filter(|l| !l.is_final).collect();
+        let has_final_mic = snapshot
+            .lines
+            .iter()
+            .any(|l| l.is_final && l.speaker == SpeakerLabel::Speaker(1));
+
+        if frame_idx < 75
+            && snapshot
+                .lines
+                .iter()
+                .any(|l| l.speaker == SpeakerLabel::Speaker(1))
+        {
+            echo_only_mic_events += 1;
+        }
+        if (78..116).contains(&frame_idx)
+            && active_partials.len() == 2
+            && has_live_partial_for(&snapshot, SpeakerLabel::Speaker(1))
+            && has_live_partial_for(&snapshot, SpeakerLabel::Speaker(2))
+        {
+            simultaneous_dual_partial_steps += 1;
+        }
+        if frame_idx >= 118
+            && has_final_mic
+            && active_partials.len() == 1
+            && active_partials[0].speaker == SpeakerLabel::Speaker(2)
+        {
+            saw_mic_final_while_system_partial_active = true;
+        }
+    }
+
+    assert_eq!(echo_only_mic_events, 0);
+    assert!(
+        simultaneous_dual_partial_steps >= 20,
+        "expected >= 20 double-talk steps with simultaneous partials, got {simultaneous_dual_partial_steps}"
+    );
+    assert!(saw_mic_final_while_system_partial_active);
+
+    let transcript_path = coordinator
+        .current_transcript_path()
+        .expect("transcript file created when Mic finalized")
+        .to_path_buf();
+    assert!(
+        coordinator
+            .on_tick(last_ts + 35_000)
+            .expect("session close tick")
+            .close_session
+    );
+    assert!(!coordinator.subtitle_snapshot().visible);
+
+    let body = fs::read_to_string(&transcript_path).expect("read double-talk transcript");
+    assert!(body.contains("[20:31] Speaker 1: Synthetic mic utterance 1"));
+    assert!(body.contains("[20:31] Speaker 2: Synthetic system utterance 1"));
+    assert!(!body.contains("] Me:") && !body.contains("] Remote:"));
+    assert!(!contains_raw_audio_files(temp.path()));
+}
+
+#[test]
+fn dual_channel_neutral_speaker_attribution_diarization_on_vs_off_and_summarizer() {
+    let temp = tempfile::tempdir().expect("tempdir");
+
+    // Case 1: Diarization enabled (`remote-diarization-pack` installed) -> Speaker 1 / Speaker 2.
+    let (diar_on_active, body_on) =
+        run_real_worker_attribution_session(temp.path(), "diar-on", true, true);
+    assert!(diar_on_active);
+    assert!(body_on.contains("[20:31] Speaker 1: Synthetic mic utterance 1"));
+    assert!(body_on.contains("[20:31] Speaker 2: Synthetic system utterance 1"));
+    assert!(!body_on.contains("] Me:") && !body_on.contains("] Remote:"));
+
+    let diarized_summary = summarize_for_filename(&body_on);
+    assert!(
+        !diarized_summary.contains("Me") && !diarized_summary.contains("Speaker"),
+        "summarizer must strip neutral Speaker N prefixes cleanly, got: {diarized_summary}"
+    );
+
+    // Case 2: Diarization disabled -> neutral Mic / System channel labels.
+    let (diar_off_active, body_off) =
+        run_real_worker_attribution_session(temp.path(), "diar-off", false, false);
+    assert!(!diar_off_active);
+    assert!(body_off.contains("[20:31] Mic: Synthetic mic utterance 1"));
+    assert!(body_off.contains("[20:31] System: Synthetic system utterance 1"));
+    assert!(!body_off.contains("] Me:") && !body_off.contains("] Remote:"));
+
+    // Filename summarizer strips Mic:/System: prefixes while preserving "System" in topic phrases.
+    let topic_summary = summarize_for_filename(
+        "[20:31] System: System architecture latency budget\n\
+         [20:31] Mic: Confirming system deployment plan",
+    );
+    assert!(
+        topic_summary.to_ascii_lowercase().contains("system"),
+        "summarizer must preserve 'System' in genuine topic phrases, got: {topic_summary}"
+    );
+    assert!(
+        !topic_summary.to_ascii_lowercase().contains("mic"),
+        "summarizer must strip 'Mic:' speaker prefix, got: {topic_summary}"
+    );
+
+    let prefix_only_summary = summarize_for_filename(
+        "[20:31] System: Q4 release checklist\n[20:31] Mic: Q4 release checklist",
+    );
+    assert!(
+        !prefix_only_summary.to_ascii_lowercase().contains("system")
+            && !prefix_only_summary.to_ascii_lowercase().contains("mic"),
+        "summarizer must strip standalone Mic:/System: prefixes, got: {prefix_only_summary}"
     );
     assert!(!contains_raw_audio_files(temp.path()));
 }
