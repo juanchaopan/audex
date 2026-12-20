@@ -11,7 +11,7 @@ stateDiagram-v2
     Idle --> Monitoring: Master On or Auto-VAD ready (Auto-listen)
     Idle --> Listening: Master On (Always-on)
     Idle --> Error: Required model missing, VAD download failed, or audio init failed
-    Monitoring --> Transcribing: CPU Silero VAD speech onset (<= 300 ms)
+    Monitoring --> Transcribing: CPU Silero VAD 4-frame onset (128 ms <= 300 ms)
     Listening --> Transcribing: Speech detected / active stream
     Transcribing --> Monitoring: Silence >= session_silence_timeout_secs (Auto-listen)
     Transcribing --> Listening: Silence >= session_silence_timeout_secs (Always-on)
@@ -46,23 +46,32 @@ stateDiagram-v2
   - Manual pause clears only when the user explicitly clicks `Start Listening` in the tray menu or restarts Audex.
   - Stopping active listening due to missing required models (deleting the active ASR model, rebuilding the model cache, or switching to a mode/model whose files are missing) does **not** set manual pause; it releases capture/worker and arms waiting-for-models so listening resumes automatically once required models are ready again.
 
-### Pre-Speech Buffering, Speaker-to-Mic AEC3 Echo Suppression & Idle VRAM Release
+### Pre-Speech Buffering, Mic Noise Preprocessing, Speaker-to-Mic AEC3 & Idle VRAM Release
 
 - **Speaker-to-microphone acoustic echo / bleed suppression (WebRTC AEC3 in `audex-audio`)**:
   - `audex-audio` aligns 16 kHz mono `System` playback loopback frames (render reference) with `Mic` capture frames (near-end input) inside a pure-Rust WebRTC AEC3 processor (`aec3`, fixed `10 ms` / `160`-sample frames with high-pass filter, automatic delay estimation, linear adaptive filter, and built-in non-linear residual echo suppressor) before re-chunking into `512`-sample `DualAudioFrame`s for Silero VAD and `--inference-worker`.
   - When `System` playback has been continuously silent (`< -60 dBFS`) for more than `1.0 s`, or when no `System` loopback device is active, AEC3 bypasses `Mic` frames straight through for negligible idle CPU (`<= 2%` idle CPU, `0 MB` idle VRAM).
   - When `System` audio plays through speakers and leaks acoustically into the microphone, AEC3 cancels the echo from the `Mic` channel so playback speech is transcribed once on the `System` channel without triggering duplicate `Mic` utterances, while naturally preserving genuine local speech during double-talk without hard-gating the microphone.
-  - Live `Mic` RMS telemetry reflects post-AEC microphone energy.
   - On any `Mic` or `System` device hot-plug switch, reconnection, or OS wake event, `audex-audio` resets AEC3's adaptive filter state so stale acoustic delay or room impulse estimates never carry over to a different microphone/speaker pair.
   - WASAPI microphone capture remains strictly in shared mode (`AUDCLNT_SHAREMODE_SHARED`), preserving full coexistence with other Windows voice applications (`#16`).
-- **Pre-speech ring buffer**: While in `Monitoring`, the parent retains the latest `1.5 s` of 16 kHz PCM in RAM (zero disk writes) for both `Mic` (post-AEC) and `System`. Upon Silero VAD speech onset (`prob >= 0.5`), the parent spawns `audex.exe --inference-worker` and replays the buffered `1.5 s` audio first so opening words during worker cold start are never lost.
+- **Always-on automatic microphone noise preprocessing (`MicNoiseFilter` in `audex-audio`)**:
+  - Every `Mic` `512`-sample `16 kHz` frame exiting `DualAecProcessor` (both when AEC3 is active and when AEC3 is idle-bypassed) passes unconditionally through a lightweight pure-Rust `MicNoiseFilter` ahead of Silero VAD and `--inference-worker` IPC:
+    1. A `~85 Hz` 2nd-order Butterworth high-pass filter removing DC offset, 50/60 Hz mains hum, desk vibration, and sub-speech fan rumble.
+    2. A `rustfft` Hann-windowed overlap-add (`512`-point FFT, `256`-sample hop) stationary spectral noise floor suppressor that tracks minimum/stationary per-bin power and applies bounded Wiener attenuation to steady broadband fan/ambient noise while preserving human speech harmonics and transients without distortion.
+  - `System` loopback frames bypass `MicNoiseFilter` untouched.
+  - Live `Mic` RMS telemetry reflects post-AEC, post-`MicNoiseFilter` energy; `MicNoiseFilter` resets cleanly on microphone device switch, recovery, or OS wake and fails open on any non-finite input sample.
+- **Multi-frame Silero VAD onset confirmation & pre-speech ring buffer**:
+  - While in `Monitoring` (or `Listening`), the parent retains the latest `1.5 s` of `16 kHz` PCM in RAM (zero disk writes) for both `Mic` (post-AEC and post-`MicNoiseFilter`) and `System`, storing each frame's `VadFrameDecision { probability, is_speech }` alongside the samples.
+  - Speech onset is tracked independently per channel (`Mic` and `System`) with hysteresis:
+    - **Onset confirmation**: a channel must produce at least `4` consecutive `32 ms` frames (`128 ms`, well within the `<= 300 ms` VAD onset latency metric) with `vad_probability >= 0.55` before the parent transitions `Monitoring` / `Listening` -> `Transcribing`, spawns `audex.exe --inference-worker`, and replays the `1.5 s` pre-speech buffer (preserving each frame's `VadFrameDecision`). Brief transient chimes, clicks, or isolated single-frame spikes (`< 4` consecutive frames) reset the onset counter without waking the worker.
+    - **Active session sustain**: while `Transcribing`, a channel stays active on frames with `vad_probability >= 0.35` (refreshes `last_speech_ms` only when confirmed speech is active or sustained, not on isolated sub-onset noise frames).
 - **Session end**: When continuous silence across both sources reaches `session_silence_timeout_secs` (default `30 s`), the session closes cleanly and the floating subtitle overlay auto-hides. A clickable `Transcript Saved` tray notification fires **only** when at least one valid finalized utterance was written during the session; if all segments were filtered out as non-speech or hallucinations, no `.txt` file is created and no `Transcript Saved` notification is emitted.
 - **Worker idle VRAM release**: In `Auto-listen` mode, if no new speech arrives within `worker_idle_timeout_secs` (default `60 s`) after the last speech activity, the parent sends `Shutdown` to `--inference-worker` and waits for process exit, releasing GPU VRAM to `0 MB`. In `Always-on` mode, the worker stays running until listening is turned off.
 
 ## 2. Crash-Safe Per-Sentence Transcript Saving
 
 - When an active session emits its **first finalized utterance**, `audex-core` generates `<summary>` immediately using the pure-Rust extractive keyphrase summarizer, resolves collisions (`" (2)"`, `" (3)"`), creates `YYYYMMDDHHMM <summary>.txt` directly (no intermediate filename), writes the metadata header and first `[HH:MM] Speaker: text` line, and flushes to disk.
-- If a session receives zero valid finalized utterances (for example, brief noise or filtered Whisper non-speech hallucinations), no transcript file is created and no `Transcript Saved` notification is posted.
+- If a session receives zero valid finalized utterances (for example, brief noise or filtered non-speech/repetitive hallucinations), no transcript file is created and no `Transcript Saved` notification is posted.
 - Every subsequent finalized utterance is appended and flushed (`sync_data`) immediately at sentence granularity so a system crash or power loss during a continuous meeting loses at most the unfinished partial phrase.
 - Turning listening off or exiting Audex sends `FlushSession`, persists any final utterance, and exits the worker cleanly.
 
@@ -75,7 +84,7 @@ stateDiagram-v2
 - Scores unigrams and bigrams by positional boost, term frequency, and token length; selects top non-overlapping keyphrases up to `48` characters.
 - Sanitizes through `sanitize_filename_segment` (forbidding path separators, control chars, `<>:"/\|?*`, `..`, trailing dots/spaces, and Windows reserved device names) with `"Transcript"` fallback when no meaningful tokens remain.
 
-## 4. Per-Profile EP Routing, Whisper Multilingual & Hallucination Suppression, Worker Speech Gating, Zipformer Casing & Dual-Channel Neutral Multi-Speaker Rules
+## 4. Per-Profile EP Routing, Whisper Multilingual, VAD-Gated Segmentation, Model-Agnostic Hallucination Suppression, Zipformer Casing & Dual-Channel Neutral Multi-Speaker Rules
 
 - **Execution provider routing & cached 5-step CUDA pre-flight**:
   - Silero VAD v6.3: always CPU (`intra_threads = 1`, `inter_threads = 1`, spinning disabled).
@@ -97,20 +106,27 @@ stateDiagram-v2
   - For each Whisper transcription, step 0 feeds `[<|startoftranscript|>]` to obtain first-step logits over the vocabulary:
     - Computes the softmax probability of `<|nospeech|>`. If `nospeech_prob >= 0.60`, decoding aborts immediately and returns empty text (zero hallucination emitted).
     - Otherwise selects the highest-scoring language token across Whisper's 99 supported language tokens (`<|en|>`..`<|su|>`, all language tokens between `<|startoftranscript|> + 1` and `<|translate|>`/`<|transcribe|>`) and continues decoding with `[<detected_lang>, <|transcribe|>, <|notimestamps|>]` (preserving the step-0 KV cache) so English, Mandarin, Japanese, and all other supported languages transcribe natively without forcing English.
-- **Whisper non-speech hallucination text filtering**:
-  - After Whisper token decoding, if the entire trimmed output consists solely of standalone non-speech hallucination artifacts—bracketed or parenthesized tags such as `[MUSIC]`, `[Music]`, `(gentle music)`, `[BLANK_AUDIO]`, `[APPLAUSE]`, `(applause)`, `(laughter)`, `[SILENCE]`, `(upbeat music)`, or musical note characters (`♪`, `♫`) and whitespace/punctuation (including multiple adjacent tags like `[Music] [Applause]`)—the utterance is suppressed (dropped as empty) so it emits neither live subtitles nor saved transcript lines.
-  - Real spoken utterances (even if they contain normal punctuation) pass through intact.
-- **Worker-side hysteresis speech gating (`audex-inference`)**:
-  - Each audio channel (`Mic` and `System` independently) applies a hysteresis RMS gate before opening or extending an utterance in the worker:
-    - **Onset**: requires `RMS >= 0.008` (`~-42 dBFS`) for at least `3` consecutive `32 ms` chunks (`>= 1,536` samples, `~96 ms`) before marking the channel as having active speech (buffering those candidate onset chunks so opening phonemes are preserved when confirmed, and discarding them if RMS drops before 3 frames).
-    - **Sustain**: once active speech is open on a channel, chunks with `RMS >= 0.004` (`~-48 dBFS`) sustain speech and reset `trailing_silence_samples`, preventing clipping of quiet trailing syllables while rejecting `-54 dBFS` (`0.002`) ambient noise floors and isolated clicks/pops.
+- **Worker-side VAD-gated utterance segmentation (`audex-inference`)**:
+  - Each audio channel (`Mic` and `System` independently) segments utterances using the per-frame `vad_probability` and `vad_speech` forwarded over IPC rather than relying solely on a raw fixed RMS threshold:
+    - **Pre-roll**: while idle on a channel, retains a rolling `3`-frame (`96 ms`) pre-roll buffer so opening consonants and syllables immediately preceding VAD onset are preserved when speech confirms.
+    - **Onset**: requires at least `4` consecutive speech chunks (`128 ms`, `vad_probability >= 0.55` and finite non-zero energy `RMS >= 0.002`) before opening an active utterance (prepending the `96 ms` pre-roll + onset chunks). Non-speech frames or brief transients (`< 4` frames) clear the onset accumulator without opening an utterance.
+    - **Sustain & hangover**: once active on a channel, frames with `vad_probability >= 0.35` (or `vad_speech == true`) sustain speech and reset `trailing_silence_samples = 0`; non-speech frames increment `trailing_silence_samples` until `ENDPOINT_SILENCE_SAMPLES` (`640 ms`) or `MAX_UTTERANCE_SAMPLES` (`15 s`) triggers finalization, preventing quiet trailing syllables from being clipped while ensuring continuous stationary fan noise never opens or sustains an utterance.
+- **Model-agnostic degenerate hallucination & non-speech suppression (all ASR profiles)**:
+  - Zero hardcoded per-model phrase blacklists are used; every guard applies generically across all ASR profiles (`Zipformer`, `Moonshine`, `SenseVoice`, `Whisper int8`, `Whisper FP32`, `Parakeet`):
+    - **Autoregressive decoder repetition early-stop (`Whisper`, `Moonshine`)**: during greedy token decoding, detects repeating single tokens (`>= 6` consecutive identical non-special tokens) or repeating token n-grams (`2..=8` tokens repeated `>= 4` consecutive times) and aborts decoding immediately as degenerate rather than running to the max token budget.
+    - **SenseVoice non-speech event tags**: inspects SenseVoice CTC special tokens before stripping them; when non-speech event tags (`<|nospeech|>`, `<|BGM|>`, `<|Applause|>`, `<|Laughter|>`, `<|Crying|>`, `<|Sneeze|>`, `<|Cough|>`) accompany no genuine speech tokens (or `<|nospeech|>` is emitted), suppresses the output as empty.
+    - **Shared pure-Rust text-level suppression (`audex-core`, applied in both worker and coordinator)**: suppresses any hypothesis/utterance that:
+      - is empty or consists solely of whitespace, punctuation, musical notes (`♪`, `♫`, `♬`, `♩`), or standalone balanced bracketed/parenthesized non-speech tags (`[MUSIC]`, `(gentle music)`, `[BLANK_AUDIO]`, `(applause)`, `【音乐】`, `（笑声）`, etc.); or
+      - is dominated by a degenerate repetition loop: `>= 4` consecutive identical words (case- and punctuation-normalized), `>= 6` consecutive identical CJK characters, `>= 3` consecutive repetitions of a `2..=8`-word phrase or `2..=12`-character CJK span covering `>= 60%` of the utterance, or extreme token-diversity collapse on long utterances (`>= 12` tokens with unique ratio `<= 0.25`).
+    - Normal short or emphatic human speech (for example `"yes"`, `"ok"`, `"no, no"`, `"wait, wait, what did you say?"`, `"好，好"`, `"谢谢"`, `"哈哈"`) passes through intact.
+    - When a finalized utterance is suppressed after a partial was shown on that channel, the worker emits an empty `Final` so the coordinator clears the stale live partial without writing to disk or posting `Transcript Saved`.
 - **Zipformer English sentence-casing normalization**:
   - Applies exclusively to the streaming Zipformer profiles (`streaming-bilingual-zh-en` and `streaming-en`), whose BPE vocabularies emit all-uppercase English tokens.
   - Normalizes all-uppercase English text into natural sentence case: capitalizes the first alphabetic character at utterance start and after sentence-ending punctuation (`.`, `!`, `?`, `。`, `！`, `？`), capitalizes standalone pronoun `I` and contractions (`I'm`, `I'll`, `I've`, `I'd`), and lowercases ordinary all-caps English words while leaving CJK characters, digits, and punctuation intact.
   - Runs at the Zipformer decode output boundary so both live floating subtitles (`Partial`) and saved `.txt` transcripts (`Final`) show identical normalized casing.
   - Naturally cased models (`SenseVoice`, `Moonshine`, `Whisper`, `Parakeet`) bypass this normalization and pass through unchanged.
 - **Dual-channel neutral speaker attribution, diarization & overlap handling**:
-  - `Mic` (microphone, post-AEC3) and `System` (system playback loopback) are always separated at the WASAPI capture level; Audex never hardcodes `"Me"` for microphone audio.
+  - `Mic` (microphone, post-AEC3 and post-`MicNoiseFilter`) and `System` (system playback loopback) are always separated at the WASAPI capture level; Audex never hardcodes `"Me"` for microphone audio.
   - When `enable_remote_diarization` is off or `remote-diarization-pack` is not installed, `Mic` utterances carry `SpeakerLabel::Mic` (`Mic`) and `System` utterances carry `SpeakerLabel::System` (`System`).
   - When `enable_remote_diarization` is on and `remote-diarization-pack` is installed, utterances on **both** `Mic` and `System` channels run through CPU `pyannote-segmentation-3-0` + `3dspeaker_eres2net_base` and share a session-local cosine-similarity speaker clusterer assigning unified neutral labels (`Speaker 1`, `Speaker 2`, …). If an embedding cannot be extracted (e.g., ultra-short audio), the utterance falls back to its channel label (`Mic` or `System`) without polluting centroids.
   - When `enable_overlap_separation` is on, `overlap-convtasnet` is installed, and `pyannote` detects a 2-speaker overlap window on a channel, that window is separated into two streams via `Conv-TasNet` (4 s chunks), clustered into neutral speaker labels, and transcribed independently tagged with `[Overlap]`.
@@ -183,8 +199,8 @@ stateDiagram-v2
 | Missing active ASR model (or missing `Silero VAD v6.3` when not auto-downloading) on startup or `Start Listening` | Tray switches to `Error`; `Models Required` notification explicitly names every missing required model and directs the user to `Settings -> Models` (Download / Retry / Import Offline) | No ASR/add-on auto-downloads; no WASAPI handles opened; no transcript lost |
 | Automatic `Silero VAD v6.3` download fails (offline, proxy, TLS, HTTP, SHA-256 mismatch) | Compact `Auto-Listen VAD` row shows concise English error with `Retry` enabled; tray switches to `Error` (in `Auto-listen`, unless manually paused) and posts a tray notification with the error reason | Partial `.part` file deleted immediately; TLS verification never bypassed; `Import Offline Folder…` can still install VAD offline |
 | Audio hardware unavailable or Silero VAD load fails on startup or when enabling listening | Tray switches to `Error`; tray notification names the audio/VAD failure | Zero WASAPI handles opened; no retry loop on unrelated model downloads; no transcript lost |
-| Audio device unplugged or Windows sleep/wake | Tray notification using neutral `Mic` / `System` names; Settings meter shows reconnecting status | Surviving audio stream keeps transcribing (AEC3 bypasses cleanly when `System` is unavailable and resets filter state on device recovery); `IMMNotificationClient` / `WM_POWERBROADCAST` rebinds automatically; active transcript preserved |
-| Unexpected AEC3 frame processing error in `audex-audio` | Warning logged locally; no modal or crash | Raw `Mic` frame passes through cleanly so transcription never stalls or drops audio |
+| Audio device unplugged or Windows sleep/wake | Tray notification using neutral `Mic` / `System` names; Settings meter shows reconnecting status | Surviving audio stream keeps transcribing (AEC3 bypasses cleanly when `System` is unavailable and both AEC3 and `MicNoiseFilter` reset state on device recovery); `IMMNotificationClient` / `WM_POWERBROADCAST` rebinds automatically; active transcript preserved |
+| Unexpected AEC3 or `MicNoiseFilter` frame processing error / non-finite audio samples in `audex-audio` | Warning logged locally; no modal or crash | Non-finite samples are sanitized to `0.0` and `Mic` frames fail open so transcription never stalls or drops audio |
 | User-initiated model download network drop, TLS/certificate or proxy error, HTTP error, SHA-256 mismatch, or Cancel | Clear, actionable English diagnostic in Available Models Catalog with `Retry` (never exposing proxy credentials); notification on failure | Partial `.part` file deleted immediately; TLS verification is never bypassed; previously installed models untouched |
 | `Set Active` fails because profile is no longer installed on disk or `config.toml` cannot be written | Concise English error notification; Installed and Available lists refresh install statuses | Previous valid `config.toml` and active model remain unchanged |
 | Worker crash / DirectML or CUDA GPU error (or explicit `CUDA` pre-flight failure) | Concise, untruncated English tray notification (`<= 180` chars, never exposing raw C++ `provider_bridge_ort` paths) naming the missing DLL/reason and the active fallback mode (`DirectML Encoder + CPU Decoder` or `CPU`), deduplicated per `(active_model_profile, execution_provider)` across `Auto-listen` idle respawns | Finalized utterances already flushed on disk; parent stays alive and continues on Hybrid DirectML+CPU (when available) or CPU fallback |
@@ -203,4 +219,4 @@ stateDiagram-v2
 - Floating subtitle overlay fade-in / fade-out on idle auto-hide and live WASAPI audio meter smoothing are lightweight visual polish only.
 - Because Direct2D WARP offscreen component tests render deterministic static frames, screenshot baselines capture **start and end states only** (overlay visible with sample utterances vs. idle auto-hidden state; static meter levels), not intermediate animation frames.
 
-Last changed: #22 (2026-12-15)
+Last changed: #29 (2026-12-20)
