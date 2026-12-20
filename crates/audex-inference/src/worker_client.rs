@@ -19,7 +19,9 @@ use audex_core::catalog::{
     ExecutionProvider, OVERLAP_SEPARATION_PROFILE_ID, REMOTE_DIARIZATION_PROFILE_ID,
 };
 use audex_core::config::AppConfig;
-use audex_core::ports::{DualAudioFrame, InferenceBackend, PortError, UtteranceEvent};
+use audex_core::ports::{
+    DualAudioFrame, InferenceBackend, PortError, UtteranceEvent, VadFrameDecision,
+};
 use crossbeam_channel::{Receiver, RecvTimeoutError, TryRecvError};
 use tracing::{debug, info, warn};
 
@@ -882,7 +884,11 @@ impl InferenceBackend for ChildWorkerBackend {
         self.spawn_and_handshake(config, start_ep, true)
     }
 
-    fn process_frame(&mut self, frame: &DualAudioFrame) -> Result<Vec<UtteranceEvent>, PortError> {
+    fn process_frame(
+        &mut self,
+        frame: &DualAudioFrame,
+        _vad: VadFrameDecision,
+    ) -> Result<Vec<UtteranceEvent>, PortError> {
         let mut events = Vec::new();
 
         // Drain stdout responses BEFORE writing to stdin so pipe buffers never deadlock
@@ -1403,13 +1409,14 @@ mod tests {
         backend.ensure_started(&config).expect("worker reused");
         assert_eq!(spawns.load(Ordering::SeqCst), 1);
 
+        let speech_vad = VadFrameDecision::new(0.90, true);
         let mut collected = backend
-            .process_frame(&test_frame(AudioSource::System, 120))
+            .process_frame(&test_frame(AudioSource::System, 120), speech_vad)
             .expect("process_frame 1");
         thread::sleep(Duration::from_millis(20));
         collected.extend(
             backend
-                .process_frame(&test_frame(AudioSource::Mic, 240))
+                .process_frame(&test_frame(AudioSource::Mic, 240), speech_vad)
                 .expect("process_frame 2"),
         );
         assert!(
@@ -1446,7 +1453,10 @@ mod tests {
             .ensure_started(&AppConfig::default())
             .expect("start");
         let _ = slow_backend
-            .process_frame(&test_frame(AudioSource::Mic, 100))
+            .process_frame(
+                &test_frame(AudioSource::Mic, 100),
+                VadFrameDecision::new(0.90, true),
+            )
             .expect("frame");
         let flushed = slow_backend
             .flush_session()
@@ -1601,12 +1611,13 @@ mod tests {
         backend.ensure_started(&config).expect("initial start");
         assert_eq!(spawns.load(Ordering::SeqCst), 1);
 
+        let speech_vad = VadFrameDecision::new(0.90, true);
         let _ = backend
-            .process_frame(&test_frame(AudioSource::Mic, 10))
+            .process_frame(&test_frame(AudioSource::Mic, 10), speech_vad)
             .expect("frame 1");
         thread::sleep(Duration::from_millis(25));
         let _ = backend
-            .process_frame(&test_frame(AudioSource::Mic, 20))
+            .process_frame(&test_frame(AudioSource::Mic, 20), speech_vad)
             .expect("recovery frame 2");
 
         assert_eq!(spawns.load(Ordering::SeqCst), 2);

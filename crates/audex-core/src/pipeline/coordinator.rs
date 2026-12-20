@@ -10,6 +10,7 @@ use thiserror::Error;
 
 use crate::catalog::{ExecutionProvider, find_profile, format_missing_models_reason};
 use crate::config::{AppConfig, ConfigError};
+use crate::pipeline::hallucination::is_non_speech_or_degenerate_repetition;
 use crate::pipeline::ring_buffer::PreSpeechRingBuffer;
 use crate::pipeline::state_machine::{
     ListeningState, ListeningStateMachine, MISSING_MODELS_ERROR_REASON, PipelineActions,
@@ -17,13 +18,23 @@ use crate::pipeline::state_machine::{
 use crate::ports::{
     AudioDeviceEvent, AudioSource, DualAudioFrame, InferenceBackend, MAX_SUBTITLE_LINES,
     NotificationAction, NotificationLevel, OverlayPresenter, PortError, SubtitleLine,
-    SubtitleSnapshot, TrayNotification, TrayNotifier, TrayState, UtteranceEvent,
+    SubtitleSnapshot, TrayNotification, TrayNotifier, TrayState, UtteranceEvent, VadFrameDecision,
     VoiceActivityDetector,
 };
 use crate::storage::{StorageError, TranscriptMetadata, TranscriptSessionWriter, WriteOutcome};
 
-/// Speech probability threshold matching `.docs/design/rules.md` (`prob >= 0.5`).
-pub const VAD_SPEECH_THRESHOLD: f32 = 0.5;
+/// Per-frame Silero VAD probability threshold required to accumulate speech onset (`>= 0.55`).
+pub const VAD_ONSET_PROB_THRESHOLD: f32 = 0.55;
+
+/// Per-frame Silero VAD probability threshold required to sustain an active channel (`>= 0.35`).
+pub const VAD_SUSTAIN_PROB_THRESHOLD: f32 = 0.35;
+
+/// Consecutive `32 ms` frames at or above [`VAD_ONSET_PROB_THRESHOLD`] required on a single
+/// channel before confirming speech onset (`4 * 32 ms = 128 ms <= 300 ms`).
+pub const VAD_ONSET_CONSECUTIVE_FRAMES: usize = 4;
+
+/// Speech probability threshold alias matching [`VAD_ONSET_PROB_THRESHOLD`].
+pub const VAD_SPEECH_THRESHOLD: f32 = VAD_ONSET_PROB_THRESHOLD;
 
 /// Subdirectory under `%APPDATA%\Audex\` used when the user's primary output directory is unwritable.
 pub const FALLBACK_TRANSCRIPTS_SUBDIR: &str = "unsaved-transcripts";
@@ -603,6 +614,42 @@ fn normalize_reveal_transcript_path(path: &Path) -> PathBuf {
 
 type WallClock = Box<dyn Fn() -> ZonedDateTime + Send>;
 
+#[derive(Debug, Default, Clone, Copy)]
+struct ChannelVadHysteresis {
+    speech_active: bool,
+    consecutive_onset_frames: usize,
+}
+
+impl ChannelVadHysteresis {
+    fn update(&mut self, probability: f32) -> bool {
+        if self.speech_active {
+            if probability >= VAD_SUSTAIN_PROB_THRESHOLD {
+                true
+            } else {
+                self.speech_active = false;
+                self.consecutive_onset_frames = 0;
+                false
+            }
+        } else if probability >= VAD_ONSET_PROB_THRESHOLD {
+            self.consecutive_onset_frames = self.consecutive_onset_frames.saturating_add(1);
+            if self.consecutive_onset_frames >= VAD_ONSET_CONSECUTIVE_FRAMES {
+                self.speech_active = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            self.consecutive_onset_frames = 0;
+            false
+        }
+    }
+
+    const fn reset(&mut self) {
+        self.speech_active = false;
+        self.consecutive_onset_frames = 0;
+    }
+}
+
 /// Coordinates the end-to-end Audex domain pipeline across decoupled port traits.
 pub struct SessionCoordinator<V, I, O, T> {
     config: AppConfig,
@@ -610,6 +657,8 @@ pub struct SessionCoordinator<V, I, O, T> {
     primary_output_dir: PathBuf,
     state_machine: ListeningStateMachine,
     ring_buffer: PreSpeechRingBuffer,
+    mic_vad_state: ChannelVadHysteresis,
+    system_vad_state: ChannelVadHysteresis,
     vad: V,
     inference: I,
     overlay: O,
@@ -647,6 +696,8 @@ where
             primary_output_dir,
             state_machine,
             ring_buffer: PreSpeechRingBuffer::new(),
+            mic_vad_state: ChannelVadHysteresis::default(),
+            system_vad_state: ChannelVadHysteresis::default(),
             vad,
             inference,
             overlay,
@@ -746,6 +797,7 @@ where
 
         if !was_active {
             self.vad.reset();
+            self.reset_vad_hysteresis();
             self.ring_buffer.clear();
         }
 
@@ -774,15 +826,15 @@ where
             return Ok(());
         }
 
-        let prob = self
+        let raw_prob = self
             .vad
             .speech_probability_for(frame.source, &frame.samples)?;
-        let is_speech = prob >= VAD_SPEECH_THRESHOLD;
+        let vad_decision = self.evaluate_channel_vad(frame.source, raw_prob);
 
         match self.state_machine.state() {
             ListeningState::Monitoring | ListeningState::Listening => {
-                if !is_speech {
-                    self.ring_buffer.push(frame);
+                if !vad_decision.is_speech {
+                    self.ring_buffer.push(frame, vad_decision);
                     return Ok(());
                 }
 
@@ -799,17 +851,17 @@ where
                 if actions.replay_pre_speech {
                     let buffered = self.ring_buffer.drain_ordered();
                     for pre_frame in &buffered {
-                        self.process_inference_frame(pre_frame)?;
+                        self.process_inference_frame(&pre_frame.frame, pre_frame.vad)?;
                     }
                 }
-                self.process_inference_frame(&frame)?;
+                self.process_inference_frame(&frame, vad_decision)?;
                 Ok(())
             }
             ListeningState::Transcribing => {
-                if is_speech {
+                if vad_decision.is_speech {
                     let _ = self.state_machine.on_speech_detected(frame.timestamp_ms);
                 }
-                self.process_inference_frame(&frame)?;
+                self.process_inference_frame(&frame, vad_decision)?;
                 Ok(())
             }
             ListeningState::Idle | ListeningState::Error { .. } => Ok(()),
@@ -851,6 +903,7 @@ where
         if reset_capture_state {
             self.ring_buffer.clear();
             self.vad.reset();
+            self.reset_vad_hysteresis();
             self.clear_subtitle_lines();
         }
 
@@ -910,6 +963,7 @@ where
         let mut tray_updated = false;
         let mut worker_just_started = false;
         if listening_mode_changed {
+            self.reset_vad_hysteresis();
             let actions = self.state_machine.set_mode(self.config.listening_mode);
             if actions.start_worker {
                 self.ensure_worker_started_with_fallback()?;
@@ -1047,6 +1101,7 @@ where
         }
         self.ring_buffer.clear();
         self.vad.reset();
+        self.reset_vad_hysteresis();
         self.clear_subtitle_lines();
         if actions.hide_overlay {
             record_first_error(&mut first_err, self.present_hidden_overlay());
@@ -1100,6 +1155,7 @@ where
         let actions = self.state_machine.on_recovered(self.config.listening_mode);
         if actions.state_changed {
             self.vad.reset();
+            self.reset_vad_hysteresis();
             self.ring_buffer.clear();
         }
         if actions.start_worker {
@@ -1158,12 +1214,34 @@ where
         }
     }
 
-    fn process_inference_frame(&mut self, frame: &DualAudioFrame) -> Result<(), PipelineError> {
-        match self.inference.process_frame(frame) {
+    const fn reset_vad_hysteresis(&mut self) {
+        self.mic_vad_state.reset();
+        self.system_vad_state.reset();
+    }
+
+    fn evaluate_channel_vad(&mut self, source: AudioSource, raw_prob: f32) -> VadFrameDecision {
+        let sanitized_prob = if raw_prob.is_finite() {
+            raw_prob.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let is_speech = match source {
+            AudioSource::Mic => self.mic_vad_state.update(sanitized_prob),
+            AudioSource::System => self.system_vad_state.update(sanitized_prob),
+        };
+        VadFrameDecision::new(sanitized_prob, is_speech)
+    }
+
+    fn process_inference_frame(
+        &mut self,
+        frame: &DualAudioFrame,
+        vad: VadFrameDecision,
+    ) -> Result<(), PipelineError> {
+        match self.inference.process_frame(frame, vad) {
             Ok(events) => self.handle_utterances(events, true),
             Err(primary_err) => {
                 self.handle_worker_failure(primary_err, true)?;
-                match self.inference.process_frame(frame) {
+                match self.inference.process_frame(frame, vad) {
                     Ok(retry_events) => self.handle_utterances(retry_events, true),
                     Err(retry_err) => self.enter_fatal_error(retry_err),
                 }
@@ -1216,6 +1294,7 @@ where
             let _ = self.inference.shutdown_worker();
         }
         self.ring_buffer.clear();
+        self.reset_vad_hysteresis();
         self.clear_subtitle_lines();
         if actions.hide_overlay {
             let _ = self.present_hidden_overlay();
@@ -1238,7 +1317,7 @@ where
 
         for event in events {
             let trimmed = event.text.trim();
-            if trimmed.is_empty() {
+            if trimmed.is_empty() || is_non_speech_or_degenerate_repetition(trimmed) {
                 if event.is_final && self.clear_partial_for_source(event.source) {
                     any_visible_change = true;
                 }
@@ -1341,6 +1420,7 @@ where
     fn close_active_session(&mut self) -> Result<(), PipelineError> {
         self.session_started_at = None;
         self.fallback_notified_for_session = false;
+        self.reset_vad_hysteresis();
 
         let Some(writer) = self.session_writer.take() else {
             return Ok(());
@@ -1394,6 +1474,29 @@ mod tests {
         }
     }
 
+    /// Feeds [`VAD_ONSET_CONSECUTIVE_FRAMES`] consecutive 32 ms speech frames ending at
+    /// `confirm_timestamp_ms` so per-channel 4-frame VAD onset confirmation triggers cleanly.
+    fn feed_onset_frames<V, I, O, T>(
+        coord: &mut SessionCoordinator<V, I, O, T>,
+        source: AudioSource,
+        confirm_timestamp_ms: u64,
+        level: f32,
+    ) -> Result<(), PipelineError>
+    where
+        V: VoiceActivityDetector,
+        I: InferenceBackend,
+        O: OverlayPresenter,
+        T: TrayNotifier,
+    {
+        let frames = VAD_ONSET_CONSECUTIVE_FRAMES as u64;
+        for idx in 0..frames {
+            let offset = (frames - 1 - idx) * 32;
+            let ts = confirm_timestamp_ms.saturating_sub(offset);
+            coord.on_audio_frame(audio_frame(source, ts, level))?;
+        }
+        Ok(())
+    }
+
     fn utterance(
         source: AudioSource,
         speaker: SpeakerLabel,
@@ -1424,7 +1527,7 @@ mod tests {
         inference: MockInferenceBackend,
         overlay: MockOverlayPresenter,
         tray: MockTrayNotifier,
-        processed_timestamps: Arc<Mutex<Vec<(AudioSource, u64)>>>,
+        processed_frames: Arc<Mutex<Vec<(AudioSource, u64, VadFrameDecision)>>>,
         snapshots: Arc<Mutex<Vec<SubtitleSnapshot>>>,
         tray_states: Arc<Mutex<Vec<(TrayState, String)>>>,
         tray_notes: Arc<Mutex<Vec<TrayNotification>>>,
@@ -1482,12 +1585,12 @@ mod tests {
             .in_sequence(&mut vad_seq)
             .returning(|_, _| Ok(0.12));
         vad.expect_speech_probability_for()
-            .times(3)
+            .times(6)
             .in_sequence(&mut vad_seq)
             .returning(|_, _| Ok(0.88));
 
-        let processed_timestamps = Arc::new(Mutex::new(Vec::new()));
-        let ts_log = Arc::clone(&processed_timestamps);
+        let processed_frames = Arc::new(Mutex::new(Vec::new()));
+        let frame_log = Arc::clone(&processed_frames);
         let mut inference = MockInferenceBackend::new();
         let mut inf_seq = Sequence::new();
         inference
@@ -1497,13 +1600,14 @@ mod tests {
             .returning(|_| Ok(()));
         inference
             .expect_process_frame()
-            .times(5)
+            .times(8)
             .in_sequence(&mut inf_seq)
-            .returning(move |frame| {
-                ts_log
-                    .lock()
-                    .expect("lock ts_log")
-                    .push((frame.source, frame.timestamp_ms));
+            .returning(move |frame, vad| {
+                frame_log.lock().expect("lock frame_log").push((
+                    frame.source,
+                    frame.timestamp_ms,
+                    vad,
+                ));
                 Ok(auto_listen_frame_events(frame.timestamp_ms))
             });
         inference
@@ -1556,7 +1660,7 @@ mod tests {
             inference,
             overlay,
             tray,
-            processed_timestamps,
+            processed_frames,
             snapshots,
             tray_states,
             tray_notes,
@@ -1617,10 +1721,9 @@ mod tests {
         assert!(coord.current_transcript_path().is_none());
         assert!(!output_dir.exists());
 
-        // Speech onset triggers worker start, replays [100, 200] before 1_000, writes file.
-        coord
-            .on_audio_frame(audio_frame(AudioSource::Mic, 1_000, 0.5))
-            .expect("onset frame");
+        // 4-frame speech onset triggers worker start, replays buffered frames with their real
+        // VadFrameDecisions ahead of 1_000, and creates the direct transcript file.
+        feed_onset_frames(&mut coord, AudioSource::Mic, 1_000, 0.5).expect("onset frames");
         assert_eq!(coord.state(), &ListeningState::Transcribing);
 
         let transcript_path = coord
@@ -1645,13 +1748,20 @@ mod tests {
             .expect("partial frame");
 
         assert_eq!(
-            *fixture.processed_timestamps.lock().expect("read ts_log"),
+            *fixture.processed_frames.lock().expect("read frame_log"),
             vec![
-                (AudioSource::Mic, 100),
-                (AudioSource::System, 200),
-                (AudioSource::Mic, 1_000),
-                (AudioSource::System, 1_200),
-                (AudioSource::Mic, 1_400),
+                (AudioSource::Mic, 100, VadFrameDecision::new(0.12, false)),
+                (AudioSource::System, 200, VadFrameDecision::new(0.12, false)),
+                (AudioSource::Mic, 904, VadFrameDecision::new(0.88, false)),
+                (AudioSource::Mic, 936, VadFrameDecision::new(0.88, false)),
+                (AudioSource::Mic, 968, VadFrameDecision::new(0.88, false)),
+                (AudioSource::Mic, 1_000, VadFrameDecision::new(0.88, true)),
+                (
+                    AudioSource::System,
+                    1_200,
+                    VadFrameDecision::new(0.88, false)
+                ),
+                (AudioSource::Mic, 1_400, VadFrameDecision::new(0.88, true)),
             ]
         );
 
@@ -1786,17 +1896,21 @@ mod tests {
             });
         inference
             .expect_process_frame()
-            .times(1)
+            .times(4)
             .in_sequence(&mut seq)
-            .returning(|_| {
-                Ok(vec![utterance(
-                    AudioSource::Mic,
-                    SpeakerLabel::Mic,
-                    "First utterance before model switch.",
-                    true,
-                    false,
-                    1_000,
-                )])
+            .returning(|frame, _| {
+                if frame.timestamp_ms == 1_000 {
+                    Ok(vec![utterance(
+                        AudioSource::Mic,
+                        SpeakerLabel::Mic,
+                        "First utterance before model switch.",
+                        true,
+                        false,
+                        1_000,
+                    )])
+                } else {
+                    Ok(Vec::new())
+                }
             });
         inference
             .expect_is_worker_running()
@@ -1834,7 +1948,7 @@ mod tests {
             .expect_process_frame()
             .times(1)
             .in_sequence(&mut seq)
-            .returning(|_| {
+            .returning(|_, _| {
                 Ok(vec![utterance(
                     AudioSource::System,
                     SpeakerLabel::System,
@@ -1855,7 +1969,7 @@ mod tests {
             ..AppConfig::default()
         };
 
-        let vad = always_speech_vad(2);
+        let vad = always_speech_vad(5);
 
         let mut overlay = MockOverlayPresenter::new();
         overlay.expect_present().times(4).returning(|_| Ok(()));
@@ -1874,9 +1988,7 @@ mod tests {
         .with_clock(fixed_clock(FIXED_UTC));
 
         coord.start_listening(true).expect("start");
-        coord
-            .on_audio_frame(audio_frame(AudioSource::Mic, 1_000, 0.5))
-            .expect("frame 1");
+        feed_onset_frames(&mut coord, AudioSource::Mic, 1_000, 0.5).expect("frame 1 onset");
 
         let original_path = coord
             .current_transcript_path()
@@ -1938,7 +2050,7 @@ mod tests {
             ..AppConfig::default()
         };
 
-        let vad = always_speech_vad(2);
+        let vad = always_speech_vad(5);
         let mut inference = MockInferenceBackend::new();
         let mut overlay = MockOverlayPresenter::new();
         let mut tray = MockTrayNotifier::new();
@@ -1949,16 +2061,20 @@ mod tests {
             .returning(|_| Ok(()));
         inference
             .expect_process_frame()
-            .times(2)
-            .returning(|frame| {
-                Ok(vec![utterance(
-                    AudioSource::Mic,
-                    SpeakerLabel::Mic,
-                    &format!("Sentence at {}", frame.timestamp_ms),
-                    true,
-                    false,
-                    frame.timestamp_ms,
-                )])
+            .times(5)
+            .returning(|frame, _| {
+                if frame.timestamp_ms >= 1_000 {
+                    Ok(vec![utterance(
+                        AudioSource::Mic,
+                        SpeakerLabel::Mic,
+                        &format!("Sentence at {}", frame.timestamp_ms),
+                        true,
+                        false,
+                        frame.timestamp_ms,
+                    )])
+                } else {
+                    Ok(Vec::new())
+                }
             });
         overlay.expect_present().times(2).returning(|_| Ok(()));
         tray.expect_set_state().times(2).returning(|_, _| Ok(()));
@@ -1978,9 +2094,7 @@ mod tests {
             .with_clock(fixed_clock(FIXED_UTC));
 
         coord.start_listening(true).expect("start");
-        coord
-            .on_audio_frame(audio_frame(AudioSource::Mic, 1_000, 0.5))
-            .expect("first fallback write");
+        feed_onset_frames(&mut coord, AudioSource::Mic, 1_000, 0.5).expect("first fallback write");
         coord
             .on_audio_frame(audio_frame(AudioSource::Mic, 2_000, 0.5))
             .expect("second fallback write");
@@ -2005,7 +2119,7 @@ mod tests {
             ..AppConfig::default()
         };
 
-        let vad = always_speech_vad(2);
+        let vad = always_speech_vad(5);
         let mut inference = MockInferenceBackend::new();
         let mut overlay = MockOverlayPresenter::new();
         let mut tray = MockTrayNotifier::new();
@@ -2016,8 +2130,11 @@ mod tests {
             .returning(|_| Ok(()));
         inference
             .expect_process_frame()
-            .times(2)
-            .returning(|frame| {
+            .times(5)
+            .returning(|frame, _| {
+                if frame.timestamp_ms < 1_000 {
+                    return Ok(Vec::new());
+                }
                 let speaker = if frame.source == AudioSource::Mic {
                     SpeakerLabel::Mic
                 } else {
@@ -2077,9 +2194,7 @@ mod tests {
         .with_clock(fixed_clock(FIXED_UTC));
 
         coord.start_listening(true).expect("start");
-        coord
-            .on_audio_frame(audio_frame(AudioSource::Mic, 1_000, 0.5))
-            .expect("before device loss");
+        feed_onset_frames(&mut coord, AudioSource::Mic, 1_000, 0.5).expect("before device loss");
         let active_path = coord
             .current_transcript_path()
             .expect("active session")
@@ -2128,7 +2243,7 @@ mod tests {
             ..AppConfig::default()
         };
 
-        let vad = always_speech_vad(1);
+        let vad = always_speech_vad(4);
 
         let mut inference = MockInferenceBackend::new();
         let mut seq = Sequence::new();
@@ -2155,17 +2270,21 @@ mod tests {
             });
         inference
             .expect_process_frame()
-            .times(1)
+            .times(4)
             .in_sequence(&mut seq)
-            .returning(|_| {
-                Ok(vec![utterance(
-                    AudioSource::Mic,
-                    SpeakerLabel::Mic,
-                    "Recovered cleanly on CPU.",
-                    true,
-                    false,
-                    1_000,
-                )])
+            .returning(|frame, _| {
+                if frame.timestamp_ms == 1_000 {
+                    Ok(vec![utterance(
+                        AudioSource::Mic,
+                        SpeakerLabel::Mic,
+                        "Recovered cleanly on CPU.",
+                        true,
+                        false,
+                        1_000,
+                    )])
+                } else {
+                    Ok(Vec::new())
+                }
             });
 
         let mut overlay = MockOverlayPresenter::new();
@@ -2191,9 +2310,7 @@ mod tests {
         .with_clock(fixed_clock(FIXED_UTC));
 
         coord.start_listening(true).expect("start");
-        coord
-            .on_audio_frame(audio_frame(AudioSource::Mic, 1_000, 0.5))
-            .expect("CPU fallback succeeds");
+        feed_onset_frames(&mut coord, AudioSource::Mic, 1_000, 0.5).expect("CPU fallback succeeds");
         assert_eq!(coord.state(), &ListeningState::Transcribing);
         assert!(coord.current_transcript_path().is_some());
     }
@@ -2209,7 +2326,7 @@ mod tests {
         let mut vad = MockVoiceActivityDetector::new();
         vad.expect_reset().times(2).return_const(());
         vad.expect_speech_probability_for()
-            .times(1)
+            .times(4)
             .returning(|_, _| Ok(0.9));
 
         let mut inference = MockInferenceBackend::new();
@@ -2221,17 +2338,21 @@ mod tests {
             .returning(|_| Ok(()));
         inference
             .expect_process_frame()
-            .times(1)
+            .times(4)
             .in_sequence(&mut seq)
-            .returning(|_| {
-                Ok(vec![utterance(
-                    AudioSource::Mic,
-                    SpeakerLabel::Mic,
-                    "Saved before flush error.",
-                    true,
-                    false,
-                    1_000,
-                )])
+            .returning(|frame, _| {
+                if frame.timestamp_ms == 1_000 {
+                    Ok(vec![utterance(
+                        AudioSource::Mic,
+                        SpeakerLabel::Mic,
+                        "Saved before flush error.",
+                        true,
+                        false,
+                        1_000,
+                    )])
+                } else {
+                    Ok(Vec::new())
+                }
             });
         inference
             .expect_flush_session()
@@ -2265,9 +2386,7 @@ mod tests {
         .with_clock(fixed_clock(FIXED_UTC));
 
         coord.start_listening(true).expect("start");
-        coord
-            .on_audio_frame(audio_frame(AudioSource::Mic, 1_000, 0.5))
-            .expect("frame");
+        feed_onset_frames(&mut coord, AudioSource::Mic, 1_000, 0.5).expect("onset frames");
         assert!(coord.current_transcript_path().is_some());
 
         let err = coord
@@ -2288,7 +2407,7 @@ mod tests {
             ..AppConfig::default()
         };
 
-        let vad = always_speech_vad(2);
+        let vad = always_speech_vad(5);
         let mut inference = MockInferenceBackend::new();
         let mut seq = Sequence::new();
         inference
@@ -2296,12 +2415,13 @@ mod tests {
             .times(1)
             .in_sequence(&mut seq)
             .returning(|_| Ok(()));
-        // Frame 1 crashes once, restarts cleanly, and succeeds on retry.
+        // First replayed frame crashes once, restarts cleanly, and succeeds on retry along with
+        // the remaining 3 frames of the 4-frame onset window.
         inference
             .expect_process_frame()
             .times(1)
             .in_sequence(&mut seq)
-            .returning(|_| Err(PortError::Inference("transient crash".to_owned())));
+            .returning(|_, _| Err(PortError::Inference("transient crash".to_owned())));
         inference
             .expect_shutdown_worker()
             .times(1)
@@ -2314,24 +2434,28 @@ mod tests {
             .returning(|_| Ok(()));
         inference
             .expect_process_frame()
-            .times(1)
+            .times(4)
             .in_sequence(&mut seq)
-            .returning(|_| {
-                Ok(vec![utterance(
-                    AudioSource::Mic,
-                    SpeakerLabel::Mic,
-                    "Recovered on CPU restart.",
-                    true,
-                    false,
-                    1_000,
-                )])
+            .returning(|frame, _| {
+                if frame.timestamp_ms == 1_000 {
+                    Ok(vec![utterance(
+                        AudioSource::Mic,
+                        SpeakerLabel::Mic,
+                        "Recovered on CPU restart.",
+                        true,
+                        false,
+                        1_000,
+                    )])
+                } else {
+                    Ok(Vec::new())
+                }
             });
         // Frame 2 crashes twice -> enters fatal Error state and closes session/overlay.
         inference
             .expect_process_frame()
             .times(1)
             .in_sequence(&mut seq)
-            .returning(|_| Err(PortError::Inference("fatal crash 1".to_owned())));
+            .returning(|_, _| Err(PortError::Inference("fatal crash 1".to_owned())));
         inference
             .expect_shutdown_worker()
             .times(1)
@@ -2346,7 +2470,7 @@ mod tests {
             .expect_process_frame()
             .times(1)
             .in_sequence(&mut seq)
-            .returning(|_| Err(PortError::Inference("fatal crash 2".to_owned())));
+            .returning(|_, _| Err(PortError::Inference("fatal crash 2".to_owned())));
         inference
             .expect_shutdown_worker()
             .times(1)
@@ -2373,8 +2497,7 @@ mod tests {
         .with_clock(fixed_clock(FIXED_UTC));
 
         coord.start_listening(true).expect("start");
-        coord
-            .on_audio_frame(audio_frame(AudioSource::Mic, 1_000, 0.5))
+        feed_onset_frames(&mut coord, AudioSource::Mic, 1_000, 0.5)
             .expect("CPU worker restart recovers frame 1");
         assert_eq!(coord.state(), &ListeningState::Transcribing);
 
@@ -2400,7 +2523,7 @@ mod tests {
         let mut vad = MockVoiceActivityDetector::new();
         vad.expect_reset().times(1).return_const(());
         vad.expect_speech_probability_for()
-            .times(2)
+            .times(5)
             .returning(move |src, _| {
                 seen_log.lock().expect("lock seen").push(src);
                 Ok(0.9)
@@ -2413,8 +2536,11 @@ mod tests {
             .returning(|_| Ok(()));
         inference
             .expect_process_frame()
-            .times(2)
-            .returning(|frame| {
+            .times(5)
+            .returning(|frame, _| {
+                if frame.timestamp_ms < 1_000 {
+                    return Ok(Vec::new());
+                }
                 if frame.source == AudioSource::Mic {
                     Ok(vec![utterance(
                         AudioSource::Mic,
@@ -2452,16 +2578,20 @@ mod tests {
         .with_clock(fixed_clock(FIXED_UTC));
 
         coord.start_listening(true).expect("start");
-        coord
-            .on_audio_frame(audio_frame(AudioSource::Mic, 1_000, 0.5))
-            .expect("mic partial");
+        feed_onset_frames(&mut coord, AudioSource::Mic, 1_000, 0.5).expect("mic partial");
         coord
             .on_audio_frame(audio_frame(AudioSource::System, 1_100, 0.5))
             .expect("system final");
 
         assert_eq!(
             *seen_sources.lock().expect("read seen"),
-            vec![AudioSource::Mic, AudioSource::System]
+            vec![
+                AudioSource::Mic,
+                AudioSource::Mic,
+                AudioSource::Mic,
+                AudioSource::Mic,
+                AudioSource::System
+            ]
         );
         let snap = coord.subtitle_snapshot();
         assert_eq!(snap.lines.len(), 2);
@@ -2603,7 +2733,7 @@ mod tests {
         let mut vad = MockVoiceActivityDetector::new();
         vad.expect_reset().times(1).return_const(());
         vad.expect_speech_probability_for()
-            .times(1)
+            .times(4)
             .returning(|_, _| Ok(0.9));
 
         let mut inference = MockInferenceBackend::new();
@@ -2615,17 +2745,21 @@ mod tests {
             .returning(|_| Ok(()));
         inference
             .expect_process_frame()
-            .times(1)
+            .times(4)
             .in_sequence(&mut seq)
-            .returning(|_| {
-                Ok(vec![utterance(
-                    AudioSource::Mic,
-                    SpeakerLabel::Mic,
-                    "First line before reload.",
-                    true,
-                    false,
-                    1_000,
-                )])
+            .returning(|frame, _| {
+                if frame.timestamp_ms == 1_000 {
+                    Ok(vec![utterance(
+                        AudioSource::Mic,
+                        SpeakerLabel::Mic,
+                        "First line before reload.",
+                        true,
+                        false,
+                        1_000,
+                    )])
+                } else {
+                    Ok(Vec::new())
+                }
             });
         inference
             .expect_is_worker_running()
@@ -2674,9 +2808,7 @@ mod tests {
         .with_clock(fixed_clock(FIXED_UTC));
 
         coord.start_listening(true).expect("start");
-        coord
-            .on_audio_frame(audio_frame(AudioSource::Mic, 1_000, 0.5))
-            .expect("speech onset");
+        feed_onset_frames(&mut coord, AudioSource::Mic, 1_000, 0.5).expect("speech onset");
         let path_before = coord
             .current_transcript_path()
             .expect("transcript file created")
@@ -2929,7 +3061,7 @@ mod tests {
             ..AppConfig::default()
         };
 
-        let vad = always_speech_vad(8);
+        let vad = always_speech_vad(11);
         let mut inference = MockInferenceBackend::new();
         inference
             .expect_ensure_started()
@@ -2937,8 +3069,8 @@ mod tests {
             .returning(|_| Ok(()));
         inference
             .expect_process_frame()
-            .times(8)
-            .returning(|frame| {
+            .times(11)
+            .returning(|frame, _| {
                 Ok(concurrent_partials_frame_events(
                     frame.source,
                     frame.timestamp_ms,
@@ -2961,8 +3093,8 @@ mod tests {
         .with_clock(fixed_clock(FIXED_UTC));
 
         coord.start_listening(true).expect("start");
+        feed_onset_frames(&mut coord, AudioSource::Mic, 1_000, 0.5).expect("onset mic final 1");
         for (src, ts) in [
-            (AudioSource::Mic, 1_000),
             (AudioSource::System, 1_100),
             (AudioSource::Mic, 1_200),
             (AudioSource::Mic, 1_300),
@@ -3054,7 +3186,7 @@ mod tests {
         let mut vad = MockVoiceActivityDetector::new();
         vad.expect_reset().times(2).return_const(());
         vad.expect_speech_probability_for()
-            .times(2)
+            .times(5)
             .returning(|_, _| Ok(0.9));
 
         let mut inference = MockInferenceBackend::new();
@@ -3064,24 +3196,29 @@ mod tests {
             .returning(|_| Ok(()));
         inference
             .expect_process_frame()
-            .times(2)
-            .returning(|frame| match frame.source {
-                AudioSource::Mic => Ok(vec![utterance(
-                    AudioSource::Mic,
-                    SpeakerLabel::Mic,
-                    "Mic live partial",
-                    false,
-                    false,
-                    1_000,
-                )]),
-                AudioSource::System => Ok(vec![utterance(
-                    AudioSource::System,
-                    SpeakerLabel::System,
-                    "System live partial",
-                    false,
-                    false,
-                    1_100,
-                )]),
+            .times(5)
+            .returning(|frame, _| {
+                if frame.timestamp_ms < 1_000 {
+                    return Ok(Vec::new());
+                }
+                match frame.source {
+                    AudioSource::Mic => Ok(vec![utterance(
+                        AudioSource::Mic,
+                        SpeakerLabel::Mic,
+                        "Mic live partial",
+                        false,
+                        false,
+                        1_000,
+                    )]),
+                    AudioSource::System => Ok(vec![utterance(
+                        AudioSource::System,
+                        SpeakerLabel::System,
+                        "System live partial",
+                        false,
+                        false,
+                        1_100,
+                    )]),
+                }
             });
         inference
             .expect_flush_session()
@@ -3108,9 +3245,7 @@ mod tests {
         .with_clock(fixed_clock(FIXED_UTC));
 
         coord.start_listening(true).expect("start");
-        coord
-            .on_audio_frame(audio_frame(AudioSource::Mic, 1_000, 0.5))
-            .expect("mic partial");
+        feed_onset_frames(&mut coord, AudioSource::Mic, 1_000, 0.5).expect("mic partial");
         coord
             .on_audio_frame(audio_frame(AudioSource::System, 1_100, 0.5))
             .expect("system partial");
@@ -3130,7 +3265,7 @@ mod tests {
             ..AppConfig::default()
         };
 
-        let vad = always_speech_vad(2);
+        let vad = always_speech_vad(5);
         let mut inference = MockInferenceBackend::new();
         let mut seq = Sequence::new();
         inference
@@ -3140,23 +3275,27 @@ mod tests {
             .returning(|_| Ok(()));
         inference
             .expect_process_frame()
-            .times(1)
+            .times(4)
             .in_sequence(&mut seq)
-            .returning(|_| {
-                Ok(vec![utterance(
-                    AudioSource::Mic,
-                    SpeakerLabel::Mic,
-                    "Orphaned mic partial",
-                    false,
-                    false,
-                    1_000,
-                )])
+            .returning(|frame, _| {
+                if frame.timestamp_ms == 1_000 {
+                    Ok(vec![utterance(
+                        AudioSource::Mic,
+                        SpeakerLabel::Mic,
+                        "Orphaned mic partial",
+                        false,
+                        false,
+                        1_000,
+                    )])
+                } else {
+                    Ok(Vec::new())
+                }
             });
         inference
             .expect_process_frame()
             .times(1)
             .in_sequence(&mut seq)
-            .returning(|_| {
+            .returning(|_, _| {
                 Ok(vec![utterance(
                     AudioSource::System,
                     SpeakerLabel::System,
@@ -3220,9 +3359,7 @@ mod tests {
         .with_clock(fixed_clock(FIXED_UTC));
 
         coord.start_listening(true).expect("start");
-        coord
-            .on_audio_frame(audio_frame(AudioSource::Mic, 1_000, 0.5))
-            .expect("mic partial");
+        feed_onset_frames(&mut coord, AudioSource::Mic, 1_000, 0.5).expect("mic partial");
         coord
             .on_audio_frame(audio_frame(AudioSource::System, 1_100, 0.5))
             .expect("system partial");
@@ -3249,7 +3386,7 @@ mod tests {
             ..AppConfig::default()
         };
 
-        let vad = always_speech_vad(2);
+        let vad = always_speech_vad(5);
         let mut inference = MockInferenceBackend::new();
         let mut seq = Sequence::new();
         inference
@@ -3262,34 +3399,38 @@ mod tests {
             });
         inference
             .expect_process_frame()
-            .times(1)
+            .times(4)
             .in_sequence(&mut seq)
-            .returning(|_| {
-                Ok(vec![
-                    utterance(
-                        AudioSource::Mic,
-                        SpeakerLabel::Mic,
-                        "Saved line before GPU crash.",
-                        true,
-                        false,
-                        1_000,
-                    ),
-                    utterance(
-                        AudioSource::Mic,
-                        SpeakerLabel::Mic,
-                        "Orphaned partial before crash",
-                        false,
-                        false,
-                        1_050,
-                    ),
-                ])
+            .returning(|frame, _| {
+                if frame.timestamp_ms == 1_000 {
+                    Ok(vec![
+                        utterance(
+                            AudioSource::Mic,
+                            SpeakerLabel::Mic,
+                            "Saved line before GPU crash.",
+                            true,
+                            false,
+                            1_000,
+                        ),
+                        utterance(
+                            AudioSource::Mic,
+                            SpeakerLabel::Mic,
+                            "Orphaned partial before crash",
+                            false,
+                            false,
+                            1_050,
+                        ),
+                    ])
+                } else {
+                    Ok(Vec::new())
+                }
             });
         // Second frame triggers GPU worker failure -> shutdown + CPU restart + retry returning empty.
         inference
             .expect_process_frame()
             .times(1)
             .in_sequence(&mut seq)
-            .returning(|_| Err(PortError::Inference("DirectML device hung".to_owned())));
+            .returning(|_, _| Err(PortError::Inference("DirectML device hung".to_owned())));
         inference
             .expect_shutdown_worker()
             .times(1)
@@ -3307,7 +3448,7 @@ mod tests {
             .expect_process_frame()
             .times(1)
             .in_sequence(&mut seq)
-            .returning(|_| Ok(Vec::new()));
+            .returning(|_, _| Ok(Vec::new()));
 
         let snapshots = Arc::new(Mutex::new(Vec::new()));
         let snap_log = Arc::clone(&snapshots);
@@ -3337,9 +3478,7 @@ mod tests {
         .with_clock(fixed_clock(FIXED_UTC));
 
         coord.start_listening(true).expect("start");
-        coord
-            .on_audio_frame(audio_frame(AudioSource::Mic, 1_000, 0.5))
-            .expect("frame 1");
+        feed_onset_frames(&mut coord, AudioSource::Mic, 1_000, 0.5).expect("frame 1");
         assert_eq!(coord.subtitle_snapshot().lines.len(), 2);
 
         coord
@@ -3365,7 +3504,7 @@ mod tests {
             ..AppConfig::default()
         };
 
-        let vad = always_speech_vad(3);
+        let vad = always_speech_vad(6);
         let mut inference = MockInferenceBackend::new();
         let mut seq = Sequence::new();
         inference
@@ -3375,23 +3514,27 @@ mod tests {
             .returning(|_| Ok(()));
         inference
             .expect_process_frame()
-            .times(1)
+            .times(4)
             .in_sequence(&mut seq)
-            .returning(|_| {
-                Ok(vec![utterance(
-                    AudioSource::Mic,
-                    SpeakerLabel::Mic,
-                    "Mic live partial",
-                    false,
-                    false,
-                    1_000,
-                )])
+            .returning(|frame, _| {
+                if frame.timestamp_ms == 1_000 {
+                    Ok(vec![utterance(
+                        AudioSource::Mic,
+                        SpeakerLabel::Mic,
+                        "Mic live partial",
+                        false,
+                        false,
+                        1_000,
+                    )])
+                } else {
+                    Ok(Vec::new())
+                }
             });
         inference
             .expect_process_frame()
             .times(1)
             .in_sequence(&mut seq)
-            .returning(|_| {
+            .returning(|_, _| {
                 Ok(vec![utterance(
                     AudioSource::System,
                     SpeakerLabel::System,
@@ -3406,7 +3549,7 @@ mod tests {
             .expect_process_frame()
             .times(1)
             .in_sequence(&mut seq)
-            .returning(|_| {
+            .returning(|_, _| {
                 Ok(vec![utterance(
                     AudioSource::Mic,
                     SpeakerLabel::Mic,
@@ -3439,9 +3582,7 @@ mod tests {
         .with_clock(fixed_clock(FIXED_UTC));
 
         coord.start_listening(true).expect("start");
-        coord
-            .on_audio_frame(audio_frame(AudioSource::Mic, 1_000, 0.5))
-            .expect("mic partial");
+        feed_onset_frames(&mut coord, AudioSource::Mic, 1_000, 0.5).expect("mic partial");
         coord
             .on_audio_frame(audio_frame(AudioSource::System, 1_100, 0.5))
             .expect("system partial");
@@ -3662,7 +3803,7 @@ mod tests {
         let mut vad = MockVoiceActivityDetector::new();
         vad.expect_reset().times(1).return_const(());
         vad.expect_speech_probability_for()
-            .times(2)
+            .times(8)
             .returning(|_, _| Ok(0.9));
 
         let mut inference = MockInferenceBackend::new();
@@ -3674,9 +3815,9 @@ mod tests {
             .returning(|_| Ok(()));
         inference
             .expect_process_frame()
-            .times(1)
+            .times(4)
             .in_sequence(&mut seq)
-            .returning(|_| Ok(Vec::new()));
+            .returning(|_, _| Ok(Vec::new()));
         inference
             .expect_flush_session()
             .times(1)
@@ -3694,9 +3835,9 @@ mod tests {
             .returning(|_| Ok(()));
         inference
             .expect_process_frame()
-            .times(1)
+            .times(4)
             .in_sequence(&mut seq)
-            .returning(|_| Ok(Vec::new()));
+            .returning(|_, _| Ok(Vec::new()));
         inference
             .expect_is_worker_running()
             .times(1)
@@ -3728,9 +3869,7 @@ mod tests {
         coord.start_listening(true).expect("start listening");
 
         // Speech onset #1 spawns worker and reports fallback once.
-        coord
-            .on_audio_frame(audio_frame(AudioSource::Mic, 1_000, 0.5))
-            .expect("onset 1");
+        feed_onset_frames(&mut coord, AudioSource::Mic, 1_000, 0.5).expect("onset 1");
         coord
             .report_worker_fallback(
                 "CUDA provider requires missing runtime libraries: cudnn64_9.dll",
@@ -3745,9 +3884,7 @@ mod tests {
         assert!(idle.shutdown_worker);
 
         // Speech onset #2 respawns worker -> identical (model, EP) fallback must deduplicate.
-        coord
-            .on_audio_frame(audio_frame(AudioSource::Mic, 70_000, 0.5))
-            .expect("onset 2");
+        feed_onset_frames(&mut coord, AudioSource::Mic, 70_000, 0.5).expect("onset 2");
         coord
             .report_worker_fallback(
                 "CUDA provider requires missing runtime libraries: cudnn64_9.dll",
@@ -3812,14 +3949,14 @@ mod tests {
             .returning(|_| Ok(()));
         inference
             .expect_process_frame()
-            .times(1)
+            .times(4)
             .in_sequence(&mut seq)
-            .returning(|_| Ok(Vec::new()));
+            .returning(|_, _| Ok(Vec::new()));
         inference
             .expect_process_frame()
             .times(1)
             .in_sequence(&mut seq)
-            .returning(|_| {
+            .returning(|_, _| {
                 Ok(vec![utterance(
                     AudioSource::Mic,
                     SpeakerLabel::Mic,
@@ -3846,17 +3983,21 @@ mod tests {
             .returning(|_| Ok(()));
         inference
             .expect_process_frame()
-            .times(1)
+            .times(4)
             .in_sequence(&mut seq)
-            .returning(|_| {
-                Ok(vec![utterance(
-                    AudioSource::Mic,
-                    SpeakerLabel::Mic,
-                    "Quarterly engineering sync confirmed.",
-                    true,
-                    false,
-                    70_000,
-                )])
+            .returning(|frame, _| {
+                if frame.timestamp_ms == 70_000 {
+                    Ok(vec![utterance(
+                        AudioSource::Mic,
+                        SpeakerLabel::Mic,
+                        "Quarterly engineering sync confirmed.",
+                        true,
+                        false,
+                        70_000,
+                    )])
+                } else {
+                    Ok(Vec::new())
+                }
             });
         inference
             .expect_flush_session()
@@ -3886,7 +4027,7 @@ mod tests {
         let mut vad = MockVoiceActivityDetector::new();
         vad.expect_reset().times(1).return_const(());
         vad.expect_speech_probability_for()
-            .times(3)
+            .times(9)
             .returning(|_, _| Ok(0.95));
 
         let overlay_snapshots = Arc::new(Mutex::new(Vec::new()));
@@ -3920,9 +4061,7 @@ mod tests {
         assert_eq!(coord.state(), &ListeningState::Monitoring);
 
         // Session 1: speech onset followed only by filtered/empty inference outputs.
-        coord
-            .on_audio_frame(audio_frame(AudioSource::Mic, 1_000, 0.4))
-            .expect("onset frame 1");
+        feed_onset_frames(&mut coord, AudioSource::Mic, 1_000, 0.4).expect("onset frame 1");
         assert_eq!(coord.state(), &ListeningState::Transcribing);
         coord
             .on_audio_frame(audio_frame(AudioSource::Mic, 1_100, 0.3))
@@ -3961,9 +4100,7 @@ mod tests {
         );
 
         // Session 2: real spoken utterance respawns worker, creates 1 .txt file, and emits 1 toast.
-        coord
-            .on_audio_frame(audio_frame(AudioSource::Mic, 70_000, 0.4))
-            .expect("real speech onset");
+        feed_onset_frames(&mut coord, AudioSource::Mic, 70_000, 0.4).expect("real speech onset");
         let saved_path = coord
             .current_transcript_path()
             .expect("real utterance must create transcript file")
@@ -4104,7 +4241,7 @@ mod tests {
         let mut vad = MockVoiceActivityDetector::new();
         vad.expect_reset().times(1).return_const(());
         vad.expect_speech_probability_for()
-            .times(2)
+            .times(5)
             .returning(|_, _| Ok(0.95));
 
         let mut inference = MockInferenceBackend::new();
@@ -4116,23 +4253,27 @@ mod tests {
             .returning(|_| Ok(()));
         inference
             .expect_process_frame()
-            .times(1)
+            .times(4)
             .in_sequence(&mut seq)
-            .returning(|_| {
-                Ok(vec![utterance(
-                    AudioSource::Mic,
-                    SpeakerLabel::Mic,
-                    "stale partial draft",
-                    false,
-                    false,
-                    1_000,
-                )])
+            .returning(|frame, _| {
+                if frame.timestamp_ms == 1_000 {
+                    Ok(vec![utterance(
+                        AudioSource::Mic,
+                        SpeakerLabel::Mic,
+                        "stale partial draft",
+                        false,
+                        false,
+                        1_000,
+                    )])
+                } else {
+                    Ok(Vec::new())
+                }
             });
         inference
             .expect_process_frame()
             .times(1)
             .in_sequence(&mut seq)
-            .returning(|_| {
+            .returning(|_, _| {
                 Ok(vec![utterance(
                     AudioSource::Mic,
                     SpeakerLabel::Mic,
@@ -4164,9 +4305,7 @@ mod tests {
             .with_clock(fixed_clock(FIXED_UTC));
 
         coord.start_listening(true).expect("start listening");
-        coord
-            .on_audio_frame(audio_frame(AudioSource::Mic, 1_000, 0.4))
-            .expect("rolling partial");
+        feed_onset_frames(&mut coord, AudioSource::Mic, 1_000, 0.4).expect("rolling partial");
         assert!(coord.subtitle_snapshot().visible);
         assert_eq!(coord.subtitle_snapshot().lines.len(), 1);
         assert_eq!(
@@ -4234,7 +4373,7 @@ mod tests {
         });
         inference
             .expect_process_frame()
-            .returning(|_| Ok(Vec::new()));
+            .returning(|_, _| Ok(Vec::new()));
 
         let mut overlay = MockOverlayPresenter::new();
         overlay.expect_present().returning(|_| Ok(()));
@@ -4326,7 +4465,7 @@ mod tests {
         inference.expect_ensure_started().returning(|_| Ok(()));
         inference
             .expect_process_frame()
-            .returning(|frame| Ok(hallucination_frame_events(frame.timestamp_ms)));
+            .returning(|frame, _| Ok(hallucination_frame_events(frame.timestamp_ms)));
         inference
             .expect_flush_session()
             .returning(|| Ok(Vec::new()));
@@ -4404,5 +4543,256 @@ mod tests {
                 .all(|note| note.title != "Transcript Saved"),
             "degenerate hallucinations must not post a Transcript Saved notification"
         );
+    }
+
+    #[test]
+    fn per_channel_onset_counters_are_independent_two_mic_plus_two_system_do_not_trigger() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = AppConfig {
+            listening_mode: crate::config::ListeningMode::VoiceActivated,
+            output_dir: Some(temp.path().join("Transcripts")),
+            ..AppConfig::default()
+        };
+
+        let mut vad = MockVoiceActivityDetector::new();
+        vad.expect_reset().times(1).return_const(());
+        vad.expect_speech_probability_for()
+            .times(4)
+            .returning(|_, _| Ok(0.85));
+
+        let mut inference = MockInferenceBackend::new();
+        inference.expect_ensure_started().times(0);
+        inference.expect_process_frame().times(0);
+
+        let overlay = MockOverlayPresenter::new();
+        let mut tray = MockTrayNotifier::new();
+        tray.expect_set_state().times(1).returning(|_, _| Ok(()));
+
+        let mut coord = SessionCoordinator::new(
+            config,
+            test_paths(temp.path()),
+            vad,
+            inference,
+            overlay,
+            tray,
+        );
+
+        coord.start_listening(true).expect("start");
+        for (idx, source) in [
+            AudioSource::Mic,
+            AudioSource::System,
+            AudioSource::Mic,
+            AudioSource::System,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            coord
+                .on_audio_frame(audio_frame(source, 1_000 + (idx as u64) * 32, 0.4))
+                .expect("process frame");
+            assert_eq!(
+                coord.state(),
+                &ListeningState::Monitoring,
+                "2 Mic + 2 System frames must NOT satisfy 4-frame per-channel onset"
+            );
+        }
+    }
+
+    #[test]
+    fn sustain_hysteresis_and_isolated_chime_during_transcribing_respect_silence_timeout() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = AppConfig {
+            listening_mode: crate::config::ListeningMode::VoiceActivated,
+            output_dir: Some(temp.path().join("Transcripts")),
+            session_silence_timeout_secs: 30,
+            ..AppConfig::default()
+        };
+
+        let mut vad = MockVoiceActivityDetector::new();
+        let mut vad_seq = Sequence::new();
+        vad.expect_reset()
+            .times(1)
+            .in_sequence(&mut vad_seq)
+            .return_const(());
+        // 4 onset frames (>= 0.55) confirm Mic speech at ts = 1_096.
+        vad.expect_speech_probability_for()
+            .times(4)
+            .in_sequence(&mut vad_seq)
+            .returning(|_, _| Ok(0.80));
+        // 1 sustain frame (0.40 >= 0.35, < 0.55) keeps Mic active at ts = 2_000.
+        vad.expect_speech_probability_for()
+            .times(1)
+            .in_sequence(&mut vad_seq)
+            .returning(|_, _| Ok(0.40));
+        // 1 silence frame (0.20 < 0.35) ends active Mic speech at ts = 2_100.
+        vad.expect_speech_probability_for()
+            .times(1)
+            .in_sequence(&mut vad_seq)
+            .returning(|_, _| Ok(0.20));
+        // 1 isolated chime frame (0.92) at ts = 20_000 must NOT refresh last_speech_ms.
+        vad.expect_speech_probability_for()
+            .times(1)
+            .in_sequence(&mut vad_seq)
+            .returning(|_, _| Ok(0.92));
+
+        let observed_decisions = Arc::new(Mutex::new(Vec::new()));
+        let dec_log = Arc::clone(&observed_decisions);
+        let mut inference = MockInferenceBackend::new();
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .returning(|_| Ok(()));
+        inference
+            .expect_process_frame()
+            .times(7)
+            .returning(move |frame, vad| {
+                dec_log
+                    .lock()
+                    .expect("lock dec_log")
+                    .push((frame.timestamp_ms, vad));
+                Ok(Vec::new())
+            });
+        inference
+            .expect_flush_session()
+            .times(1)
+            .returning(|| Ok(Vec::new()));
+
+        let mut overlay = MockOverlayPresenter::new();
+        overlay.expect_present().returning(|_| Ok(()));
+        let mut tray = MockTrayNotifier::new();
+        tray.expect_set_state().returning(|_, _| Ok(()));
+
+        let mut coord = SessionCoordinator::new(
+            config,
+            test_paths(temp.path()),
+            vad,
+            inference,
+            overlay,
+            tray,
+        )
+        .with_clock(fixed_clock(FIXED_UTC));
+
+        coord.start_listening(true).expect("start");
+        feed_onset_frames(&mut coord, AudioSource::Mic, 1_096, 0.5).expect("onset");
+        assert_eq!(coord.state(), &ListeningState::Transcribing);
+
+        // Sustain at 0.40 refreshes last_speech_ms to 2_000.
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Mic, 2_000, 0.25))
+            .expect("sustain frame");
+        // Drop below 0.35 clears active speech.
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Mic, 2_100, 0.01))
+            .expect("silence frame");
+        // Isolated single chime at 20_000 must NOT extend last_speech_ms.
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Mic, 20_000, 0.6))
+            .expect("isolated chime");
+
+        // At 31_999 (29.999 s after sustain at 2_000), session stays open.
+        assert!(
+            !coord
+                .on_tick(31_999)
+                .expect("before silence timeout")
+                .close_session
+        );
+        // At 32_000 (exactly 30 s after sustain at 2_000, ignoring isolated chime at 20_000),
+        // session closes cleanly!
+        let closed = coord.on_tick(32_000).expect("at silence timeout");
+        assert!(closed.close_session);
+        assert_eq!(coord.state(), &ListeningState::Monitoring);
+
+        let decisions = observed_decisions.lock().expect("read decisions");
+        assert_eq!(
+            *decisions,
+            vec![
+                (1_000, VadFrameDecision::new(0.80, false)),
+                (1_032, VadFrameDecision::new(0.80, false)),
+                (1_064, VadFrameDecision::new(0.80, false)),
+                (1_096, VadFrameDecision::new(0.80, true)),
+                (2_000, VadFrameDecision::new(0.40, true)),
+                (2_100, VadFrameDecision::new(0.20, false)),
+                (20_000, VadFrameDecision::new(0.92, false)),
+            ]
+        );
+    }
+
+    #[test]
+    fn hallucinated_final_clears_only_matching_source_partial_without_creating_file() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let output_dir = temp.path().join("Transcripts");
+        fs::create_dir_all(&output_dir).expect("create output dir");
+        let paths = test_paths(temp.path());
+        let fallback_dir = paths.fallback_output_dir.clone();
+
+        let config = AppConfig {
+            output_dir: Some(output_dir.clone()),
+            ..AppConfig::default()
+        };
+
+        let vad = always_speech_vad(6);
+        let mut inference = MockInferenceBackend::new();
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .returning(|_| Ok(()));
+        inference
+            .expect_process_frame()
+            .times(6)
+            .returning(|frame, _| match frame.timestamp_ms {
+                1_000 => Ok(vec![utterance(
+                    AudioSource::Mic,
+                    SpeakerLabel::Mic,
+                    "Mic live draft",
+                    false,
+                    false,
+                    1_000,
+                )]),
+                1_100 => Ok(vec![utterance(
+                    AudioSource::System,
+                    SpeakerLabel::System,
+                    "System live draft",
+                    false,
+                    false,
+                    1_100,
+                )]),
+                1_200 => Ok(vec![utterance(
+                    AudioSource::Mic,
+                    SpeakerLabel::Mic,
+                    "Thank you. Thank you. Thank you.",
+                    true,
+                    false,
+                    1_200,
+                )]),
+                _ => Ok(Vec::new()),
+            });
+
+        let mut overlay = MockOverlayPresenter::new();
+        overlay.expect_present().times(3).returning(|_| Ok(()));
+        let mut tray = MockTrayNotifier::new();
+        tray.expect_set_state().times(2).returning(|_, _| Ok(()));
+
+        let mut coord = SessionCoordinator::new(config, paths, vad, inference, overlay, tray)
+            .with_clock(fixed_clock(FIXED_UTC));
+
+        coord.start_listening(true).expect("start");
+        feed_onset_frames(&mut coord, AudioSource::Mic, 1_000, 0.5).expect("mic draft");
+        coord
+            .on_audio_frame(audio_frame(AudioSource::System, 1_100, 0.5))
+            .expect("system draft");
+        assert_eq!(coord.subtitle_snapshot().lines.len(), 2);
+
+        // Suppressed hallucinated Final on Mic clears Mic's draft while keeping System's draft.
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Mic, 1_200, 0.5))
+            .expect("hallucinated final");
+        let snap = coord.subtitle_snapshot();
+        assert!(snap.visible);
+        assert_eq!(snap.lines.len(), 1);
+        assert_eq!(snap.lines[0].speaker, SpeakerLabel::System);
+        assert_eq!(snap.lines[0].text, "System live draft");
+        assert!(coord.current_transcript_path().is_none());
+        assert_eq!(count_txt_files(&output_dir), 0);
+        assert_eq!(count_txt_files(&fallback_dir), 0);
     }
 }

@@ -17,7 +17,7 @@ use audex_core::migrations::MigrationRunner;
 use audex_core::pipeline::{SessionCoordinator, SessionPaths};
 use audex_core::ports::{
     AudioSource, DualAudioFrame, InferenceBackend, PortError, SpeakerLabel, TrayNotification,
-    TrayNotifier, TrayState, UtteranceEvent,
+    TrayNotifier, TrayState, UtteranceEvent, VadFrameDecision,
 };
 use audex_inference::{EnergyVad, run_stdio_worker_from_env};
 use audex_ui::{PNG_MAGIC, WarpOverlayPresenter};
@@ -173,7 +173,11 @@ impl InferenceBackend for SmokeInferenceBackend {
         Ok(())
     }
 
-    fn process_frame(&mut self, frame: &DualAudioFrame) -> Result<Vec<UtteranceEvent>, PortError> {
+    fn process_frame(
+        &mut self,
+        frame: &DualAudioFrame,
+        _vad: VadFrameDecision,
+    ) -> Result<Vec<UtteranceEvent>, PortError> {
         if !self.running {
             return Err(PortError::Inference(
                 "smoke worker was not started".to_owned(),
@@ -288,8 +292,8 @@ fn run_smoke(config_dir: &Path) -> Result<()> {
     let capture = DualStubAudioCapture::with_defaults();
     capture.push_silence(AudioSource::Mic, 2, 0);
     capture.push_silence(AudioSource::System, 2, 64);
-    capture.push_tone(AudioSource::Mic, 440.0, 0.45, 2, 128);
-    capture.push_tone(AudioSource::System, 520.0, 0.45, 2, 192);
+    capture.push_tone(AudioSource::Mic, 440.0, 0.45, 4, 128);
+    capture.push_tone(AudioSource::System, 520.0, 0.45, 4, 256);
 
     let vad = EnergyVad::default();
     let backend = SmokeInferenceBackend::default();

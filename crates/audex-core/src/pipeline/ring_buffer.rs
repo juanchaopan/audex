@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use crate::ports::{AudioSource, DualAudioFrame};
+use crate::ports::{AudioSource, DualAudioFrame, VadFrameDecision};
 
 /// Canonical 16 kHz sample rate expected by Silero VAD and local ASR models.
 pub const SAMPLE_RATE_16K_HZ: u32 = 16_000;
@@ -10,14 +10,22 @@ pub const SAMPLE_RATE_16K_HZ: u32 = 16_000;
 /// Maximum pre-speech PCM samples retained in RAM per [`AudioSource`] (`1.5 s` at 16 kHz).
 pub const PRE_SPEECH_MAX_SAMPLES_PER_SOURCE: usize = 24_000;
 
+/// A buffered pre-speech [`DualAudioFrame`] paired with the [`VadFrameDecision`]
+/// recorded when the frame was evaluated by the parent VAD.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BufferedAudioFrame {
+    pub frame: DualAudioFrame,
+    pub vad: VadFrameDecision,
+}
+
 #[derive(Debug, Default)]
 struct SourceQueue {
-    frames: VecDeque<DualAudioFrame>,
+    frames: VecDeque<BufferedAudioFrame>,
     total_samples: usize,
 }
 
 impl SourceQueue {
-    fn push(&mut self, mut frame: DualAudioFrame, max_samples: usize) {
+    fn push(&mut self, mut frame: DualAudioFrame, vad: VadFrameDecision, max_samples: usize) {
         if frame.samples.is_empty() || max_samples == 0 {
             return;
         }
@@ -34,16 +42,18 @@ impl SourceQueue {
             }
             self.frames.clear();
             self.total_samples = frame.samples.len();
-            self.frames.push_back(frame);
+            self.frames.push_back(BufferedAudioFrame { frame, vad });
             return;
         }
 
         self.total_samples = self.total_samples.saturating_add(frame.samples.len());
-        self.frames.push_back(frame);
+        self.frames.push_back(BufferedAudioFrame { frame, vad });
 
         while self.total_samples > max_samples {
             if let Some(evicted) = self.frames.pop_front() {
-                self.total_samples = self.total_samples.saturating_sub(evicted.samples.len());
+                self.total_samples = self
+                    .total_samples
+                    .saturating_sub(evicted.frame.samples.len());
             } else {
                 self.total_samples = 0;
                 break;
@@ -51,7 +61,7 @@ impl SourceQueue {
         }
     }
 
-    fn drain_into(&mut self, dest: &mut Vec<DualAudioFrame>) {
+    fn drain_into(&mut self, dest: &mut Vec<BufferedAudioFrame>) {
         dest.extend(self.frames.drain(..));
         self.total_samples = 0;
     }
@@ -119,21 +129,22 @@ impl PreSpeechRingBuffer {
         self.mic.frames.is_empty() && self.system.frames.is_empty()
     }
 
-    /// Appends a frame to its source queue, evicting oldest frames if the source cap is exceeded.
-    pub fn push(&mut self, frame: DualAudioFrame) {
+    /// Appends a frame and its [`VadFrameDecision`] to its source queue, evicting oldest frames
+    /// if the source cap is exceeded.
+    pub fn push(&mut self, frame: DualAudioFrame, vad: VadFrameDecision) {
         let cap = self.max_samples_per_source;
         match frame.source {
-            AudioSource::Mic => self.mic.push(frame, cap),
-            AudioSource::System => self.system.push(frame, cap),
+            AudioSource::Mic => self.mic.push(frame, vad, cap),
+            AudioSource::System => self.system.push(frame, vad, cap),
         }
     }
 
-    /// Drains all buffered frames from both sources, ordered stably by `timestamp_ms`.
-    pub fn drain_ordered(&mut self) -> Vec<DualAudioFrame> {
+    /// Drains all buffered frames from both sources, ordered stably by `frame.timestamp_ms`.
+    pub fn drain_ordered(&mut self) -> Vec<BufferedAudioFrame> {
         let mut drained = Vec::with_capacity(self.len());
         self.mic.drain_into(&mut drained);
         self.system.drain_into(&mut drained);
-        drained.sort_by_key(|frame| frame.timestamp_ms);
+        drained.sort_by_key(|buffered| buffered.frame.timestamp_ms);
         drained
     }
 
@@ -172,13 +183,14 @@ mod tests {
         // 50 frames * 480 samples = exactly 24,000 samples (1.5 s at 16 kHz).
         for idx in 0_u16..50 {
             let ts = u64::from(idx) * 30;
-            buf.push(make_frame(AudioSource::Mic, ts, 480, f32::from(idx)));
-            buf.push(make_frame(
-                AudioSource::System,
-                ts + 10,
-                480,
-                100.0 + f32::from(idx),
-            ));
+            buf.push(
+                make_frame(AudioSource::Mic, ts, 480, f32::from(idx)),
+                VadFrameDecision::new(0.10, false),
+            );
+            buf.push(
+                make_frame(AudioSource::System, ts + 10, 480, 100.0 + f32::from(idx)),
+                VadFrameDecision::new(0.20, false),
+            );
         }
 
         assert_eq!(buf.buffered_samples(AudioSource::Mic), 24_000);
@@ -188,12 +200,10 @@ mod tests {
         // Pushing 3 more frames on Mic evicts the 3 oldest Mic frames (timestamps 0, 30, 60)
         // without touching System.
         for idx in 50_u16..53 {
-            buf.push(make_frame(
-                AudioSource::Mic,
-                u64::from(idx) * 30,
-                480,
-                f32::from(idx),
-            ));
+            buf.push(
+                make_frame(AudioSource::Mic, u64::from(idx) * 30, 480, f32::from(idx)),
+                VadFrameDecision::new(0.65, false),
+            );
         }
         assert_eq!(buf.buffered_samples(AudioSource::Mic), 24_000);
         assert_eq!(buf.buffered_samples(AudioSource::System), 24_000);
@@ -205,17 +215,24 @@ mod tests {
 
         let mic_timestamps: Vec<u64> = drained
             .iter()
-            .filter(|f| f.source == AudioSource::Mic)
-            .map(|f| f.timestamp_ms)
+            .filter(|b| b.frame.source == AudioSource::Mic)
+            .map(|b| b.frame.timestamp_ms)
             .collect();
         assert_eq!(mic_timestamps.len(), 50);
         assert_eq!(mic_timestamps.first(), Some(&90));
         assert_eq!(mic_timestamps.last(), Some(&(52 * 30)));
 
+        let last_mic = drained
+            .iter()
+            .rev()
+            .find(|b| b.frame.source == AudioSource::Mic)
+            .expect("last mic frame");
+        assert_eq!(last_mic.vad, VadFrameDecision::new(0.65, false));
+
         let system_timestamps: Vec<u64> = drained
             .iter()
-            .filter(|f| f.source == AudioSource::System)
-            .map(|f| f.timestamp_ms)
+            .filter(|b| b.frame.source == AudioSource::System)
+            .map(|b| b.frame.timestamp_ms)
             .collect();
         assert_eq!(system_timestamps.len(), 50);
         assert_eq!(system_timestamps.first(), Some(&10));
@@ -224,21 +241,35 @@ mod tests {
     #[test]
     fn drain_ordered_sorts_interleaved_sources_by_timestamp_and_handles_oversized_frames() {
         let mut buf = PreSpeechRingBuffer::new();
-        buf.push(make_frame(AudioSource::System, 300, 512, 3.0));
-        buf.push(make_frame(AudioSource::Mic, 100, 512, 1.0));
-        buf.push(make_frame(AudioSource::System, 200, 512, 2.0));
-        buf.push(make_frame(AudioSource::Mic, 400, 512, 4.0));
+        buf.push(
+            make_frame(AudioSource::System, 300, 512, 3.0),
+            VadFrameDecision::new(0.30, false),
+        );
+        buf.push(
+            make_frame(AudioSource::Mic, 100, 512, 1.0),
+            VadFrameDecision::new(0.10, false),
+        );
+        buf.push(
+            make_frame(AudioSource::System, 200, 512, 2.0),
+            VadFrameDecision::new(0.20, false),
+        );
+        buf.push(
+            make_frame(AudioSource::Mic, 400, 512, 4.0),
+            VadFrameDecision::new(0.80, false),
+        );
 
         let ordered = buf.drain_ordered();
-        let summary: Vec<(AudioSource, u64)> =
-            ordered.iter().map(|f| (f.source, f.timestamp_ms)).collect();
+        let summary: Vec<(AudioSource, u64, VadFrameDecision)> = ordered
+            .iter()
+            .map(|b| (b.frame.source, b.frame.timestamp_ms, b.vad))
+            .collect();
         assert_eq!(
             summary,
             vec![
-                (AudioSource::Mic, 100),
-                (AudioSource::System, 200),
-                (AudioSource::System, 300),
-                (AudioSource::Mic, 400),
+                (AudioSource::Mic, 100, VadFrameDecision::new(0.10, false)),
+                (AudioSource::System, 200, VadFrameDecision::new(0.20, false)),
+                (AudioSource::System, 300, VadFrameDecision::new(0.30, false)),
+                (AudioSource::Mic, 400, VadFrameDecision::new(0.80, false)),
             ]
         );
 
@@ -248,18 +279,22 @@ mod tests {
         for i in 0_u16..32_000 {
             samples.push(f32::from(i));
         }
-        buf.push(DualAudioFrame {
-            source: AudioSource::Mic,
-            samples,
-            sample_rate_hz: SAMPLE_RATE_16K_HZ,
-            rms_dbfs: -18.0,
-            timestamp_ms: 1_000,
-        });
+        buf.push(
+            DualAudioFrame {
+                source: AudioSource::Mic,
+                samples,
+                sample_rate_hz: SAMPLE_RATE_16K_HZ,
+                rms_dbfs: -18.0,
+                timestamp_ms: 1_000,
+            },
+            VadFrameDecision::new(0.62, false),
+        );
         assert_eq!(buf.buffered_samples(AudioSource::Mic), 24_000);
         let trimmed = buf.drain_ordered();
         assert_eq!(trimmed.len(), 1);
-        assert_eq!(trimmed[0].samples.len(), 24_000);
-        assert_eq!(trimmed[0].samples[0], 8_000.0);
-        assert_eq!(trimmed[0].timestamp_ms, 1_500);
+        assert_eq!(trimmed[0].frame.samples.len(), 24_000);
+        assert_eq!(trimmed[0].frame.samples[0], 8_000.0);
+        assert_eq!(trimmed[0].frame.timestamp_ms, 1_500);
+        assert_eq!(trimmed[0].vad, VadFrameDecision::new(0.62, false));
     }
 }
