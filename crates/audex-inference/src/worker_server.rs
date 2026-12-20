@@ -17,6 +17,7 @@ use audex_core::catalog::{
     ExecutionProvider, MANIFEST_FILE_NAME, ModelKind, OVERLAP_SEPARATION_PROFILE_ID,
     REMOTE_DIARIZATION_PROFILE_ID, find_profile,
 };
+use audex_core::pipeline::VAD_SUSTAIN_PROB_THRESHOLD;
 use audex_core::ports::{AudioSource, SpeakerLabel};
 use tracing::{debug, info, warn};
 
@@ -283,7 +284,8 @@ impl WorkerSession for SyntheticWorkerSession {
         }
 
         let rms = compute_rms(&chunk.samples);
-        let is_speech = rms >= 0.015;
+        let is_speech = (chunk.vad_speech || chunk.vad_probability >= VAD_SUSTAIN_PROB_THRESHOLD)
+            && rms >= 0.015;
         let speaker_label = self.speaker_for(chunk.source);
 
         let mut responses = Vec::new();
@@ -529,6 +531,8 @@ mod tests {
         IpcAudioChunk {
             source,
             timestamp_ms,
+            vad_probability: 0.90,
+            vad_speech: true,
             samples,
         }
     }
@@ -893,5 +897,32 @@ mod tests {
             } if code == "unknown_profile"
         ));
         assert_eq!(responses[2], WorkerResponse::ShutdownAck);
+    }
+
+    #[test]
+    fn synthetic_worker_ignores_loud_non_speech_chunks_with_low_vad() {
+        let mut factory = SyntheticWorkerFactory;
+        let mut session = factory
+            .create_session(&WorkerInitConfig {
+                profile_id: "streaming-en".to_owned(),
+                model_dir: PathBuf::from("C:/Models/streaming-en"),
+                execution_provider: ExecutionProvider::Cpu,
+                enable_remote_diarization: false,
+                enable_overlap_separation: false,
+                diarization_dir: None,
+                separation_dir: None,
+            })
+            .expect("create synthetic session");
+
+        let mut noise = tone_chunk(AudioSource::Mic, 100);
+        noise.vad_probability = 0.05;
+        noise.vad_speech = false;
+        assert_eq!(
+            session
+                .process_audio(&noise)
+                .expect("process non-speech noise"),
+            Vec::new()
+        );
+        assert_eq!(session.flush().expect("flush"), Vec::new());
     }
 }

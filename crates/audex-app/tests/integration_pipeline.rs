@@ -28,6 +28,7 @@ use audex_core::migrations::MigrationRunner;
 use audex_core::pipeline::{
     AUTO_START_LISTENING_NOTE, AutoStartPolicy, ListeningState, MAX_GPU_FALLBACK_BODY_CHARS,
     SessionCoordinator, SessionPaths, append_auto_start_note,
+    is_non_speech_or_degenerate_repetition,
 };
 use audex_core::ports::{
     AudioSource, DualAudioFrame, InferenceBackend, NotificationLevel, PortError, SpeakerLabel,
@@ -39,8 +40,8 @@ use audex_inference::{
     ChildWorkerBackend, DownloadError, ENV_SYNTHETIC_WORKER, EnergyVad, IpcAudioChunk,
     SyntheticWorkerFactory, WorkerEngineFactory, WorkerInitConfig, WorkerLaunchSpec, WorkerSession,
     delete_installed_profile, import_offline_profile, is_profile_installed,
-    is_profile_spec_installed, is_whisper_non_speech_hallucination, resolve_whisper_fp32_ep_plan,
-    sanitize_ort_error_summary, verify_installed_profile,
+    is_profile_spec_installed, resolve_whisper_fp32_ep_plan, sanitize_ort_error_summary,
+    verify_installed_profile,
 };
 use audex_ui::{PNG_MAGIC, WarpOverlayPresenter};
 use jiff::ZonedDateTime;
@@ -965,7 +966,7 @@ impl InferenceBackend for SyntheticSessionBackend {
     fn process_frame(
         &mut self,
         frame: &DualAudioFrame,
-        _vad: VadFrameDecision,
+        vad: VadFrameDecision,
     ) -> Result<Vec<UtteranceEvent>, PortError> {
         let Some(session) = self.session.as_mut() else {
             return Err(PortError::Inference(
@@ -975,6 +976,8 @@ impl InferenceBackend for SyntheticSessionBackend {
         let chunk = IpcAudioChunk {
             source: frame.source,
             timestamp_ms: frame.timestamp_ms,
+            vad_probability: vad.probability,
+            vad_speech: vad.is_speech,
             samples: frame.samples.clone(),
         };
         let responses = session.process_audio(&chunk).map_err(PortError::from)?;
@@ -1487,7 +1490,7 @@ fn list_txt_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Cross-crate test backend combining worker hysteresis RMS gating (`>= 0.008` for 3 onset frames)
-/// with [`is_whisper_non_speech_hallucination`] from `audex-inference`.
+/// with [`is_non_speech_or_degenerate_repetition`] from `audex-core`.
 struct WhisperFilteredHysteresisBackend {
     running: bool,
     start_count: usize,
@@ -1549,7 +1552,7 @@ impl InferenceBackend for WhisperFilteredHysteresisBackend {
         let Some(raw_text) = self.scripted_decodes.pop_front() else {
             return Ok(Vec::new());
         };
-        if is_whisper_non_speech_hallucination(&raw_text) {
+        if is_non_speech_or_degenerate_repetition(&raw_text) {
             self.filtered_hallucinations += 1;
             return Ok(Vec::new());
         }

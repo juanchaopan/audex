@@ -307,6 +307,8 @@ fn run_synthetic_worker_ipc_roundtrip(
         &IpcAudioChunk {
             source: AudioSource::Mic,
             timestamp_ms: 100,
+            vad_probability: 0.90,
+            vad_speech: true,
             samples: tone(440.0),
         },
     )
@@ -316,6 +318,8 @@ fn run_synthetic_worker_ipc_roundtrip(
         &IpcAudioChunk {
             source: AudioSource::System,
             timestamp_ms: 200,
+            vad_probability: 0.90,
+            vad_speech: true,
             samples: tone(520.0),
         },
     )

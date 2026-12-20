@@ -887,7 +887,7 @@ impl InferenceBackend for ChildWorkerBackend {
     fn process_frame(
         &mut self,
         frame: &DualAudioFrame,
-        _vad: VadFrameDecision,
+        vad: VadFrameDecision,
     ) -> Result<Vec<UtteranceEvent>, PortError> {
         let mut events = Vec::new();
 
@@ -919,6 +919,7 @@ impl InferenceBackend for ChildWorkerBackend {
                 stdin.as_mut(),
                 frame.source,
                 frame.timestamp_ms,
+                vad,
                 &frame.samples,
             )
         };
@@ -935,6 +936,7 @@ impl InferenceBackend for ChildWorkerBackend {
                 stdin.as_mut(),
                 frame.source,
                 frame.timestamp_ms,
+                vad,
                 &frame.samples,
             )
             .map_err(|retry_err| {
@@ -1314,7 +1316,12 @@ mod tests {
                                 AudioSource::Mic => SpeakerLabel::Mic,
                                 AudioSource::System => SpeakerLabel::Speaker(1),
                             };
-                            buffered_text = Some(format!("samples={}", chunk.samples.len()));
+                            buffered_text = Some(format!(
+                                "samples={} vad={:.2}/{}",
+                                chunk.samples.len(),
+                                chunk.vad_probability,
+                                chunk.vad_speech
+                            ));
                             let _ = write_response(
                                 &mut worker_tx,
                                 &WorkerResponse::Partial {
@@ -1429,7 +1436,7 @@ mod tests {
         assert!(
             flushed
                 .iter()
-                .any(|e| e.is_final && e.text == "samples=160")
+                .any(|e| e.is_final && e.text == "samples=160 vad=0.90/true")
         );
 
         backend.shutdown_worker().expect("shutdown_worker");
@@ -1464,7 +1471,7 @@ mod tests {
         assert!(
             flushed
                 .iter()
-                .any(|e| e.is_final && e.text == "samples=160")
+                .any(|e| e.is_final && e.text == "samples=160 vad=0.90/true")
         );
         slow_backend.shutdown_worker().expect("shutdown");
 
