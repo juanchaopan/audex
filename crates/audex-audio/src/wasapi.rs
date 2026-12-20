@@ -31,6 +31,7 @@ use windows::Win32::System::Com::{
 use windows_core::PWSTR;
 
 use crate::aec::DualAecProcessor;
+use crate::noise_filter::MicNoiseFilter;
 use crate::resampler::{
     MAX_SUPPORTED_SAMPLE_RATE_HZ, MIN_SUPPORTED_SAMPLE_RATE_HZ, MonoResampler, ResamplerError,
     SILENCE_DBFS, SampleFormat, TARGET_SAMPLE_RATE_HZ, VAD_FRAME_DURATION_MS, VAD_FRAME_SAMPLES,
@@ -56,7 +57,8 @@ const IDLE_METER_RESET_MS: u64 = 150;
 /// Maximum sleep slice while backing off or suspended so stop/hot-plug wakes promptly.
 const WAKE_POLL_SLICE_MS: u64 = 20;
 
-/// Snapshot of live microphone (post-AEC3) and system playback RMS levels and active device names.
+/// Snapshot of live microphone (post-AEC3 and post-[`MicNoiseFilter`]) and system playback RMS
+/// levels and active device names.
 ///
 /// Read lock-free for RMS meters while active device names update only on device open/loss.
 #[derive(Debug, Clone, PartialEq)]
@@ -866,12 +868,15 @@ fn sleep_interruptible(
     }
 }
 
-/// Runs the dedicated `!Send` WebRTC AEC3 processing thread (`audex-aec`).
+/// Runs the dedicated `!Send` WebRTC AEC3 + microphone noise-filter thread (`audex-aec`).
 ///
 /// Consumes epoch-tagged `16 kHz` mono frames and in-band reset barriers from WASAPI capture
-/// threads and lifecycle hooks, drops stale pre-reset frames, resets AEC3 state whenever
-/// `CaptureControl::aec_reset_epoch` advances (device switch, loss, recovery, or OS suspend/wake),
-/// updates live post-AEC `Mic` and `System` RMS telemetry, and emits processed frames non-blockingly.
+/// threads and lifecycle hooks, drops stale pre-reset frames, resets AEC3 and [`MicNoiseFilter`]
+/// state whenever `CaptureControl::aec_reset_epoch` advances (device switch, loss, recovery, or
+/// OS suspend/wake), applies always-on microphone high-pass and stationary spectral noise
+/// preprocessing unconditionally to emitted `Mic` frames (leaving `System` frames untouched),
+/// updates live post-filter `Mic` and `System` RMS telemetry, and emits processed frames
+/// non-blockingly.
 fn run_aec_worker(
     control: &CaptureControl,
     telemetry: &AudioTelemetry,
@@ -888,6 +893,7 @@ fn run_aec_worker(
             None
         }
     };
+    let mut mic_noise_filter = MicNoiseFilter::new();
     let mut last_reset_epoch = control.aec_reset_epoch();
 
     while !control.is_stopped() {
@@ -898,6 +904,7 @@ fn run_aec_worker(
                     control,
                     &mut last_reset_epoch,
                     &mut processor,
+                    &mut mic_noise_filter,
                     telemetry,
                     out_frame_tx,
                 );
@@ -907,6 +914,7 @@ fn run_aec_worker(
                     control.aec_reset_epoch(),
                     &mut last_reset_epoch,
                     &mut processor,
+                    &mut mic_noise_filter,
                 );
             }
             Err(RecvTimeoutError::Disconnected) => break,
@@ -918,6 +926,7 @@ fn apply_aec_reset(
     target_epoch: u64,
     last_reset_epoch: &mut u64,
     processor: &mut Option<DualAecProcessor>,
+    mic_noise_filter: &mut MicNoiseFilter,
 ) {
     if target_epoch > *last_reset_epoch {
         *last_reset_epoch = target_epoch;
@@ -928,6 +937,7 @@ fn apply_aec_reset(
             );
             proc.reset();
         }
+        mic_noise_filter.reset();
     }
 }
 
@@ -936,6 +946,7 @@ fn handle_aec_message(
     control: &CaptureControl,
     last_reset_epoch: &mut u64,
     processor: &mut Option<DualAecProcessor>,
+    mic_noise_filter: &mut MicNoiseFilter,
     telemetry: &AudioTelemetry,
     out_frame_tx: &Sender<DualAudioFrame>,
 ) {
@@ -945,31 +956,48 @@ fn handle_aec_message(
     let current_aec_epoch = control.aec_reset_epoch();
     match message {
         AecWorkerMessage::Reset { epoch } => {
-            apply_aec_reset(epoch.max(current_aec_epoch), last_reset_epoch, processor);
+            apply_aec_reset(
+                epoch.max(current_aec_epoch),
+                last_reset_epoch,
+                processor,
+                mic_noise_filter,
+            );
         }
         AecWorkerMessage::Frame { epoch, frame } => {
             let current_source_epoch = control.source_epoch(frame.source);
             if epoch < current_source_epoch {
-                apply_aec_reset(control.aec_reset_epoch(), last_reset_epoch, processor);
+                apply_aec_reset(
+                    control.aec_reset_epoch(),
+                    last_reset_epoch,
+                    processor,
+                    mic_noise_filter,
+                );
                 return;
             }
-            apply_aec_reset(current_aec_epoch, last_reset_epoch, processor);
+            apply_aec_reset(
+                current_aec_epoch,
+                last_reset_epoch,
+                processor,
+                mic_noise_filter,
+            );
             if let Some(proc) = processor.as_mut() {
                 for processed in proc.process_frame(frame) {
-                    emit_processed_frame(processed, telemetry, out_frame_tx);
+                    emit_processed_frame(processed, mic_noise_filter, telemetry, out_frame_tx);
                 }
             } else {
-                emit_processed_frame(frame, telemetry, out_frame_tx);
+                emit_processed_frame(frame, mic_noise_filter, telemetry, out_frame_tx);
             }
         }
     }
 }
 
 fn emit_processed_frame(
-    frame: DualAudioFrame,
+    mut frame: DualAudioFrame,
+    mic_noise_filter: &mut MicNoiseFilter,
     telemetry: &AudioTelemetry,
     out_frame_tx: &Sender<DualAudioFrame>,
 ) {
+    mic_noise_filter.process_frame(&mut frame);
     telemetry.set_rms_dbfs(frame.source, frame.rms_dbfs);
     let dropped_counter = telemetry.dropped_counter(frame.source);
     let _ = send_non_blocking(out_frame_tx, frame, dropped_counter);
@@ -1822,6 +1850,7 @@ mod tests {
         sample_rate_hz: u32,
         invalidate_after_reads: Option<usize>,
         sample_value: f32,
+        tone_hz: Option<f32>,
         samples_per_read: usize,
         stop_delivering_after_reads: Option<usize>,
         fail_session_starts: usize,
@@ -1836,6 +1865,7 @@ mod tests {
                 sample_rate_hz: TARGET_SAMPLE_RATE_HZ,
                 invalidate_after_reads: None,
                 sample_value: 0.25,
+                tone_hz: None,
                 samples_per_read: VAD_FRAME_SAMPLES,
                 stop_delivering_after_reads: None,
                 fail_session_starts: 0,
@@ -1849,6 +1879,7 @@ mod tests {
         device_name: String,
         sample_rate_hz: u32,
         reads_done: usize,
+        sample_index: usize,
     }
 
     impl CaptureEndpoint for SyntheticEndpoint {
@@ -1888,11 +1919,26 @@ mod tests {
                 return Ok(ReadStatus::NoPacketYet);
             }
             let val = guard.sample_value;
+            let tone_hz = guard.tone_hz;
             let count = guard.samples_per_read;
             drop(guard);
 
             self.reads_done += 1;
-            out_mono.extend(std::iter::repeat_n(val, count));
+            if let Some(freq_hz) = tone_hz {
+                #[allow(clippy::cast_precision_loss)]
+                let sr = self.sample_rate_hz as f32;
+                let base = self.sample_index;
+                out_mono.reserve(count);
+                for offset in 0..count {
+                    #[allow(clippy::cast_precision_loss)]
+                    let t = ((base + offset) as f32) / sr;
+                    let env = 0.65 + 0.35 * (std::f32::consts::TAU * 4.0 * t).sin();
+                    out_mono.push(val * env * (std::f32::consts::TAU * freq_hz * t).sin());
+                }
+                self.sample_index = self.sample_index.saturating_add(count);
+            } else {
+                out_mono.extend(std::iter::repeat_n(val, count));
+            }
             Ok(ReadStatus::Data)
         }
 
@@ -1946,6 +1992,7 @@ mod tests {
                 device_name: guard.device_name.clone(),
                 sample_rate_hz: guard.sample_rate_hz,
                 reads_done: 0,
+                sample_index: 0,
             })
         }
 
@@ -2575,7 +2622,8 @@ mod tests {
         let mic_state = Arc::new(Mutex::new(SyntheticDeviceState {
             device_id: "mic-aec".to_owned(),
             device_name: "Desk Mic".to_owned(),
-            sample_value: 0.25,
+            sample_value: 0.65,
+            tone_hz: Some(1_000.0),
             ..SyntheticDeviceState::default()
         }));
         let system_state = Arc::new(Mutex::new(SyntheticDeviceState {
@@ -2667,16 +2715,31 @@ mod tests {
         }
     }
 
+    fn expected_filtered_mic_frame(frame: &DualAudioFrame) -> DualAudioFrame {
+        let mut expected = frame.clone();
+        MicNoiseFilter::new().process_frame(&mut expected);
+        expected
+    }
+
     fn drain_aec_test_messages(
         raw_rx: &Receiver<AecWorkerMessage>,
         control: &CaptureControl,
         last_reset_epoch: &mut u64,
         processor: &mut Option<DualAecProcessor>,
+        mic_noise_filter: &mut MicNoiseFilter,
         telemetry: &AudioTelemetry,
         out_tx: &Sender<DualAudioFrame>,
     ) {
         while let Ok(msg) = raw_rx.try_recv() {
-            handle_aec_message(msg, control, last_reset_epoch, processor, telemetry, out_tx);
+            handle_aec_message(
+                msg,
+                control,
+                last_reset_epoch,
+                processor,
+                mic_noise_filter,
+                telemetry,
+                out_tx,
+            );
         }
     }
 
@@ -2692,6 +2755,7 @@ mod tests {
         );
         let telemetry = AudioTelemetry::default();
         let mut processor = Some(DualAecProcessor::new().expect("construct DualAecProcessor"));
+        let mut mic_noise_filter = MicNoiseFilter::new();
         let mut last_reset_epoch = control.aec_reset_epoch();
         assert_eq!(last_reset_epoch, 0);
 
@@ -2716,6 +2780,7 @@ mod tests {
             &control,
             &mut last_reset_epoch,
             &mut processor,
+            &mut mic_noise_filter,
             &telemetry,
             &out_tx,
         );
@@ -2727,8 +2792,8 @@ mod tests {
         );
         assert_eq!(
             out_rx.try_recv().expect("post-loss Mic frame emitted"),
-            post_loss_mic,
-            "post-loss Mic frame must pass through bit-for-bit in idle bypass"
+            expected_filtered_mic_frame(&post_loss_mic),
+            "post-loss Mic frame must bypass AEC3 and pass through a freshly reset MicNoiseFilter"
         );
         assert!(out_rx.try_recv().is_err());
 
@@ -2747,6 +2812,7 @@ mod tests {
             &control,
             &mut last_reset_epoch,
             &mut processor,
+            &mut mic_noise_filter,
             &telemetry,
             &out_tx,
         );
@@ -2779,6 +2845,7 @@ mod tests {
             &control,
             &mut last_reset_epoch,
             &mut processor,
+            &mut mic_noise_filter,
             &telemetry,
             &out_tx,
         );
@@ -2793,7 +2860,7 @@ mod tests {
         assert_eq!(proc_ref.buffered_render_samples(), 0);
         assert_eq!(
             out_rx.try_recv().expect("post-switch Mic frame emitted"),
-            post_switch_mic
+            expected_filtered_mic_frame(&post_switch_mic)
         );
         assert!(out_rx.try_recv().is_err());
     }
@@ -2807,6 +2874,7 @@ mod tests {
         control: CaptureControl,
         telemetry: AudioTelemetry,
         processor: Option<DualAecProcessor>,
+        mic_noise_filter: MicNoiseFilter,
         last_reset_epoch: u64,
     }
 
@@ -2830,6 +2898,7 @@ mod tests {
                 control,
                 telemetry: AudioTelemetry::default(),
                 processor: Some(DualAecProcessor::new().expect("construct DualAecProcessor")),
+                mic_noise_filter: MicNoiseFilter::new(),
                 last_reset_epoch,
             }
         }
@@ -2846,6 +2915,7 @@ mod tests {
                 &self.control,
                 &mut self.last_reset_epoch,
                 &mut self.processor,
+                &mut self.mic_noise_filter,
                 &self.telemetry,
                 &self.out_tx,
             );
@@ -2938,8 +3008,8 @@ mod tests {
         assert_eq!(h.processor().buffered_render_samples(), 0);
         assert_eq!(
             h.out_rx.try_recv().expect("healthy Mic frame emitted"),
-            healthy_mic,
-            "healthy Mic frame must pass through bit-for-bit in idle bypass after AEC3 reset"
+            expected_filtered_mic_frame(&healthy_mic),
+            "healthy Mic frame must bypass AEC3 and pass through a freshly reset MicNoiseFilter"
         );
         assert!(
             h.out_rx.try_recv().is_err(),
@@ -3034,8 +3104,56 @@ mod tests {
         assert!(!h.processor().is_aec_active());
         assert_eq!(
             h.out_rx.try_recv().expect("post-wake Mic frame emitted"),
-            post_wake_mic
+            expected_filtered_mic_frame(&post_wake_mic)
         );
         assert!(h.out_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn aec_worker_applies_mic_noise_filter_even_without_aec3_and_resets_on_epoch() {
+        let mut h = AecWorkerHarness::new();
+        // Simulate AEC3 initialization failure (`processor == None`).
+        h.processor = None;
+
+        // System frame must pass through bit-for-bit untouched.
+        let sys = make_aec_test_frame(AudioSource::System, 0.5, 0);
+        h.send_frame(0, sys.clone());
+        h.drain();
+        assert_eq!(
+            h.out_rx.try_recv().expect("System frame emitted"),
+            sys,
+            "System frame must remain bit-for-bit untouched when AEC3 is unavailable"
+        );
+
+        // Feed 10 DC Mic frames: MicNoiseFilter must still run and attenuate DC, updating telemetry.
+        let mut last_mic_rms = 0.0_f32;
+        for idx in 0..10_u64 {
+            let dc_mic = make_aec_test_frame(AudioSource::Mic, 0.4, (idx + 1) * 32);
+            h.send_frame(0, dc_mic);
+            h.drain();
+            let emitted = h.out_rx.try_recv().expect("filtered Mic frame emitted");
+            assert_eq!(emitted.source, AudioSource::Mic);
+            assert!((emitted.rms_dbfs - compute_rms_dbfs(&emitted.samples)).abs() < 1e-4);
+            last_mic_rms = emitted.rms_dbfs;
+        }
+        assert!(
+            last_mic_rms < -40.0,
+            "MicNoiseFilter must attenuate DC even when AEC3 is unavailable; got {last_mic_rms:.2} dBFS"
+        );
+        assert!(
+            (h.telemetry.snapshot().mic_dbfs - last_mic_rms).abs() < 1e-4,
+            "telemetry mic_dbfs must reflect post-MicNoiseFilter RMS"
+        );
+
+        // Epoch reset must reset MicNoiseFilter even when AEC3 processor is None.
+        let new_epoch = h.control.bump_aec_reset_epoch();
+        let probe = make_aec_test_frame(AudioSource::Mic, 0.3, 400);
+        h.send_frame(new_epoch, probe.clone());
+        h.drain();
+        assert_eq!(
+            h.out_rx.try_recv().expect("post-reset Mic frame emitted"),
+            expected_filtered_mic_frame(&probe),
+            "apply_aec_reset must reset MicNoiseFilter even when AEC3 is unavailable"
+        );
     }
 }
