@@ -4195,4 +4195,214 @@ mod tests {
         assert!(snaps[0].visible);
         assert!(!snaps[1].visible);
     }
+
+    #[test]
+    fn brief_non_speech_chime_under_four_frames_does_not_wake_transcription() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let output_dir = temp.path().join("Transcripts");
+        fs::create_dir_all(&output_dir).expect("create output dir");
+
+        let config = AppConfig {
+            listening_mode: crate::config::ListeningMode::VoiceActivated,
+            output_dir: Some(output_dir),
+            ..AppConfig::default()
+        };
+
+        let mut vad = MockVoiceActivityDetector::new();
+        let mut vad_seq = Sequence::new();
+        vad.expect_reset()
+            .times(1)
+            .in_sequence(&mut vad_seq)
+            .return_const(());
+        // Three consecutive 32 ms chime frames (96 ms < 4-frame 128 ms onset confirmation).
+        vad.expect_speech_probability_for()
+            .times(3)
+            .in_sequence(&mut vad_seq)
+            .returning(|_, _| Ok(0.85));
+        // Followed by non-speech frames that reset the onset counter.
+        vad.expect_speech_probability_for()
+            .times(3)
+            .in_sequence(&mut vad_seq)
+            .returning(|_, _| Ok(0.05));
+
+        let worker_starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let start_counter = Arc::clone(&worker_starts);
+        let mut inference = MockInferenceBackend::new();
+        inference.expect_ensure_started().returning(move |_| {
+            start_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        inference
+            .expect_process_frame()
+            .returning(|_| Ok(Vec::new()));
+
+        let mut overlay = MockOverlayPresenter::new();
+        overlay.expect_present().returning(|_| Ok(()));
+
+        let mut tray = MockTrayNotifier::new();
+        tray.expect_set_state().returning(|_, _| Ok(()));
+        tray.expect_notify().returning(|_| Ok(()));
+
+        let mut coord = SessionCoordinator::new(
+            config,
+            test_paths(temp.path()),
+            vad,
+            inference,
+            overlay,
+            tray,
+        )
+        .with_clock(fixed_clock(FIXED_UTC));
+
+        coord.start_listening(true).expect("start Auto-listen");
+        assert_eq!(coord.state(), &ListeningState::Monitoring);
+
+        for idx in 0_u64..6 {
+            let level = if idx < 3 { 0.45 } else { 0.01 };
+            coord
+                .on_audio_frame(audio_frame(AudioSource::Mic, 1_000 + idx * 32, level))
+                .expect("process frame");
+            assert_eq!(
+                coord.state(),
+                &ListeningState::Monitoring,
+                "brief 3-frame chime must keep coordinator in Monitoring (frame {idx})"
+            );
+        }
+
+        assert_eq!(
+            worker_starts.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "brief 3-frame chime must never start the inference worker"
+        );
+    }
+
+    fn hallucination_frame_events(timestamp_ms: u64) -> Vec<UtteranceEvent> {
+        let cases: &[(u64, &str, bool)] = &[
+            (1_096, "Thank you. Thank you. Thank you. Thank you.", false),
+            (1_128, "Thank you. Thank you. Thank you. Thank you.", true),
+            (1_160, "the the the the the", false),
+            (1_192, "the the the the the", true),
+            (1_224, "谢谢观看谢谢观看谢谢观看", false),
+            (1_256, "谢谢观看谢谢观看谢谢观看", true),
+            (1_288, "[MUSIC]", false),
+            (1_320, "[MUSIC]", true),
+        ];
+        cases
+            .iter()
+            .filter(|&&(ts, _, _)| ts == timestamp_ms)
+            .map(|&(ts, text, is_final)| {
+                utterance(
+                    AudioSource::Mic,
+                    SpeakerLabel::Mic,
+                    text,
+                    is_final,
+                    false,
+                    ts,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn degenerate_repetitive_hallucinations_suppress_subtitles_file_and_notification() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let output_dir = temp.path().join("Transcripts");
+        fs::create_dir_all(&output_dir).expect("create output dir");
+        let paths = test_paths(temp.path());
+        let fallback_dir = paths.fallback_output_dir.clone();
+
+        let config = AppConfig {
+            listening_mode: crate::config::ListeningMode::VoiceActivated,
+            output_dir: Some(output_dir.clone()),
+            session_silence_timeout_secs: 30,
+            ..AppConfig::default()
+        };
+
+        let mut vad = MockVoiceActivityDetector::new();
+        vad.expect_reset().times(1).return_const(());
+        vad.expect_speech_probability_for()
+            .returning(|_, _| Ok(0.90));
+
+        let mut inference = MockInferenceBackend::new();
+        inference.expect_ensure_started().returning(|_| Ok(()));
+        inference
+            .expect_process_frame()
+            .returning(|frame| Ok(hallucination_frame_events(frame.timestamp_ms)));
+        inference
+            .expect_flush_session()
+            .returning(|| Ok(Vec::new()));
+
+        let overlay_snapshots = Arc::new(Mutex::new(Vec::new()));
+        let snap_log = Arc::clone(&overlay_snapshots);
+        let mut overlay = MockOverlayPresenter::new();
+        overlay.expect_present().returning(move |snap| {
+            snap_log.lock().expect("lock snapshots").push(snap.clone());
+            Ok(())
+        });
+
+        let tray_notes = Arc::new(Mutex::new(Vec::new()));
+        let note_log = Arc::clone(&tray_notes);
+        let mut tray = MockTrayNotifier::new();
+        tray.expect_set_state().returning(|_, _| Ok(()));
+        tray.expect_notify().returning(move |note| {
+            note_log.lock().expect("lock tray notes").push(note.clone());
+            Ok(())
+        });
+
+        let mut coord = SessionCoordinator::new(config, paths, vad, inference, overlay, tray)
+            .with_clock(fixed_clock(FIXED_UTC));
+
+        coord.start_listening(true).expect("start Auto-listen");
+
+        // Feed 11 consecutive 32 ms speech frames so 4-frame onset confirms and all scripted
+        // Partial + Final hallucination events are delivered.
+        for idx in 0_u64..11 {
+            coord
+                .on_audio_frame(audio_frame(AudioSource::Mic, 1_000 + idx * 32, 0.4))
+                .expect("process speech frame");
+        }
+        assert_eq!(coord.state(), &ListeningState::Transcribing);
+
+        let close = coord
+            .on_tick(1_320 + 30_000)
+            .expect("close session on silence timeout");
+        assert!(close.close_session && close.hide_overlay);
+        assert_eq!(coord.state(), &ListeningState::Monitoring);
+
+        let forbidden_snippets = ["Thank you.", "the the", "谢谢观看", "[MUSIC]"];
+        let presented_hallucinations: Vec<String> = overlay_snapshots
+            .lock()
+            .expect("read snapshots")
+            .iter()
+            .flat_map(|snap| snap.lines.iter())
+            .filter(|line| {
+                forbidden_snippets
+                    .iter()
+                    .any(|snippet| line.text.contains(snippet))
+            })
+            .map(|line| line.text.clone())
+            .collect();
+        assert!(
+            presented_hallucinations.is_empty(),
+            "degenerate hallucinations must never be presented in subtitles, got: {presented_hallucinations:?}"
+        );
+        assert!(coord.current_transcript_path().is_none());
+        assert_eq!(
+            count_txt_files(&output_dir),
+            0,
+            "degenerate hallucinations must not create .txt files in output_dir"
+        );
+        assert_eq!(
+            count_txt_files(&fallback_dir),
+            0,
+            "degenerate hallucinations must not create .txt files in fallback_dir"
+        );
+        assert!(
+            tray_notes
+                .lock()
+                .expect("read tray notes")
+                .iter()
+                .all(|note| note.title != "Transcript Saved"),
+            "degenerate hallucinations must not post a Transcript Saved notification"
+        );
+    }
 }
