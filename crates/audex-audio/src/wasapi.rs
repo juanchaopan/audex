@@ -57,6 +57,19 @@ const IDLE_METER_RESET_MS: u64 = 150;
 /// Maximum sleep slice while backing off or suspended so stop/hot-plug wakes promptly.
 const WAKE_POLL_SLICE_MS: u64 = 20;
 
+/// Maximum number of `32 ms` zero-filled tail frames synthesized for idle `System` loopback
+/// playback (`64 * 32 ms = 2,048 ms`), comfortably exceeding both WebRTC AEC3's `1,000 ms`
+/// idle hangover and worker ASR's `640 ms` endpointing silence threshold without emitting endless
+/// synthetic frames during standby.
+const SYSTEM_IDLE_TAIL_SILENCE_FRAMES: usize = 64;
+
+/// Maximum synthetic silence frames emitted on a single wake when catching up after OS sleep.
+const MAX_IDLE_SILENCE_CATCHUP_FRAMES: usize = 4;
+
+/// Idle poll timeout for the dedicated `audex-aec` thread; shutdown wakes immediately via
+/// [`AecWorkerMessage::Stop`].
+const AEC_IDLE_POLL_MS: u64 = 100;
+
 /// Snapshot of live microphone (post-AEC3 and post-[`MicNoiseFilter`]) and system playback RMS
 /// levels and active device names.
 ///
@@ -104,7 +117,7 @@ impl Default for DualCaptureConfig {
             event_channel_capacity: DEFAULT_EVENT_CHANNEL_CAPACITY,
             initial_retry_backoff_ms: 200,
             max_retry_backoff_ms: 2_000,
-            poll_interval_ms: 10,
+            poll_interval_ms: 14,
         }
     }
 }
@@ -193,6 +206,8 @@ enum AecWorkerMessage {
     Frame { epoch: u64, frame: DualAudioFrame },
     /// Explicit in-band reset barrier emitted on device open/switch/loss or OS suspend/wake.
     Reset { epoch: u64 },
+    /// Shutdown wakeup sentinel emitted by [`CaptureControl::signal_stop`].
+    Stop,
 }
 
 /// Shared atomic control flags coordinating shutdown, hot-plug rebinds, AEC resets, and sleep/wake.
@@ -249,6 +264,9 @@ impl CaptureControl {
 
     pub(crate) fn signal_stop(&self) {
         self.stop.store(true, Ordering::Release);
+        if let Some(tx) = &self.aec_tx {
+            let _ = tx.try_send(AecWorkerMessage::Stop);
+        }
     }
 
     #[inline]
@@ -471,6 +489,9 @@ trait CaptureEndpoint {
     fn device_id(&self) -> &str;
     fn device_name(&self) -> &str;
     fn sample_rate_hz(&self) -> u32;
+    fn drains_to_empty(&self) -> bool {
+        false
+    }
     fn read_packets(
         &mut self,
         out_mono: &mut Vec<f32>,
@@ -707,8 +728,8 @@ fn pump_endpoint_loop<S: EndpointSession>(
     produced_frames: &mut Vec<Vec<f32>>,
 ) -> Result<(), EndpointError> {
     let mut last_packet_at = Instant::now();
-    let mut had_recent_audio = false;
-    let mut last_silence_emit_at: Option<Instant> = None;
+    let mut idle_silence_frames_remaining = 0_usize;
+    let mut next_silence_emit_at: Option<Instant> = None;
 
     while !control.is_stopped() && !control.is_suspended() {
         if control.take_rebind(source) {
@@ -737,8 +758,8 @@ fn pump_endpoint_loop<S: EndpointSession>(
         match endpoint.read_packets(scratch_mono, control)? {
             ReadStatus::Data => {
                 last_packet_at = Instant::now();
-                had_recent_audio = true;
-                last_silence_emit_at = None;
+                idle_silence_frames_remaining = SYSTEM_IDLE_TAIL_SILENCE_FRAMES;
+                next_silence_emit_at = None;
                 produced_frames.clear();
                 resampler.push_mono_into(scratch_mono, produced_frames)?;
                 let now_ms = control.elapsed_ms();
@@ -751,15 +772,39 @@ fn pump_endpoint_loop<S: EndpointSession>(
                     telemetry,
                     frame_tx,
                 );
+                if endpoint.drains_to_empty() && !control.is_stopped() && !control.is_suspended() {
+                    thread::sleep(Duration::from_millis(poll_interval_ms.max(1)));
+                }
             }
             ReadStatus::NoPacketYet => {
                 if last_packet_at.elapsed() >= Duration::from_millis(IDLE_METER_RESET_MS) {
                     telemetry.set_rms_dbfs(source, SILENCE_DBFS);
 
-                    if source == AudioSource::System && had_recent_audio {
+                    if source == AudioSource::System && idle_silence_frames_remaining > 0 {
+                        let frame_step = Duration::from_millis(VAD_FRAME_DURATION_MS);
                         produced_frames.clear();
                         resampler.flush_tail_zero_padded(produced_frames)?;
+                        if produced_frames.is_empty() {
+                            let now = Instant::now();
+                            let mut due = next_silence_emit_at.unwrap_or(now);
+                            let max_batch =
+                                idle_silence_frames_remaining.min(MAX_IDLE_SILENCE_CATCHUP_FRAMES);
+                            while now >= due && produced_frames.len() < max_batch {
+                                produced_frames.push(vec![0.0_f32; VAD_FRAME_SAMPLES]);
+                                due += frame_step;
+                            }
+                            if !produced_frames.is_empty() {
+                                if due < now {
+                                    due = now + frame_step;
+                                }
+                                next_silence_emit_at = Some(due);
+                            }
+                        } else {
+                            next_silence_emit_at = Some(Instant::now() + frame_step);
+                        }
+
                         if !produced_frames.is_empty() {
+                            let emitted = produced_frames.len();
                             let now_ms = control.elapsed_ms();
                             emit_produced_frames(
                                 source,
@@ -770,22 +815,11 @@ fn pump_endpoint_loop<S: EndpointSession>(
                                 telemetry,
                                 frame_tx,
                             );
-                            last_silence_emit_at = Some(Instant::now());
-                        } else if last_silence_emit_at.is_none_or(|t| {
-                            t.elapsed() >= Duration::from_millis(VAD_FRAME_DURATION_MS)
-                        }) {
-                            produced_frames.push(vec![0.0_f32; VAD_FRAME_SAMPLES]);
-                            let now_ms = control.elapsed_ms();
-                            emit_produced_frames(
-                                source,
-                                frame_epoch,
-                                produced_frames,
-                                now_ms,
-                                last_emitted_ts_ms,
-                                telemetry,
-                                frame_tx,
-                            );
-                            last_silence_emit_at = Some(Instant::now());
+                            idle_silence_frames_remaining =
+                                idle_silence_frames_remaining.saturating_sub(emitted);
+                            if idle_silence_frames_remaining == 0 {
+                                next_silence_emit_at = None;
+                            }
                         }
                     }
                 }
@@ -883,6 +917,22 @@ fn run_aec_worker(
     raw_frame_rx: &Receiver<AecWorkerMessage>,
     out_frame_tx: &Sender<DualAudioFrame>,
 ) {
+    run_aec_worker_with_poll_timeout(
+        control,
+        telemetry,
+        raw_frame_rx,
+        out_frame_tx,
+        Duration::from_millis(AEC_IDLE_POLL_MS),
+    );
+}
+
+fn run_aec_worker_with_poll_timeout(
+    control: &CaptureControl,
+    telemetry: &AudioTelemetry,
+    raw_frame_rx: &Receiver<AecWorkerMessage>,
+    out_frame_tx: &Sender<DualAudioFrame>,
+    idle_poll_timeout: Duration,
+) {
     let mut processor = match DualAecProcessor::new() {
         Ok(proc) => Some(proc),
         Err(err) => {
@@ -897,7 +947,8 @@ fn run_aec_worker(
     let mut last_reset_epoch = control.aec_reset_epoch();
 
     while !control.is_stopped() {
-        match raw_frame_rx.recv_timeout(Duration::from_millis(WAKE_POLL_SLICE_MS)) {
+        match raw_frame_rx.recv_timeout(idle_poll_timeout) {
+            Ok(AecWorkerMessage::Stop) | Err(RecvTimeoutError::Disconnected) => break,
             Ok(message) => {
                 handle_aec_message(
                     message,
@@ -917,7 +968,6 @@ fn run_aec_worker(
                     &mut mic_noise_filter,
                 );
             }
-            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
 }
@@ -955,6 +1005,7 @@ fn handle_aec_message(
     // before `aec_reset_epoch`.
     let current_aec_epoch = control.aec_reset_epoch();
     match message {
+        AecWorkerMessage::Stop => {}
         AecWorkerMessage::Reset { epoch } => {
             apply_aec_reset(
                 epoch.max(current_aec_epoch),
@@ -1624,6 +1675,10 @@ impl CaptureEndpoint for WasapiEndpoint {
 
     fn sample_rate_hz(&self) -> u32 {
         self.mix_format.sample_rate_hz
+    }
+
+    fn drains_to_empty(&self) -> bool {
+        true
     }
 
     fn read_packets(
@@ -3154,6 +3209,170 @@ mod tests {
             h.out_rx.try_recv().expect("post-reset Mic frame emitted"),
             expected_filtered_mic_frame(&probe),
             "apply_aec_reset must reset MicNoiseFilter even when AEC3 is unavailable"
+        );
+    }
+
+    #[test]
+    fn repro_idle_system_loopback_stops_synthesizing_endless_zero_frames() {
+        let mic_state = Arc::new(Mutex::new(SyntheticDeviceState {
+            present: false,
+            ..SyntheticDeviceState::default()
+        }));
+        let system_state = Arc::new(Mutex::new(SyntheticDeviceState {
+            device_id: "spk-idle-tail".to_owned(),
+            device_name: "Loopback Idle Tail".to_owned(),
+            sample_value: 0.4,
+            samples_per_read: VAD_FRAME_SAMPLES * 3,
+            stop_delivering_after_reads: Some(1),
+            ..SyntheticDeviceState::default()
+        }));
+        let mut capture = start_synthetic_capture(&mic_state, &system_state);
+
+        let mut system_frames = Vec::new();
+        let deadline = Instant::now() + Duration::from_millis(3_600);
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if let Ok(frame) = capture
+                .frames_receiver()
+                .recv_timeout(remaining.min(Duration::from_millis(50)))
+                && frame.source == AudioSource::System
+            {
+                system_frames.push(frame);
+            }
+        }
+        capture.stop();
+
+        assert!(
+            system_frames.len() >= 35,
+            "expected at least 3 burst frames + >= 32 trailing silent frames for AEC3 hangover and ASR endpointing, got {}",
+            system_frames.len()
+        );
+        assert!(
+            system_frames.len() <= 80,
+            "idle system loopback must stop synthesizing zero frames after a finite tail; got {} frames over 3.6 s",
+            system_frames.len()
+        );
+    }
+
+    #[test]
+    fn idle_system_loopback_resumes_tail_after_new_playback_and_aec_stop_wakes_immediately() {
+        // Part 1: Verify System emits a finite silence tail, goes quiet, and resumes cleanly
+        // with a fresh finite silence tail once new playback arrives.
+        let mic_state = Arc::new(Mutex::new(SyntheticDeviceState {
+            present: false,
+            ..SyntheticDeviceState::default()
+        }));
+        let system_state = Arc::new(Mutex::new(SyntheticDeviceState {
+            device_id: "spk-resume-tail".to_owned(),
+            device_name: "Loopback Resume Tail".to_owned(),
+            sample_value: 0.4,
+            samples_per_read: VAD_FRAME_SAMPLES,
+            stop_delivering_after_reads: Some(1),
+            ..SyntheticDeviceState::default()
+        }));
+        let mut capture = start_synthetic_capture(&mic_state, &system_state);
+
+        let expected_cycle_frames = 1 + SYSTEM_IDLE_TAIL_SILENCE_FRAMES;
+        let assert_cycle = |rx: &Receiver<DualAudioFrame>, label: &str| {
+            let mut frames = Vec::with_capacity(expected_cycle_frames);
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while Instant::now() < deadline && frames.len() < expected_cycle_frames {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if let Ok(frame) = rx.recv_timeout(remaining.min(Duration::from_millis(50)))
+                    && frame.source == AudioSource::System
+                {
+                    frames.push(frame);
+                }
+            }
+            assert_eq!(
+                frames.len(),
+                expected_cycle_frames,
+                "{label} must emit 1 live frame + {SYSTEM_IDLE_TAIL_SILENCE_FRAMES} tail silence frames"
+            );
+            assert!(frames[0].rms_dbfs > -12.0);
+            assert!(
+                frames[1..]
+                    .iter()
+                    .all(|f| (f.rms_dbfs - SILENCE_DBFS).abs() < f32::EPSILON)
+            );
+            assert!(
+                rx.recv_timeout(Duration::from_millis(200)).is_err(),
+                "{label}: idle system loopback must stay quiet once its finite silence tail finishes"
+            );
+        };
+
+        assert_cycle(capture.frames_receiver(), "first playback burst");
+
+        // Resume playback for one more burst and verify live frames + fresh finite tail emit.
+        system_state
+            .lock()
+            .expect("lock system_state")
+            .stop_delivering_after_reads = Some(2);
+
+        assert_cycle(capture.frames_receiver(), "resumed playback burst");
+        capture.stop();
+
+        // Part 2: Verify CaptureControl::signal_stop enqueues AecWorkerMessage::Stop and wakes
+        // a parked `run_aec_worker` immediately (well before the 5 s idle poll timeout elapses).
+        let (check_tx, check_rx) = bounded::<AecWorkerMessage>(4);
+        let (check_event_tx, _check_event_rx) = bounded::<AudioDeviceEvent>(4);
+        let check_control = CaptureControl::with_start_instant_and_aec(
+            check_event_tx,
+            Instant::now(),
+            Some(check_tx),
+        );
+        check_control.signal_stop();
+        assert!(
+            matches!(check_rx.try_recv(), Ok(AecWorkerMessage::Stop)),
+            "signal_stop must enqueue AecWorkerMessage::Stop"
+        );
+
+        let (raw_tx, raw_rx) = bounded::<AecWorkerMessage>(8);
+        let (out_tx, out_rx) = bounded::<DualAudioFrame>(8);
+        let (event_tx, _event_rx) = bounded::<AudioDeviceEvent>(8);
+        let control = Arc::new(CaptureControl::with_start_instant_and_aec(
+            event_tx,
+            Instant::now(),
+            Some(raw_tx.clone()),
+        ));
+        let telemetry = Arc::new(AudioTelemetry::default());
+
+        let worker = {
+            let control = Arc::clone(&control);
+            let telemetry = Arc::clone(&telemetry);
+            thread::spawn(move || {
+                run_aec_worker_with_poll_timeout(
+                    &control,
+                    &telemetry,
+                    &raw_rx,
+                    &out_tx,
+                    Duration::from_secs(5),
+                );
+            })
+        };
+
+        // Wait for one frame round-trip so we know `run_aec_worker` is past initialization and
+        // freshly parked in `recv_timeout(5 s)`.
+        raw_tx
+            .send(AecWorkerMessage::Frame {
+                epoch: 0,
+                frame: make_aec_test_frame(AudioSource::System, 0.0, 0),
+            })
+            .expect("send warmup frame to aec worker");
+        out_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("receive warmup frame from aec worker");
+        thread::sleep(Duration::from_millis(10));
+
+        let stop_start = Instant::now();
+        control.signal_stop();
+        worker.join().expect("join aec worker");
+        let stop_elapsed = stop_start.elapsed();
+        drop(raw_tx);
+
+        assert!(
+            stop_elapsed < Duration::from_secs(1),
+            "signal_stop must wake run_aec_worker immediately ahead of the 5 s idle poll timeout, took {stop_elapsed:?}"
         );
     }
 }

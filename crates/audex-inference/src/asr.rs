@@ -461,9 +461,10 @@ impl ZipformerModel {
         tokens_file: &str,
         plan: &ResolvedEpPlan,
     ) -> Result<Self, InferenceError> {
+        let single_thread_plan = plan.clone().with_intra_threads(1);
         let enc_built = build_session(&model_dir.join(encoder_file), plan)?;
-        let dec_built = build_session(&model_dir.join(decoder_file), plan)?;
-        let join_built = build_session(&model_dir.join(joiner_file), plan)?;
+        let dec_built = build_session(&model_dir.join(decoder_file), &single_thread_plan)?;
+        let join_built = build_session(&model_dir.join(joiner_file), &single_thread_plan)?;
         let tokenizer = TextTokenizer::from_tokens_txt(&model_dir.join(tokens_file))?;
 
         let fallback_reason = enc_built
@@ -1817,10 +1818,15 @@ struct ParakeetTdtModel {
 
 impl ParakeetTdtModel {
     fn load(model_dir: &Path, plan: &ResolvedEpPlan) -> Result<Self, InferenceError> {
-        let cpu_plan = ResolvedEpPlan::cpu_default("parakeet-tdt-0.6b-v3-int8");
+        let cpu_plan =
+            ResolvedEpPlan::cpu_default("parakeet-tdt-0.6b-v3-int8").with_intra_threads(1);
+        let joint_plan = plan.clone().with_intra_threads(1);
         let pre_built = build_session(&model_dir.join("nemo128.onnx"), &cpu_plan)?;
         let enc_built = build_session(&model_dir.join("encoder-model.int8.onnx"), plan)?;
-        let joint_built = build_session(&model_dir.join("decoder_joint-model.int8.onnx"), plan)?;
+        let joint_built = build_session(
+            &model_dir.join("decoder_joint-model.int8.onnx"),
+            &joint_plan,
+        )?;
         let tokenizer = TextTokenizer::from_tokens_txt(&model_dir.join("vocab.txt"))?;
 
         let pre_in0 = pre_built

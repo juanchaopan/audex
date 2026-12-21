@@ -2,7 +2,12 @@
 //! per-profile execution provider (EP) router.
 //!
 //! Enforces the Spike #3 / Spike #21 / `.docs/design/rules.md` Section 4 execution provider policy:
-//! - `silero-vad-v6.3`: always CPU with 1 intra/inter thread and spin-wait disabled.
+//! - All worker sessions disable ONNX Runtime threadpool spin-waiting
+//!   (`session.intra_op.allow_spinning = "0"`, `session.inter_op.allow_spinning = "0"`) and bound
+//!   their intra-op thread count (`1..=MAX_WORKER_INTRA_THREADS`, capped to
+//!   `MAX_GPU_HOST_INTRA_THREADS` for GPU host pools) with `inter_threads = 1`.
+//! - `silero-vad-v6.3`: always CPU with 1 intra/inter thread, sequential execution, and spin-wait
+//!   disabled.
 //! - Dynamic INT8 ASR profiles and `remote-diarization-pack`: always CPU (`0 MB` VRAM).
 //! - `parakeet-tdt-0.6b-v3-int8`: CPU in `Auto` mode; honors explicit `CUDA` or `DirectML`
 //!   override with automatic CPU fallback.
@@ -37,6 +42,12 @@ pub const ENV_AUDEX_ORT_DYLIB_PATH: &str = "AUDEX_ORT_DYLIB_PATH";
 
 /// Standard `ort` environment variable overriding the `onnxruntime.dll` path.
 pub const ENV_ORT_DYLIB_PATH: &str = "ORT_DYLIB_PATH";
+
+/// Maximum intra-op worker threads assigned to CPU ASR and diarization sessions.
+pub const MAX_WORKER_INTRA_THREADS: usize = 4;
+
+/// Maximum host CPU intra-op threads assigned to GPU (`DirectML` / `CUDA`) sessions.
+pub const MAX_GPU_HOST_INTRA_THREADS: usize = 2;
 
 const ORT_DLL_NAME: &str = "onnxruntime.dll";
 const DIRECTML_DLL_NAME: &str = "DirectML.dll";
@@ -119,6 +130,24 @@ pub(crate) fn session_run_err(stage: &'static str) -> impl FnOnce(ort::Error) ->
     }
 }
 
+/// Computes a bounded intra-op thread count for CPU ASR and diarization worker sessions:
+/// `(available_parallelism / 2)` clamped to `1..=MAX_WORKER_INTRA_THREADS`.
+pub const fn resolve_worker_intra_threads(available_parallelism: usize) -> usize {
+    let half = available_parallelism / 2;
+    if half < 1 {
+        1
+    } else if half > MAX_WORKER_INTRA_THREADS {
+        MAX_WORKER_INTRA_THREADS
+    } else {
+        half
+    }
+}
+
+fn default_worker_intra_threads() -> usize {
+    let parallelism = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
+    resolve_worker_intra_threads(parallelism)
+}
+
 /// Concrete ONNX Runtime session configuration resolved for a catalog profile and EP preference.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,12 +158,13 @@ pub struct ResolvedEpPlan {
     pub primary_ep: ExecutionProvider,
     /// Whether recoverable GPU initialization failures should automatically retry on CPU.
     pub fallback_to_cpu: bool,
-    /// Optional intra-op thread count override (`Some(1)` for Silero VAD).
+    /// Bounded intra-op thread count (`1..=MAX_WORKER_INTRA_THREADS`, `Some(1)` for Silero VAD
+    /// and lightweight per-token auxiliary sessions).
     pub intra_threads: Option<usize>,
-    /// Optional inter-op thread count override (`Some(1)` for Silero VAD).
+    /// Inter-op thread count (`Some(1)` for all worker sessions).
     pub inter_threads: Option<usize>,
-    /// When `true`, sets `session.intra_op.allow_spinning = "0"` and
-    /// `session.inter_op.allow_spinning = "0"` to keep idle CPU <= 2%.
+    /// When `true` (all worker sessions), sets `session.intra_op.allow_spinning = "0"` and
+    /// `session.inter_op.allow_spinning = "0"` so idle worker pools never burn CPU spin-waiting.
     pub disable_spinning: bool,
     /// Disables memory pattern optimization (required for `DirectML`).
     pub disable_mem_pattern: bool,
@@ -143,14 +173,21 @@ pub struct ResolvedEpPlan {
 }
 
 impl ResolvedEpPlan {
+    /// Overrides `intra_threads`, clamped to `1..=MAX_WORKER_INTRA_THREADS`.
+    #[must_use]
+    pub fn with_intra_threads(mut self, threads: usize) -> Self {
+        self.intra_threads = Some(threads.clamp(1, MAX_WORKER_INTRA_THREADS));
+        self
+    }
+
     pub(crate) fn cpu_default(profile_id: &str) -> Self {
         Self {
             profile_id: profile_id.to_owned(),
             primary_ep: ExecutionProvider::Cpu,
             fallback_to_cpu: false,
-            intra_threads: None,
+            intra_threads: Some(default_worker_intra_threads()),
             inter_threads: Some(1),
-            disable_spinning: false,
+            disable_spinning: true,
             disable_mem_pattern: false,
             sequential_execution: false,
         }
@@ -174,9 +211,9 @@ impl ResolvedEpPlan {
             profile_id: profile_id.to_owned(),
             primary_ep: ExecutionProvider::Cuda,
             fallback_to_cpu: true,
-            intra_threads: None,
+            intra_threads: Some(default_worker_intra_threads()),
             inter_threads: Some(1),
-            disable_spinning: false,
+            disable_spinning: true,
             disable_mem_pattern: false,
             sequential_execution: false,
         }
@@ -187,9 +224,9 @@ impl ResolvedEpPlan {
             profile_id: profile_id.to_owned(),
             primary_ep: ExecutionProvider::DirectMl,
             fallback_to_cpu: true,
-            intra_threads: None,
+            intra_threads: Some(default_worker_intra_threads()),
             inter_threads: Some(1),
-            disable_spinning: false,
+            disable_spinning: true,
             disable_mem_pattern: true,
             sequential_execution: true,
         }
@@ -996,6 +1033,27 @@ pub fn build_session_with_fallback_chain(
     })
 }
 
+/// Computes the concrete intra-op thread count for `ep`: GPU sessions cap their host CPU
+/// threadpool to `MAX_GPU_HOST_INTRA_THREADS`, while CPU sessions (including GPU->CPU fallback)
+/// keep the full bounded `plan.intra_threads` (`1..=MAX_WORKER_INTRA_THREADS`).
+const fn effective_intra_threads(plan: &ResolvedEpPlan, ep: ExecutionProvider) -> usize {
+    let requested = match plan.intra_threads {
+        Some(n) if n > MAX_WORKER_INTRA_THREADS => MAX_WORKER_INTRA_THREADS,
+        Some(n) if n > 0 => n,
+        _ => 1,
+    };
+    match ep {
+        ExecutionProvider::DirectMl | ExecutionProvider::Cuda => {
+            if requested > MAX_GPU_HOST_INTRA_THREADS {
+                MAX_GPU_HOST_INTRA_THREADS
+            } else {
+                requested
+            }
+        }
+        ExecutionProvider::Cpu | ExecutionProvider::Auto => requested,
+    }
+}
+
 /// Computes `(force_sequential, disable_mem_pattern)` for a concrete target EP so DirectML-only
 /// restrictions never leak onto CPU fallback sessions.
 const fn effective_session_flags(plan: &ResolvedEpPlan, ep: ExecutionProvider) -> (bool, bool) {
@@ -1030,9 +1088,9 @@ fn build_session_with_ep(
 
     let mut builder = Session::builder(env).map_err(session_err)?;
 
-    if let Some(intra) = plan.intra_threads {
-        builder = builder.with_intra_threads(intra).map_err(builder_err)?;
-    }
+    builder = builder
+        .with_intra_threads(effective_intra_threads(plan, ep))
+        .map_err(builder_err)?;
     if let Some(inter) = plan.inter_threads {
         builder = builder.with_inter_threads(inter).map_err(builder_err)?;
     }
@@ -1203,7 +1261,7 @@ mod tests {
                     "profile {profile_id} with {ep:?} must stay on CPU"
                 );
                 assert!(!plan.fallback_to_cpu);
-                assert!(!plan.disable_spinning);
+                assert!(plan.disable_spinning);
             }
         }
     }
@@ -1765,5 +1823,107 @@ mod tests {
                 r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\onnxruntime_providers_cuda.dll"
             )
         );
+    }
+
+    #[test]
+    fn repro_all_catalog_profiles_disable_spinning_and_bound_intra_threads() {
+        let assert_bounded_no_spin = |label: &str, plan: &ResolvedEpPlan| {
+            assert!(
+                plan.disable_spinning,
+                "{label}: expected disable_spinning == true"
+            );
+            assert_eq!(
+                plan.inter_threads,
+                Some(1),
+                "{label}: expected inter_threads == Some(1)"
+            );
+            assert!(
+                plan.intra_threads
+                    .is_some_and(|n| (1..=MAX_WORKER_INTRA_THREADS).contains(&n)),
+                "{label}: expected intra_threads in Some(1..={MAX_WORKER_INTRA_THREADS}), got {:?}",
+                plan.intra_threads
+            );
+        };
+
+        for profile in default_catalog() {
+            for ep in ALL_EPS {
+                let plan = resolve_execution_provider(profile.id, ep);
+                assert_bounded_no_spin(&format!("{} ({ep:?})", profile.id), &plan);
+            }
+        }
+
+        for ep in ALL_EPS {
+            for cuda_preflight in [Ok(()), Err("missing")] {
+                for directml_available in [true, false] {
+                    let fp32 = resolve_whisper_fp32_ep_plan(ep, cuda_preflight, directml_available);
+                    let ctx = format!(
+                        "whisper-fp32 ({ep:?}, cuda_ok={}, dml={directml_available})",
+                        cuda_preflight.is_ok()
+                    );
+                    assert_bounded_no_spin(&format!("{ctx} encoder"), &fp32.encoder);
+                    assert_bounded_no_spin(&format!("{ctx} decoder"), &fp32.decoder);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn worker_intra_threads_scales_and_clamps_across_core_counts() {
+        let cases = [
+            (0, 1),
+            (1, 1),
+            (2, 1),
+            (3, 1),
+            (4, 2),
+            (6, 3),
+            (8, 4),
+            (16, 4),
+            (64, 4),
+        ];
+        for (cores, expected) in cases {
+            assert_eq!(
+                resolve_worker_intra_threads(cores),
+                expected,
+                "cores={cores} should resolve to {expected} intra threads"
+            );
+        }
+    }
+
+    #[test]
+    fn effective_intra_threads_caps_gpu_host_pool_while_preserving_cpu_fallback_and_single_thread_override()
+     {
+        let four_thread_dml =
+            ResolvedEpPlan::directml_with_cpu_fallback("overlap-convtasnet").with_intra_threads(4);
+        assert_eq!(
+            effective_intra_threads(&four_thread_dml, ExecutionProvider::DirectMl),
+            MAX_GPU_HOST_INTRA_THREADS
+        );
+        assert_eq!(
+            effective_intra_threads(&four_thread_dml, ExecutionProvider::Cuda),
+            MAX_GPU_HOST_INTRA_THREADS
+        );
+        assert_eq!(
+            effective_intra_threads(&four_thread_dml, ExecutionProvider::Cpu),
+            MAX_WORKER_INTRA_THREADS
+        );
+        assert_eq!(
+            effective_intra_threads(&four_thread_dml, ExecutionProvider::Auto),
+            MAX_WORKER_INTRA_THREADS
+        );
+
+        let single_thread = four_thread_dml.with_intra_threads(1);
+        for ep in ALL_EPS {
+            assert_eq!(
+                effective_intra_threads(&single_thread, ep),
+                1,
+                "single-thread override must stay 1 on {ep:?}"
+            );
+        }
+
+        // Clamping guard on with_intra_threads: 0 -> 1, excessive -> MAX_WORKER_INTRA_THREADS.
+        let clamped_low = ResolvedEpPlan::cpu_default("streaming-en").with_intra_threads(0);
+        assert_eq!(clamped_low.intra_threads, Some(1));
+        let clamped_high = ResolvedEpPlan::cpu_default("streaming-en").with_intra_threads(32);
+        assert_eq!(clamped_high.intra_threads, Some(MAX_WORKER_INTRA_THREADS));
     }
 }
