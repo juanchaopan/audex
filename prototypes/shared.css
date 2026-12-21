@@ -333,6 +333,7 @@ body {
 .pill.amber { background: var(--warn-bg); color: var(--warn); }
 .pill.gray { background: #efefef; color: #4a4a4a; }
 .pill.purple { background: #f1e8ff; color: #5b21b6; }
+.pill.rose { background: #ffe4e6; color: #9f1239; }
 
 .footer {
   padding: 10px 16px;
