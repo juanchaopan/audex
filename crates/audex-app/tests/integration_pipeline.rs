@@ -1849,94 +1849,17 @@ fn explicit_cuda_whisper_fp32_fallback_notice_is_concise_and_deduplicated_across
     assert!(!warnings[1].body.contains(r"E:\_work"));
 }
 
-#[derive(Default)]
-struct HallucinatingInferenceBackend {
-    running: bool,
-    start_count: usize,
-}
-
-impl InferenceBackend for HallucinatingInferenceBackend {
-    fn ensure_started(&mut self, _config: &AppConfig) -> Result<(), PortError> {
-        if !self.running {
-            self.running = true;
-            self.start_count += 1;
-        }
-        Ok(())
-    }
-
-    fn process_frame(
-        &mut self,
-        frame: &DualAudioFrame,
-        _vad: VadFrameDecision,
-    ) -> Result<Vec<UtteranceEvent>, PortError> {
-        if !self.running {
-            return Err(PortError::Inference("worker not running".to_owned()));
-        }
-        let scripted = match frame.timestamp_ms {
-            2_096 => Some(("I don't know. I don't know. I don't know.", false)),
-            2_128 => Some(("I don't know. I don't know. I don't know.", true)),
-            2_160 => Some(("你好好好好好好", false)),
-            2_192 => Some(("你好好好好好好", true)),
-            _ => None,
-        };
-        Ok(scripted
-            .map(|(text, is_final)| UtteranceEvent {
-                source: frame.source,
-                speaker: frame.source.default_speaker(),
-                text: text.to_owned(),
-                is_final,
-                overlap: false,
-                timestamp_ms: frame.timestamp_ms,
-            })
-            .into_iter()
-            .collect())
-    }
-
-    fn flush_session(&mut self) -> Result<Vec<UtteranceEvent>, PortError> {
-        Ok(Vec::new())
-    }
-
-    fn shutdown_worker(&mut self) -> Result<(), PortError> {
-        self.running = false;
-        Ok(())
-    }
-
-    fn is_worker_running(&self) -> bool {
-        self.running
-    }
-}
-
 #[test]
 fn repro_brief_chime_and_repetitive_hallucination_emit_no_transcript() {
     let temp = tempfile::tempdir().expect("tempdir");
-    let config_dir = temp.path().join("config");
-    let output_dir = temp.path().join("transcripts");
-    fs::create_dir_all(&output_dir).expect("create output dir");
-    let paths = SessionPaths::from_app_dirs(temp.path().join("Documents"), &config_dir);
-    let fallback_dir = paths.fallback_output_dir.clone();
-
-    let config = AppConfig {
-        listening_mode: ListeningMode::VoiceActivated,
-        output_dir: Some(output_dir.clone()),
-        session_silence_timeout_secs: 30,
-        worker_idle_timeout_secs: 60,
-        ..AppConfig::default()
-    };
-
-    let mut coordinator = SessionCoordinator::new(
-        config,
-        paths,
-        EnergyVad::default(),
-        HallucinatingInferenceBackend::default(),
-        WarpOverlayPresenter::new(420, 132, 96.0),
-        RecordingTrayNotifier::default(),
-    )
-    .with_clock(fixed_clock);
-
-    coordinator
-        .start_listening(true)
-        .expect("start Auto-listen");
-    assert_eq!(coordinator.state(), &ListeningState::Monitoring);
+    let scripted = [
+        (false, "I don't know. I don't know. I don't know."),
+        (true, "I don't know. I don't know. I don't know."),
+        (false, "你好好好好好好"),
+        (true, "你好好好好好好"),
+    ];
+    let (mut coordinator, output_dir, fallback_dir) =
+        start_ipc_auto_listen_coordinator(temp.path(), IpcRoundTripBackend::scripted(&scripted));
 
     // (a) Brief 3-frame chime (96 ms) followed by silence must stay in Monitoring without
     // spawning or starting the inference backend.
@@ -1979,11 +1902,15 @@ fn repro_brief_chime_and_repetitive_hallucination_emit_no_transcript() {
         "repetitive hallucinations must not create .txt files in fallback_dir"
     );
 
-    let (_vad, _backend, _overlay, tray) = coordinator.into_parts();
-    assert!(
-        tray.notifications
-            .iter()
-            .all(|note| note.title != "Transcript Saved"),
+    let (_vad, backend, _overlay, tray) = coordinator.into_parts();
+    assert_eq!(
+        backend.scripted.as_ref().map(VecDeque::len),
+        Some(0),
+        "all 4 scripted degenerate hallucinations must have been emitted and filtered"
+    );
+    assert_eq!(
+        count_transcript_saved_toasts(&tray),
+        0,
         "repetitive hallucinations must not post Transcript Saved notification, got: {:?}",
         tray.notifications
     );

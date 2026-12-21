@@ -1253,16 +1253,14 @@ impl Seq2SeqDecoder {
             if tok == params.eos_token_id {
                 break;
             }
-            generated.push(tok);
-            if !params.tokenizer.is_special_id(tok) {
-                non_special.push(tok);
-                if has_token_repetition_loop(&non_special) {
-                    debug!(
-                        steps = generated.len(),
-                        "aborting Whisper greedy decode due to token repetition loop"
-                    );
-                    return Ok(Vec::new());
-                }
+            if record_token_and_check_loop(
+                &mut generated,
+                &mut non_special,
+                params.tokenizer,
+                tok,
+                "Whisper",
+            ) {
+                return Ok(Vec::new());
             }
             if generated.len() >= params.max_tokens {
                 break;
@@ -1303,22 +1301,42 @@ impl Seq2SeqDecoder {
             if next_token == params.eos_token_id {
                 break;
             }
-            generated.push(next_token);
-            if !params.tokenizer.is_special_id(next_token) {
-                non_special.push(next_token);
-                if has_token_repetition_loop(&non_special) {
-                    debug!(
-                        steps = generated.len(),
-                        "aborting Moonshine greedy decode due to token repetition loop"
-                    );
-                    return Ok(Vec::new());
-                }
+            if record_token_and_check_loop(
+                &mut generated,
+                &mut non_special,
+                params.tokenizer,
+                next_token,
+                "Moonshine",
+            ) {
+                return Ok(Vec::new());
             }
             prev_token[0] = next_token;
         }
 
         Ok(generated)
     }
+}
+
+fn record_token_and_check_loop(
+    generated: &mut Vec<i64>,
+    non_special: &mut Vec<i64>,
+    tokenizer: &TextTokenizer,
+    token: i64,
+    decoder_name: &'static str,
+) -> bool {
+    generated.push(token);
+    if !tokenizer.is_special_id(token) {
+        non_special.push(token);
+        if has_token_repetition_loop(non_special) {
+            debug!(
+                decoder = decoder_name,
+                steps = generated.len(),
+                "aborting greedy decode due to token repetition loop"
+            );
+            return true;
+        }
+    }
+    false
 }
 
 struct Seq2SeqModel {
@@ -2227,17 +2245,76 @@ fn samples_to_ms(samples: usize) -> u64 {
     u64::try_from(samples).unwrap_or(u64::MAX) / 16
 }
 
+#[derive(Default)]
+struct AudioWindow {
+    samples: Vec<f32>,
+    start_ms: Option<u64>,
+    start_sample: usize,
+}
+
+impl AudioWindow {
+    fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    fn clear(&mut self) {
+        self.samples.clear();
+        self.start_ms = None;
+        self.start_sample = 0;
+    }
+
+    fn push(&mut self, samples: &[f32], timestamp_ms: u64, start_sample: usize) {
+        if samples.is_empty() {
+            return;
+        }
+        if self.samples.is_empty() {
+            self.start_ms = Some(timestamp_ms);
+            self.start_sample = start_sample;
+        }
+        self.samples.extend_from_slice(samples);
+    }
+
+    fn push_capped(
+        &mut self,
+        samples: &[f32],
+        timestamp_ms: u64,
+        start_sample: usize,
+        max_samples: usize,
+    ) {
+        if samples.is_empty() || max_samples == 0 {
+            return;
+        }
+        let end_sample = start_sample.saturating_add(samples.len());
+        let end_ms = timestamp_ms.saturating_add(samples_to_ms(samples.len()));
+        if samples.len() >= max_samples {
+            let skip = samples.len() - max_samples;
+            self.samples.clear();
+            self.samples.extend_from_slice(&samples[skip..]);
+            self.start_sample = end_sample.saturating_sub(self.samples.len());
+            self.start_ms = Some(end_ms.saturating_sub(samples_to_ms(self.samples.len())));
+            return;
+        }
+        self.push(samples, timestamp_ms, start_sample);
+        if self.samples.len() > max_samples {
+            let excess = self.samples.len() - max_samples;
+            self.samples.drain(..excess);
+            self.start_sample = end_sample.saturating_sub(self.samples.len());
+            self.start_ms = Some(end_ms.saturating_sub(samples_to_ms(self.samples.len())));
+        }
+    }
+}
+
 /// Independent per-source (`Mic` or `System`) buffering and streaming state.
 struct SourceChannelState {
     source: AudioSource,
     buffer: Vec<f32>,
     pending_stream: Vec<f32>,
-    pre_roll_buffer: Vec<f32>,
-    pre_roll_start_ms: Option<u64>,
-    pre_roll_start_sample: usize,
-    onset_buffer: Vec<f32>,
-    onset_start_ms: Option<u64>,
-    onset_start_sample: usize,
+    pre_roll: AudioWindow,
+    onset: AudioWindow,
     zipformer: Option<ZipformerStreamState>,
     utterance_start_ms: Option<u64>,
     utterance_start_sample: usize,
@@ -2255,12 +2332,8 @@ impl SourceChannelState {
             source,
             buffer: Vec::new(),
             pending_stream: Vec::new(),
-            pre_roll_buffer: Vec::new(),
-            pre_roll_start_ms: None,
-            pre_roll_start_sample: 0,
-            onset_buffer: Vec::new(),
-            onset_start_ms: None,
-            onset_start_sample: 0,
+            pre_roll: AudioWindow::default(),
+            onset: AudioWindow::default(),
             zipformer,
             utterance_start_ms: None,
             utterance_start_sample: 0,
@@ -2270,58 +2343,6 @@ impl SourceChannelState {
             samples_since_partial: 0,
             has_speech: false,
             last_partial_text: String::new(),
-        }
-    }
-
-    fn clear_pre_roll(&mut self) {
-        self.pre_roll_buffer.clear();
-        self.pre_roll_start_ms = None;
-        self.pre_roll_start_sample = 0;
-    }
-
-    fn clear_onset(&mut self) {
-        self.onset_buffer.clear();
-        self.onset_start_ms = None;
-        self.onset_start_sample = 0;
-    }
-
-    fn push_pre_roll(&mut self, samples: &[f32], timestamp_ms: u64, start_sample: usize) {
-        if samples.is_empty() {
-            return;
-        }
-        let end_sample = start_sample.saturating_add(samples.len());
-        let end_ms = timestamp_ms.saturating_add(samples_to_ms(samples.len()));
-        if samples.len() >= PRE_ROLL_MAX_SAMPLES {
-            let skip = samples.len() - PRE_ROLL_MAX_SAMPLES;
-            self.pre_roll_buffer.clear();
-            self.pre_roll_buffer.extend_from_slice(&samples[skip..]);
-            self.pre_roll_start_sample = end_sample.saturating_sub(self.pre_roll_buffer.len());
-            self.pre_roll_start_ms =
-                Some(end_ms.saturating_sub(samples_to_ms(self.pre_roll_buffer.len())));
-            return;
-        }
-        if self.pre_roll_buffer.is_empty() {
-            self.pre_roll_start_ms = Some(timestamp_ms);
-            self.pre_roll_start_sample = start_sample;
-        }
-        self.pre_roll_buffer.extend_from_slice(samples);
-        if self.pre_roll_buffer.len() > PRE_ROLL_MAX_SAMPLES {
-            let excess = self.pre_roll_buffer.len() - PRE_ROLL_MAX_SAMPLES;
-            self.pre_roll_buffer.drain(..excess);
-            self.pre_roll_start_sample = end_sample.saturating_sub(self.pre_roll_buffer.len());
-            self.pre_roll_start_ms =
-                Some(end_ms.saturating_sub(samples_to_ms(self.pre_roll_buffer.len())));
-        }
-    }
-
-    fn append_active_samples(&mut self, samples: &[f32], is_streaming: bool, buffer_audio: bool) {
-        self.utterance_samples = self.utterance_samples.saturating_add(samples.len());
-        if buffer_audio {
-            self.buffer.extend_from_slice(samples);
-        }
-        self.samples_since_partial = self.samples_since_partial.saturating_add(samples.len());
-        if is_streaming {
-            self.pending_stream.extend_from_slice(samples);
         }
     }
 
@@ -2342,6 +2363,17 @@ impl SourceChannelState {
         let chunk_start_sample = self.total_samples_seen;
         self.total_samples_seen = self.total_samples_seen.saturating_add(samples.len());
 
+        let mut append_active = |slice: &[f32]| {
+            self.utterance_samples = self.utterance_samples.saturating_add(slice.len());
+            if buffer_audio {
+                self.buffer.extend_from_slice(slice);
+            }
+            self.samples_since_partial = self.samples_since_partial.saturating_add(slice.len());
+            if is_streaming {
+                self.pending_stream.extend_from_slice(slice);
+            }
+        };
+
         if self.has_speech {
             let is_sustained = (chunk.vad_probability >= VAD_SUSTAIN_PROB_THRESHOLD
                 || chunk.vad_speech)
@@ -2352,7 +2384,7 @@ impl SourceChannelState {
                 self.trailing_silence_samples =
                     self.trailing_silence_samples.saturating_add(samples.len());
             }
-            self.append_active_samples(samples, is_streaming, buffer_audio);
+            append_active(samples);
             return true;
         }
 
@@ -2360,54 +2392,53 @@ impl SourceChannelState {
             || chunk.vad_speech)
             && rms >= MIN_SPEECH_RMS_SANITY;
         if !is_onset_candidate {
-            if !self.onset_buffer.is_empty() {
-                let onset_samples = std::mem::take(&mut self.onset_buffer);
-                let onset_ts = self.onset_start_ms.take().unwrap_or(timestamp_ms);
-                let onset_sample = self.onset_start_sample;
-                self.onset_start_sample = 0;
-                self.push_pre_roll(&onset_samples, onset_ts, onset_sample);
+            if !self.onset.is_empty() {
+                let onset_ts = self.onset.start_ms.unwrap_or(timestamp_ms);
+                self.pre_roll.push_capped(
+                    &self.onset.samples,
+                    onset_ts,
+                    self.onset.start_sample,
+                    PRE_ROLL_MAX_SAMPLES,
+                );
+                self.onset.clear();
             }
-            self.push_pre_roll(samples, timestamp_ms, chunk_start_sample);
+            self.pre_roll.push_capped(
+                samples,
+                timestamp_ms,
+                chunk_start_sample,
+                PRE_ROLL_MAX_SAMPLES,
+            );
             return false;
         }
 
-        if self.onset_buffer.is_empty() {
-            self.onset_start_ms = Some(timestamp_ms);
-            self.onset_start_sample = chunk_start_sample;
-        }
-        self.onset_buffer.extend_from_slice(samples);
-        if self.onset_buffer.len() < SPEECH_ONSET_MIN_SAMPLES {
+        self.onset.push(samples, timestamp_ms, chunk_start_sample);
+        if self.onset.len() < SPEECH_ONSET_MIN_SAMPLES {
             return false;
         }
 
         self.has_speech = true;
         self.trailing_silence_samples = 0;
 
-        if self.pre_roll_buffer.is_empty() {
-            self.utterance_start_ms = self.onset_start_ms.take();
-            self.utterance_start_sample = self.onset_start_sample;
+        if self.pre_roll.is_empty() {
+            self.utterance_start_ms = self.onset.start_ms;
+            self.utterance_start_sample = self.onset.start_sample;
         } else {
-            self.utterance_start_ms = self
-                .pre_roll_start_ms
-                .take()
-                .or_else(|| self.onset_start_ms.take());
-            self.utterance_start_sample = self.pre_roll_start_sample;
-            let pre_roll = std::mem::take(&mut self.pre_roll_buffer);
-            self.clear_pre_roll();
-            self.append_active_samples(&pre_roll, is_streaming, buffer_audio);
+            self.utterance_start_ms = self.pre_roll.start_ms.or(self.onset.start_ms);
+            self.utterance_start_sample = self.pre_roll.start_sample;
+            append_active(&self.pre_roll.samples);
+            self.pre_roll.clear();
         }
 
-        let onset_samples = std::mem::take(&mut self.onset_buffer);
-        self.clear_onset();
-        self.append_active_samples(&onset_samples, is_streaming, buffer_audio);
+        append_active(&self.onset.samples);
+        self.onset.clear();
         true
     }
 
     fn reset_utterance(&mut self, model: &AsrModel) {
         self.buffer.clear();
         self.pending_stream.clear();
-        self.clear_pre_roll();
-        self.clear_onset();
+        self.pre_roll.clear();
+        self.onset.clear();
         self.utterance_start_ms = None;
         self.utterance_samples = 0;
         self.trailing_silence_samples = 0;
@@ -4076,10 +4107,7 @@ mod tests {
             Vec::new()
         );
         assert!(!engine.mic_channel.has_speech);
-        assert_eq!(
-            engine.mic_channel.pre_roll_buffer.len(),
-            PRE_ROLL_MAX_SAMPLES
-        );
+        assert_eq!(engine.mic_channel.pre_roll.len(), PRE_ROLL_MAX_SAMPLES);
         assert_eq!(calls.load(Ordering::Relaxed), 0);
 
         // 2. Brief 3-frame chime (96 ms, prob = 0.85) followed by fan noise never opens speech.
@@ -4095,7 +4123,7 @@ mod tests {
             Vec::new()
         );
         assert!(!engine.mic_channel.has_speech);
-        assert_eq!(engine.mic_channel.onset_buffer.len(), 3 * 512);
+        assert_eq!(engine.mic_channel.onset.len(), 3 * 512);
 
         assert_eq!(
             feed_vad_frames(
@@ -4109,11 +4137,8 @@ mod tests {
             Vec::new()
         );
         assert!(!engine.mic_channel.has_speech);
-        assert_eq!(engine.mic_channel.onset_buffer.len(), 0);
-        assert_eq!(
-            engine.mic_channel.pre_roll_buffer.len(),
-            PRE_ROLL_MAX_SAMPLES
-        );
+        assert_eq!(engine.mic_channel.onset.len(), 0);
+        assert_eq!(engine.mic_channel.pre_roll.len(), PRE_ROLL_MAX_SAMPLES);
 
         // 3. Digital silence (RMS = 0.0) with bogus vad_speech = true never opens speech.
         assert_eq!(
@@ -4212,8 +4237,8 @@ mod tests {
                 .all(|&s| (s - 0.05).abs() < 1e-6),
             "onset samples must follow pre-roll intact"
         );
-        assert_eq!(engine.mic_channel.pre_roll_buffer.len(), 0);
-        assert_eq!(engine.mic_channel.onset_buffer.len(), 0);
+        assert_eq!(engine.mic_channel.pre_roll.len(), 0);
+        assert_eq!(engine.mic_channel.onset.len(), 0);
 
         // Sustain frames (prob = 0.40 >= 0.35) keep Mic active past 640 ms.
         let sustain_ev = feed_vad_frames(
@@ -4257,7 +4282,7 @@ mod tests {
             } if *timestamp_ms == expected_preroll_start_ts
         ));
         assert!(!engine.mic_channel.has_speech);
-        assert_eq!(engine.mic_channel.pre_roll_buffer.len(), 0);
+        assert_eq!(engine.mic_channel.pre_roll.len(), 0);
         assert_eq!(engine.flush_session().expect("flush"), Vec::new());
     }
 

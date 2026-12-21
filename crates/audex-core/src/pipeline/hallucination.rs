@@ -79,6 +79,27 @@ const fn is_cjk_kana_hangul(ch: char) -> bool {
     )
 }
 
+/// Bitmask flags for balanced non-speech tag delimiters whose matching closer was not found in the
+/// remaining input slice, guaranteeing `O(N)` scanning on adversarial unclosed delimiter runs.
+const DELIM_SQUARE: u8 = 1 << 0;
+const DELIM_PAREN: u8 = 1 << 1;
+const DELIM_FULL_PAREN: u8 = 1 << 2;
+const DELIM_LENTICULAR: u8 = 1 << 3;
+const DELIM_ANGLE_PIPE: u8 = 1 << 4;
+
+fn opener_delimiter_bit(rest: &str) -> Option<u8> {
+    if rest.starts_with("<|") {
+        return Some(DELIM_ANGLE_PIPE);
+    }
+    match rest.chars().next()? {
+        '[' => Some(DELIM_SQUARE),
+        '(' => Some(DELIM_PAREN),
+        '（' => Some(DELIM_FULL_PAREN),
+        '【' => Some(DELIM_LENTICULAR),
+        _ => None,
+    }
+}
+
 const fn closing_bracket_for(open: char) -> Option<char> {
     match open {
         '[' => Some(']'),
@@ -126,10 +147,16 @@ pub fn is_standalone_non_speech_artifact(text: &str) -> bool {
         return true;
     }
 
+    let mut unclosed_mask = 0_u8;
     while !rest.is_empty() {
-        if let Some(after_tag) = consume_balanced_tag(rest) {
-            rest = after_tag;
-            continue;
+        if let Some(delim_bit) = opener_delimiter_bit(rest)
+            && (unclosed_mask & delim_bit) == 0
+        {
+            if let Some(after_tag) = consume_balanced_tag(rest) {
+                rest = after_tag;
+                continue;
+            }
+            unclosed_mask |= delim_bit;
         }
 
         let Some(ch) = rest.chars().next() else {
@@ -194,35 +221,44 @@ fn has_consecutive_identical_run<T: PartialEq>(items: &[T], min_run: usize) -> b
 }
 
 /// Returns `true` when any consecutive repetition of an n-gram of length `min_n..=max_n`
-/// repeats at least `min_reps` times consecutively and covers at least `60%` of `items`.
+/// repeats at least `min_reps` times consecutively and covers at least `60%` of `coverage_denom`.
+///
+/// Runs in `O(items.len() * max_n)` time by measuring each maximal consecutive identical n-gram
+/// run in a single linear pass per phase offset (`0..n`).
 fn has_dominant_ngram_repetition<T: PartialEq>(
     items: &[T],
     min_n: usize,
     max_n: usize,
     min_reps: usize,
+    coverage_denom: usize,
 ) -> bool {
     let total = items.len();
+    if coverage_denom == 0 || total.saturating_mul(5) < coverage_denom.saturating_mul(3) {
+        return false;
+    }
     let max_possible_n = (total / min_reps).min(max_n);
     if max_possible_n < min_n {
         return false;
     }
 
     for n in min_n..=max_possible_n {
-        let limit = total - n * min_reps;
-        for start in 0..=limit {
-            let pattern = &items[start..start + n];
-            if &items[start + n..start + 2 * n] != pattern {
-                continue;
-            }
-            let mut reps = 2_usize;
-            while start + (reps + 1) * n <= total
-                && &items[start + reps * n..start + (reps + 1) * n] == pattern
-            {
-                reps += 1;
-            }
-            // Coverage >= 60% checked with exact integer math: (reps * n) / total >= 3 / 5.
-            if reps >= min_reps && (reps * n).saturating_mul(5) >= total.saturating_mul(3) {
-                return true;
+        for phase in 0..n {
+            let mut pos = phase;
+            while pos + n * min_reps <= total {
+                let pattern = &items[pos..pos + n];
+                let mut reps = 1_usize;
+                while pos + (reps + 1) * n <= total
+                    && &items[pos + reps * n..pos + (reps + 1) * n] == pattern
+                {
+                    reps += 1;
+                }
+                // Coverage >= 60% checked with exact integer math: (reps * n) / coverage_denom >= 3 / 5.
+                if reps >= min_reps
+                    && (reps * n).saturating_mul(5) >= coverage_denom.saturating_mul(3)
+                {
+                    return true;
+                }
+                pos += reps * n;
             }
         }
     }
@@ -239,6 +275,34 @@ fn has_extreme_diversity_collapse<T: Eq + Hash>(items: &[T], min_len: usize) -> 
     unique.saturating_mul(4) <= total
 }
 
+/// Splits `text` into contiguous CJK/Kana/Hangul character runs separated by any non-CJK
+/// alphanumeric character (ignoring whitespace and punctuation inside a CJK run so
+/// `"谢谢观看，谢谢观看，谢谢观看"` stays one run while `"方案1，方案2，方案3"` never fuses
+/// across digits or Latin words), returning `(runs, total_cjk_chars, non_cjk_alnum_chars)`.
+fn extract_cjk_runs_and_counts(text: &str) -> (Vec<Vec<char>>, usize, usize) {
+    let mut runs: Vec<Vec<char>> = Vec::new();
+    let mut current_run: Vec<char> = Vec::new();
+    let mut total_cjk = 0_usize;
+    let mut non_cjk_alnum = 0_usize;
+
+    for ch in text.chars() {
+        if is_cjk_kana_hangul(ch) {
+            current_run.push(ch);
+            total_cjk += 1;
+        } else if ch.is_alphanumeric() {
+            non_cjk_alnum += 1;
+            if !current_run.is_empty() {
+                runs.push(std::mem::take(&mut current_run));
+            }
+        }
+    }
+    if !current_run.is_empty() {
+        runs.push(current_run);
+    }
+
+    (runs, total_cjk, non_cjk_alnum)
+}
+
 /// Returns `true` if `text` exhibits a generic, model-agnostic degenerate repetition loop
 /// across word tokens or CJK/Kana/Hangul characters.
 ///
@@ -252,21 +316,27 @@ pub fn is_degenerate_repetition_loop(text: &str) -> bool {
             MIN_WORD_NGRAM_LEN,
             MAX_WORD_NGRAM_LEN,
             MIN_NGRAM_REPETITIONS,
+            words.len(),
         )
         || has_extreme_diversity_collapse(&words, MIN_WORDS_FOR_DIVERSITY_COLLAPSE)
     {
         return true;
     }
 
-    let cjk_chars: Vec<char> = text.chars().filter(|&ch| is_cjk_kana_hangul(ch)).collect();
-    has_consecutive_identical_run(&cjk_chars, MIN_CONSECUTIVE_IDENTICAL_CJK_CHARS)
-        || has_dominant_ngram_repetition(
-            &cjk_chars,
-            MIN_CJK_NGRAM_LEN,
-            MAX_CJK_NGRAM_LEN,
-            MIN_NGRAM_REPETITIONS,
-        )
-        || has_extreme_diversity_collapse(&cjk_chars, MIN_CJK_FOR_DIVERSITY_COLLAPSE)
+    let (cjk_runs, total_cjk, non_cjk_alnum) = extract_cjk_runs_and_counts(text);
+    let total_utterance_units = total_cjk.saturating_add(non_cjk_alnum);
+    cjk_runs.iter().any(|run| {
+        has_consecutive_identical_run(run, MIN_CONSECUTIVE_IDENTICAL_CJK_CHARS)
+            || has_dominant_ngram_repetition(
+                run,
+                MIN_CJK_NGRAM_LEN,
+                MAX_CJK_NGRAM_LEN,
+                MIN_NGRAM_REPETITIONS,
+                total_utterance_units,
+            )
+            || (run.len().saturating_mul(5) >= total_utterance_units.saturating_mul(3)
+                && has_extreme_diversity_collapse(run, MIN_CJK_FOR_DIVERSITY_COLLAPSE))
+    })
 }
 
 /// Returns `true` when `text` is either a standalone non-speech artifact or a degenerate
@@ -354,6 +424,7 @@ mod tests {
             "你好好好好好好",
             "啊啊啊啊啊啊",
             "谢谢观看谢谢观看谢谢观看",
+            "谢谢观看，谢谢观看，谢谢观看",
             "请订阅，请订阅，请订阅",
             "ありがとうございます ありがとうございます ありがとうございます",
             "감사합니다 감사합니다 감사합니다",
@@ -390,6 +461,14 @@ mod tests {
             "We said thank you thank you thank you at the end of the long quarterly engineering review.",
             "今天我们讨论一下音频降噪和实时字幕延迟优化的方案。",
             "DirectML idle VRAM stays at 0 MB after worker shutdown.",
+            "方案1，方案2，方案3",
+            "第1步，第2步，第3步",
+            "步骤A，步骤B，步骤C",
+            "好1好2好3好4好5好6",
+            "方案1，方案2，方案3，方案4，方案5，方案6，方案7，方案8，方案9",
+            "We tested 微信 login, 微信 pay, and 微信 share in this sprint.",
+            "Check 模式 A, 模式 B, and 模式 C before Friday's release.",
+            "We reviewed 谢谢观看谢谢观看谢谢观看 during the long English demo session today.",
         ];
 
         for sample in valid_speech {
@@ -398,6 +477,41 @@ mod tests {
                 "normal human speech must not be suppressed: {sample:?}"
             );
         }
+    }
+
+    #[test]
+    fn large_adversarial_unclosed_delimiters_and_subthreshold_periodic_inputs_finish_linearly() {
+        let start = std::time::Instant::now();
+
+        let unclosed_brackets = "[".repeat(50_000);
+        assert!(is_standalone_non_speech_artifact(&unclosed_brackets));
+
+        let unclosed_with_trailing_closer = format!("{}{}", "[".repeat(25_000), "]");
+        assert!(is_standalone_non_speech_artifact(
+            &unclosed_with_trailing_closer
+        ));
+
+        let unclosed_with_word = format!("{}hello", "[".repeat(50_000));
+        assert!(!is_standalone_non_speech_artifact(&unclosed_with_word));
+
+        let unclosed_angle_pipes = "<|".repeat(25_000);
+        assert!(is_standalone_non_speech_artifact(&unclosed_angle_pipes));
+
+        // 4,000 periodic tokens ("a b" * 2,000) followed by 4,500 distinct tokens -> periodic
+        // prefix covers ~47% (< 60%) and unique ratio is > 50% (> 25%), so must return false
+        // in linear time without quadratic rescanning.
+        let mut periodic_plus_tail = "a b ".repeat(2_000);
+        for idx in 0..4_500_usize {
+            use std::fmt::Write;
+            let _ = write!(periodic_plus_tail, "uniq{idx} ");
+        }
+        assert!(!is_degenerate_repetition_loop(&periodic_plus_tail));
+
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "adversarial linear-time inputs took unexpectedly long: {:?}",
+            start.elapsed()
+        );
     }
 
     proptest! {

@@ -84,6 +84,11 @@ const BIN_STATIONARY_RATIO_MAX: f32 = 3.0;
 /// Tiny positive floor preventing division by zero in SNR ratios.
 const POWER_EPS: f32 = 1e-12;
 
+/// Safe finite amplitude ceiling applied to incoming samples before the HPF/STFT stages.
+/// Orders of magnitude above normal `[-1.0, 1.0]` PCM while guaranteeing squared bin power
+/// and `MIN_STAT_BIAS * min_est` can never overflow `f32` into `+Inf`.
+const MAX_INPUT_AMPLITUDE: f32 = 1.0e3;
+
 /// 2nd-order Butterworth high-pass biquad filter in Direct Form II Transposed (`f64` internal state).
 #[derive(Debug, Clone)]
 struct HighPassBiquad {
@@ -125,7 +130,7 @@ impl HighPassBiquad {
 
     #[inline]
     fn process_sample(&mut self, input: f32) -> f32 {
-        let x = f64::from(sanitize_sample(input));
+        let x = f64::from(sanitize_sample(input).clamp(-MAX_INPUT_AMPLITUDE, MAX_INPUT_AMPLITUDE));
         let y = self.b0 * x + self.z1;
         self.z1 = self.b1 * x - self.a1 * y + self.z2;
         self.z2 = self.b2 * x - self.a2 * y;
@@ -137,7 +142,7 @@ impl HighPassBiquad {
 
         #[allow(clippy::cast_possible_truncation)]
         let out = y as f32;
-        sanitize_sample(out)
+        sanitize_sample(out).clamp(-MAX_INPUT_AMPLITUDE, MAX_INPUT_AMPLITUDE)
     }
 
     const fn reset(&mut self) {
@@ -180,10 +185,8 @@ pub struct MicNoiseFilter {
     ola_tail: [f32; NOISE_FILTER_HOP_SIZE],
     in_buf: [f32; NOISE_FILTER_HOP_SIZE],
     in_len: usize,
-    out_ring: [f32; NOISE_FILTER_HOP_SIZE],
-    out_read: usize,
-    out_count: usize,
     hop_out: [f32; NOISE_FILTER_HOP_SIZE],
+    hop_out_read: usize,
     smoothed_power: [f32; NUM_BINS],
     noise_psd: [f32; NUM_BINS],
     cur_min: [f32; NUM_BINS],
@@ -208,7 +211,10 @@ impl fmt::Debug for MicNoiseFilter {
             .field("fft_size", &NOISE_FILTER_FFT_SIZE)
             .field("windows_completed", &self.windows_completed)
             .field("in_len", &self.in_len)
-            .field("out_count", &self.out_count)
+            .field(
+                "hop_out_pending",
+                &(NOISE_FILTER_HOP_SIZE - self.hop_out_read),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -243,10 +249,8 @@ impl MicNoiseFilter {
             ola_tail: [0.0; NOISE_FILTER_HOP_SIZE],
             in_buf: [0.0; NOISE_FILTER_HOP_SIZE],
             in_len: 0,
-            out_ring: [0.0; NOISE_FILTER_HOP_SIZE],
-            out_read: 0,
-            out_count: 0,
             hop_out: [0.0; NOISE_FILTER_HOP_SIZE],
+            hop_out_read: NOISE_FILTER_HOP_SIZE,
             smoothed_power: [0.0; NUM_BINS],
             noise_psd: [0.0; NUM_BINS],
             cur_min: [f32::INFINITY; NUM_BINS],
@@ -272,10 +276,8 @@ impl MicNoiseFilter {
         self.ola_tail.fill(0.0);
         self.in_buf.fill(0.0);
         self.in_len = 0;
-        self.out_ring.fill(0.0);
-        self.out_read = 0;
-        self.out_count = 0;
         self.hop_out.fill(0.0);
+        self.hop_out_read = NOISE_FILTER_HOP_SIZE;
         self.smoothed_power.fill(0.0);
         self.noise_psd.fill(0.0);
         self.cur_min.fill(f32::INFINITY);
@@ -330,24 +332,18 @@ impl MicNoiseFilter {
             }
             read_idx += take;
 
-            // Drain any buffered ring outputs into freed input slots (`write_idx < read_idx`).
-            self.drain_out_ring_into(samples, &mut write_idx, read_idx);
+            // Drain any pending hop outputs into freed input slots (`write_idx < read_idx`).
+            self.drain_hop_out_into(samples, &mut write_idx, read_idx);
 
             if self.in_len == NOISE_FILTER_HOP_SIZE {
                 self.process_hop();
                 self.in_len = 0;
+                self.hop_out_read = 0;
 
-                // Emit newly produced hop samples directly into available slots; store remainder
-                // in `out_ring` (mathematically guaranteed `out_count < NOISE_FILTER_HOP_SIZE`).
-                let available = read_idx - write_idx;
-                let direct = available.min(NOISE_FILTER_HOP_SIZE);
-                samples[write_idx..write_idx + direct].copy_from_slice(&self.hop_out[..direct]);
-                write_idx += direct;
-
-                for idx in direct..NOISE_FILTER_HOP_SIZE {
-                    let sample = self.hop_out[idx];
-                    self.push_out_ring(sample);
-                }
+                // Emit newly produced hop samples directly into available slots; any unread
+                // remainder stays in `hop_out[hop_out_read..]` and is guaranteed drained before
+                // the next `process_hop()` call.
+                self.drain_hop_out_into(samples, &mut write_idx, read_idx);
             }
         }
 
@@ -358,22 +354,14 @@ impl MicNoiseFilter {
     }
 
     #[inline]
-    fn drain_out_ring_into(&mut self, samples: &mut [f32], write_idx: &mut usize, limit: usize) {
-        let count = self.out_count.min(limit.saturating_sub(*write_idx));
-        for _ in 0..count {
-            samples[*write_idx] = self.out_ring[self.out_read];
-            self.out_read = (self.out_read + 1) % NOISE_FILTER_HOP_SIZE;
-            self.out_count -= 1;
-            *write_idx += 1;
-        }
-    }
-
-    #[inline]
-    fn push_out_ring(&mut self, sample: f32) {
-        if self.out_count < NOISE_FILTER_HOP_SIZE {
-            let write_pos = (self.out_read + self.out_count) % NOISE_FILTER_HOP_SIZE;
-            self.out_ring[write_pos] = sample;
-            self.out_count += 1;
+    fn drain_hop_out_into(&mut self, samples: &mut [f32], write_idx: &mut usize, limit: usize) {
+        let pending = NOISE_FILTER_HOP_SIZE - self.hop_out_read;
+        let count = pending.min(limit.saturating_sub(*write_idx));
+        if count > 0 {
+            samples[*write_idx..*write_idx + count]
+                .copy_from_slice(&self.hop_out[self.hop_out_read..self.hop_out_read + count]);
+            self.hop_out_read += count;
+            *write_idx += count;
         }
     }
 
@@ -438,12 +426,12 @@ impl MicNoiseFilter {
         }
         frame_energy = sanitize_sample(frame_energy).max(0.0);
 
-        if self.initialized_power {
-            self.smoothed_energy = ENERGY_SMOOTH_ALPHA * self.smoothed_energy
-                + (1.0 - ENERGY_SMOOTH_ALPHA) * frame_energy;
+        self.smoothed_energy = sanitize_sample(if self.initialized_power {
+            ENERGY_SMOOTH_ALPHA * self.smoothed_energy + (1.0 - ENERGY_SMOOTH_ALPHA) * frame_energy
         } else {
-            self.smoothed_energy = frame_energy;
-        }
+            frame_energy
+        })
+        .max(0.0);
         self.cur_energy_min = self.cur_energy_min.min(self.smoothed_energy);
         self.cur_energy_max = self.cur_energy_max.max(self.smoothed_energy);
 
@@ -457,12 +445,13 @@ impl MicNoiseFilter {
             let inst_power = sanitize_sample(self.fft_buf[bin_idx].norm_sqr()).max(0.0);
 
             // Smooth bin power (unbiased on hop 0 so initial cur_min is not underestimated).
-            let smooth = if self.initialized_power {
+            let smooth = sanitize_sample(if self.initialized_power {
                 POWER_SMOOTH_ALPHA * self.smoothed_power[bin_idx]
                     + (1.0 - POWER_SMOOTH_ALPHA) * inst_power
             } else {
                 inst_power
-            };
+            })
+            .max(0.0);
             self.smoothed_power[bin_idx] = smooth;
             self.cur_min[bin_idx] = self.cur_min[bin_idx].min(smooth);
 
@@ -471,15 +460,20 @@ impl MicNoiseFilter {
                 let min_est = self.prev_min[bin_idx].min(self.cur_min[bin_idx]);
                 if min_est.is_finite() {
                     let candidate = (MIN_STAT_BIAS * min_est).max(0.0);
-                    let current_noise = self.noise_psd[bin_idx];
-                    if candidate < current_noise {
-                        self.noise_psd[bin_idx] =
-                            NOISE_FALL_ALPHA * current_noise + (1.0 - NOISE_FALL_ALPHA) * candidate;
-                    } else if is_stationary_noise
-                        && smooth <= BIN_STATIONARY_RATIO_MAX * candidate.max(POWER_EPS)
-                    {
-                        self.noise_psd[bin_idx] =
-                            NOISE_RISE_ALPHA * current_noise + (1.0 - NOISE_RISE_ALPHA) * candidate;
+                    if candidate.is_finite() {
+                        let current_noise = self.noise_psd[bin_idx];
+                        let updated_noise = if candidate < current_noise {
+                            NOISE_FALL_ALPHA * current_noise + (1.0 - NOISE_FALL_ALPHA) * candidate
+                        } else if is_stationary_noise
+                            && smooth <= BIN_STATIONARY_RATIO_MAX * candidate.max(POWER_EPS)
+                        {
+                            NOISE_RISE_ALPHA * current_noise + (1.0 - NOISE_RISE_ALPHA) * candidate
+                        } else {
+                            current_noise
+                        };
+                        if updated_noise.is_finite() {
+                            self.noise_psd[bin_idx] = updated_noise.max(0.0);
+                        }
                     }
                 }
             }
@@ -869,7 +863,7 @@ mod tests {
 
         assert_eq!(filter.windows_completed, 0);
         assert_eq!(filter.in_len, 0);
-        assert_eq!(filter.out_count, 0);
+        assert_eq!(filter.hop_out_read, NOISE_FILTER_HOP_SIZE);
         assert!(filter.noise_psd.iter().all(|&p| p == 0.0));
         assert!(
             filter
@@ -925,6 +919,67 @@ mod tests {
         assert!(
             (in_db - out_db).abs() <= 3.5,
             "arbitrary chunk sizes must preserve speech energy; in={in_db:.2} dBFS, out={out_db:.2} dBFS"
+        );
+    }
+
+    #[test]
+    fn extreme_finite_sine_burst_never_latches_noise_psd_to_infinity_and_speech_recovers() {
+        let mut filter = MicNoiseFilter::new();
+
+        // Feed 20 frames (40 hops > SUB_WINDOW_HOPS = 28) of huge finite 6.2e16 sine so the
+        // minimum-statistics tracker completes a sub-window and updates `noise_psd`.
+        let huge_sine = generate_sine(440.0, 6.2e16_f32, VAD_FRAME_SAMPLES * 20);
+        let huge_out = process_in_vad_frames(&mut filter, &huge_sine);
+        assert!(
+            huge_out
+                .iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
+            "outputs from huge finite sine must remain finite and clamped to [-1.0, 1.0]"
+        );
+        assert!(
+            filter.windows_completed >= 1,
+            "expected at least one completed sub-window during huge finite burst"
+        );
+        assert!(
+            filter.noise_psd.iter().all(|p| p.is_finite()),
+            "noise_psd must never latch to +Inf on huge finite inputs"
+        );
+
+        // Follow with normal 0.3 amplitude speech-like frames (no reset) and verify the noise
+        // floor decays cleanly rather than remaining pinned to the -20 dB gain floor.
+        let speech = generate_speech_like_signal(VAD_FRAME_SAMPLES * 160, 0xBEEF_2929, 0.3);
+        let speech_out = process_in_vad_frames(&mut filter, &speech);
+        assert!(
+            speech_out
+                .iter()
+                .all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
+            "recovered speech must remain finite and within [-1.0, 1.0]"
+        );
+        assert!(filter.noise_psd.iter().all(|p| p.is_finite()));
+
+        let tail_start = VAD_FRAME_SAMPLES * 120;
+        let raw_db = compute_rms_dbfs(&speech[tail_start..speech.len() - NOISE_FILTER_HOP_SIZE]);
+        let post_db = compute_rms_dbfs(&speech_out[tail_start + NOISE_FILTER_HOP_SIZE..]);
+        let loss_db = raw_db - post_db;
+        assert!(
+            loss_db < 10.0,
+            "normal speech must recover cleanly after huge finite burst (not pinned to -20 dB); raw={raw_db:.2} dBFS, post={post_db:.2} dBFS, loss={loss_db:.2} dB"
+        );
+
+        // After a brief quiet pause, the tracked noise floor decays back to silence so subsequent
+        // speech passes through at near-unity gain (<= 3.5 dB loss).
+        let silence = vec![0.0_f32; VAD_FRAME_SAMPLES * 40];
+        let _ = process_in_vad_frames(&mut filter, &silence);
+        let post_pause_speech =
+            generate_speech_like_signal(VAD_FRAME_SAMPLES * 40, 0xBEEF_2930, 0.3);
+        let post_pause_out = process_in_vad_frames(&mut filter, &post_pause_speech);
+        let pause_raw_db =
+            compute_rms_dbfs(&post_pause_speech[..post_pause_speech.len() - NOISE_FILTER_HOP_SIZE]);
+        let pause_post_db = compute_rms_dbfs(&post_pause_out[NOISE_FILTER_HOP_SIZE..]);
+        let pause_loss_db = pause_raw_db - pause_post_db;
+        assert!(
+            pause_loss_db <= 3.5,
+            "speech after quiet pause must recover to near-unity gain; raw={pause_raw_db:.2} dBFS, post={pause_post_db:.2} dBFS, loss={pause_loss_db:.2} dB"
         );
     }
 }

@@ -963,8 +963,10 @@ where
         let mut tray_updated = false;
         let mut worker_just_started = false;
         if listening_mode_changed {
-            self.reset_vad_hysteresis();
             let actions = self.state_machine.set_mode(self.config.listening_mode);
+            if actions.state_changed {
+                self.reset_vad_hysteresis();
+            }
             if actions.start_worker {
                 self.ensure_worker_started_with_fallback()?;
                 worker_just_started = true;
@@ -1220,16 +1222,12 @@ where
     }
 
     fn evaluate_channel_vad(&mut self, source: AudioSource, raw_prob: f32) -> VadFrameDecision {
-        let sanitized_prob = if raw_prob.is_finite() {
-            raw_prob.clamp(0.0, 1.0)
-        } else {
-            0.0
+        let mut decision = VadFrameDecision::new(raw_prob, false);
+        decision.is_speech = match source {
+            AudioSource::Mic => self.mic_vad_state.update(decision.probability),
+            AudioSource::System => self.system_vad_state.update(decision.probability),
         };
-        let is_speech = match source {
-            AudioSource::Mic => self.mic_vad_state.update(sanitized_prob),
-            AudioSource::System => self.system_vad_state.update(sanitized_prob),
-        };
-        VadFrameDecision::new(sanitized_prob, is_speech)
+        decision
     }
 
     fn process_inference_frame(
@@ -4794,5 +4792,91 @@ mod tests {
         assert!(coord.current_transcript_path().is_none());
         assert_eq!(count_txt_files(&output_dir), 0);
         assert_eq!(count_txt_files(&fallback_dir), 0);
+    }
+
+    #[test]
+    fn switching_listening_mode_while_transcribing_preserves_vad_sustain_state() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = AppConfig {
+            listening_mode: crate::config::ListeningMode::VoiceActivated,
+            output_dir: Some(temp.path().join("Transcripts")),
+            ..AppConfig::default()
+        };
+
+        let mut vad = MockVoiceActivityDetector::new();
+        let mut vad_seq = Sequence::new();
+        vad.expect_reset()
+            .times(1)
+            .in_sequence(&mut vad_seq)
+            .return_const(());
+        // 4 onset frames (>= 0.55) confirm Mic speech and transition to Transcribing.
+        vad.expect_speech_probability_for()
+            .times(4)
+            .in_sequence(&mut vad_seq)
+            .returning(|_, _| Ok(0.80));
+        // Sustain-band frame (0.45 >= 0.35, < 0.55) after mode toggle must remain speech_active.
+        vad.expect_speech_probability_for()
+            .times(1)
+            .in_sequence(&mut vad_seq)
+            .returning(|_, _| Ok(0.45));
+
+        let observed_decisions = Arc::new(Mutex::new(Vec::new()));
+        let dec_log = Arc::clone(&observed_decisions);
+        let mut inference = MockInferenceBackend::new();
+        inference
+            .expect_ensure_started()
+            .times(1)
+            .returning(|_| Ok(()));
+        inference
+            .expect_process_frame()
+            .times(5)
+            .returning(move |frame, vad| {
+                dec_log
+                    .lock()
+                    .expect("lock dec_log")
+                    .push((frame.timestamp_ms, vad));
+                Ok(Vec::new())
+            });
+
+        let overlay = MockOverlayPresenter::new();
+        let mut tray = MockTrayNotifier::new();
+        tray.expect_set_state().times(2).returning(|_, _| Ok(()));
+
+        let mut coord = SessionCoordinator::new(
+            config.clone(),
+            test_paths(temp.path()),
+            vad,
+            inference,
+            overlay,
+            tray,
+        )
+        .with_clock(fixed_clock(FIXED_UTC));
+
+        coord.start_listening(true).expect("start");
+        feed_onset_frames(&mut coord, AudioSource::Mic, 1_096, 0.5).expect("onset");
+        assert_eq!(coord.state(), &ListeningState::Transcribing);
+
+        // Toggle listening_mode mid-utterance while Transcribing -> state does not change,
+        // so active VAD sustain hysteresis must NOT be reset.
+        let updated = AppConfig {
+            listening_mode: crate::config::ListeningMode::AlwaysOn,
+            ..config
+        };
+        coord
+            .apply_config_update(updated)
+            .expect("toggle listening_mode while transcribing");
+        assert_eq!(coord.state(), &ListeningState::Transcribing);
+
+        // Subsequent sustain-band frame (prob = 0.45) must keep is_speech == true.
+        coord
+            .on_audio_frame(audio_frame(AudioSource::Mic, 1_128, 0.3))
+            .expect("sustain frame after mode toggle");
+
+        let decisions = observed_decisions.lock().expect("read decisions");
+        assert_eq!(
+            decisions.last().copied(),
+            Some((1_128, VadFrameDecision::new(0.45, true))),
+            "mid-utterance mode toggle must preserve speech_active on sustain-band frames"
+        );
     }
 }
