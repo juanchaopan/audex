@@ -98,6 +98,31 @@ pub struct DualAudioFrame {
     pub timestamp_ms: u64,
 }
 
+/// Per-frame voice activity detection probability and hysteresis-gated speech decision.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VadFrameDecision {
+    /// Sanitized VAD speech probability clamped to `0.0..=1.0`.
+    pub probability: f32,
+    /// Whether the parent VAD hysteresis gate considers this frame active speech.
+    pub is_speech: bool,
+}
+
+impl VadFrameDecision {
+    /// Constructs a [`VadFrameDecision`], sanitizing non-finite probabilities to `0.0`
+    /// and clamping finite probabilities to `0.0..=1.0`.
+    pub fn new(probability: f32, is_speech: bool) -> Self {
+        let sanitized = if probability.is_finite() {
+            probability.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Self {
+            probability: sanitized,
+            is_speech,
+        }
+    }
+}
+
 /// Hot-plug and power lifecycle events emitted by the audio capture adapter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -357,8 +382,13 @@ pub trait InferenceBackend: Send {
     /// Ensures the inference worker process is started and initialized with `config`.
     fn ensure_started(&mut self, config: &AppConfig) -> Result<(), PortError>;
 
-    /// Processes a tagged 16 kHz mono frame and returns any partial or finalized utterances.
-    fn process_frame(&mut self, frame: &DualAudioFrame) -> Result<Vec<UtteranceEvent>, PortError>;
+    /// Processes a tagged 16 kHz mono frame paired with its parent [`VadFrameDecision`]
+    /// and returns any partial or finalized utterances.
+    fn process_frame(
+        &mut self,
+        frame: &DualAudioFrame,
+        vad: VadFrameDecision,
+    ) -> Result<Vec<UtteranceEvent>, PortError>;
 
     /// Flushes any buffered partial utterances at session end or model reload.
     fn flush_session(&mut self) -> Result<Vec<UtteranceEvent>, PortError>;
@@ -672,6 +702,52 @@ mod tests {
         assert_eq!(
             decoded.action,
             Some(NotificationAction::RevealTranscript(transcript))
+        );
+    }
+
+    #[test]
+    fn vad_frame_decision_sanitizes_and_clamps_probability() {
+        assert_eq!(
+            VadFrameDecision::new(0.75, true),
+            VadFrameDecision {
+                probability: 0.75,
+                is_speech: true,
+            }
+        );
+        assert_eq!(
+            VadFrameDecision::new(-0.25, false),
+            VadFrameDecision {
+                probability: 0.0,
+                is_speech: false,
+            }
+        );
+        assert_eq!(
+            VadFrameDecision::new(1.5, true),
+            VadFrameDecision {
+                probability: 1.0,
+                is_speech: true,
+            }
+        );
+        assert_eq!(
+            VadFrameDecision::new(f32::NAN, false),
+            VadFrameDecision {
+                probability: 0.0,
+                is_speech: false,
+            }
+        );
+        assert_eq!(
+            VadFrameDecision::new(f32::INFINITY, false),
+            VadFrameDecision {
+                probability: 0.0,
+                is_speech: false,
+            }
+        );
+        assert_eq!(
+            VadFrameDecision::new(f32::NEG_INFINITY, false),
+            VadFrameDecision {
+                probability: 0.0,
+                is_speech: false,
+            }
         );
     }
 }

@@ -11,6 +11,7 @@ aec3.workspace = true
 audex-core.workspace = true
 crossbeam-channel.workspace = true
 rubato.workspace = true
+rustfft.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 windows = { workspace = true, features = [

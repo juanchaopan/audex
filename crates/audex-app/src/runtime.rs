@@ -2510,6 +2510,7 @@ mod tests {
         fn process_frame(
             &mut self,
             _frame: &DualAudioFrame,
+            _vad: audex_core::ports::VadFrameDecision,
         ) -> std::result::Result<Vec<UtteranceEvent>, PortError> {
             Ok(Vec::new())
         }
@@ -4394,8 +4395,12 @@ mod tests {
             timestamp_ms,
         };
 
-        // 1. Speech onset #1 spawns worker -> emits one concise DirectML hybrid fallback notice.
-        harness.controller.handle_audio_frame(speech_frame(1_000));
+        // 1. Speech onset #1 (4 consecutive frames) spawns worker -> emits one concise DirectML hybrid fallback notice.
+        for idx in 0_u64..4 {
+            harness
+                .controller
+                .handle_audio_frame(speech_frame(1_000 + idx * 32));
+        }
         let first_cmds = harness.drain_commands();
         let first_notes = collect_notifications(&first_cmds);
         assert_eq!(first_notes.len(), 1, "expected 1 warning: {first_notes:?}");
@@ -4430,8 +4435,12 @@ mod tests {
         );
         let _ = harness.drain_commands();
 
-        // 3. Speech onset #2 respawns worker -> fallback notice deduplicates for unchanged (model, EP).
-        harness.controller.handle_audio_frame(speech_frame(70_000));
+        // 3. Speech onset #2 (4 consecutive frames) respawns worker -> fallback notice deduplicates for unchanged (model, EP).
+        for idx in 0_u64..4 {
+            harness
+                .controller
+                .handle_audio_frame(speech_frame(70_000 + idx * 32));
+        }
         let respawn_cmds = harness.drain_commands();
         let respawn_notes = collect_notifications(&respawn_cmds);
         assert_eq!(

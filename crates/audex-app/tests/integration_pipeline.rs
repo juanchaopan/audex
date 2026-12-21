@@ -9,14 +9,16 @@
 //! 4. Startup auto-listening, staged offline import model-ready auto-start, and
 //!    manual `Stop Listening` worker release + manual-pause protection.
 
+use std::collections::VecDeque;
 use std::f32::consts::TAU;
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use audex_audio::{
-    AEC3_SAMPLE_RATE_HZ, DualAecProcessor, DualStubAudioCapture, VAD_FRAME_DURATION_MS,
-    VAD_FRAME_SAMPLES, compute_rms_dbfs,
+    AEC3_SAMPLE_RATE_HZ, DualAecProcessor, DualStubAudioCapture, MicNoiseFilter,
+    VAD_FRAME_DURATION_MS, VAD_FRAME_SAMPLES, compute_rms_dbfs,
 };
 use audex_core::catalog::{
     ExecutionProvider, InstalledModelManifest, MANIFEST_FILE_NAME, ModelArtifactSpec,
@@ -27,19 +29,22 @@ use audex_core::config::{AppConfig, CONFIG_FILE_NAME, ListeningMode};
 use audex_core::migrations::MigrationRunner;
 use audex_core::pipeline::{
     AUTO_START_LISTENING_NOTE, AutoStartPolicy, ListeningState, MAX_GPU_FALLBACK_BODY_CHARS,
-    SessionCoordinator, SessionPaths, append_auto_start_note,
+    SessionCoordinator, SessionPaths, VAD_ONSET_CONSECUTIVE_FRAMES, VAD_ONSET_PROB_THRESHOLD,
+    append_auto_start_note, is_non_speech_or_degenerate_repetition,
 };
 use audex_core::ports::{
     AudioSource, DualAudioFrame, InferenceBackend, NotificationLevel, PortError, SpeakerLabel,
-    TrayNotification, TrayNotifier, TrayState, UtteranceEvent, VoiceActivityDetector,
+    TrayNotification, TrayNotifier, TrayState, UtteranceEvent, VadFrameDecision,
+    VoiceActivityDetector,
 };
 use audex_core::storage::summarize_for_filename;
+use audex_inference::ipc::read_parent_message;
 use audex_inference::{
     ChildWorkerBackend, DownloadError, ENV_SYNTHETIC_WORKER, EnergyVad, IpcAudioChunk,
-    SyntheticWorkerFactory, WorkerEngineFactory, WorkerInitConfig, WorkerLaunchSpec, WorkerSession,
-    delete_installed_profile, import_offline_profile, is_profile_installed,
-    is_profile_spec_installed, is_whisper_non_speech_hallucination, resolve_whisper_fp32_ep_plan,
-    sanitize_ort_error_summary, verify_installed_profile,
+    ParentMessage, SyntheticWorkerFactory, WorkerEngineFactory, WorkerInitConfig, WorkerLaunchSpec,
+    WorkerSession, delete_installed_profile, import_offline_profile, is_profile_installed,
+    is_profile_spec_installed, resolve_whisper_fp32_ep_plan, sanitize_ort_error_summary,
+    verify_installed_profile, write_audio_samples,
 };
 use audex_ui::{PNG_MAGIC, WarpOverlayPresenter};
 use jiff::ZonedDateTime;
@@ -198,7 +203,11 @@ impl InferenceBackend for RecordingInferenceBackend {
         Ok(())
     }
 
-    fn process_frame(&mut self, frame: &DualAudioFrame) -> Result<Vec<UtteranceEvent>, PortError> {
+    fn process_frame(
+        &mut self,
+        frame: &DualAudioFrame,
+        _vad: VadFrameDecision,
+    ) -> Result<Vec<UtteranceEvent>, PortError> {
         if !self.running {
             return Err(PortError::Inference("worker not running".to_owned()));
         }
@@ -286,6 +295,44 @@ impl TrayNotifier for RecordingTrayNotifier {
     }
 }
 
+fn assert_mvp_replay_and_artifacts(
+    backend: &RecordingInferenceBackend,
+    overlay: &WarpOverlayPresenter,
+    tray: &RecordingTrayNotifier,
+    file_name: &str,
+    temp_root: &Path,
+) {
+    assert!(!backend.is_worker_running());
+    assert_eq!(backend.start_count, 1);
+    assert_eq!(backend.shutdown_count, 1);
+
+    // Confirm 1.5 s pre-speech frames were replayed chronologically ahead of the confirmed onset frame.
+    assert!(backend.seen_frames.len() >= 9);
+    assert_eq!(
+        &backend.seen_frames[..7],
+        &[
+            (AudioSource::Mic, 100),
+            (AudioSource::System, 200),
+            (AudioSource::Mic, 900),
+            (AudioSource::Mic, 1_404),
+            (AudioSource::Mic, 1_436),
+            (AudioSource::Mic, 1_468),
+            (AudioSource::Mic, 1_500),
+        ]
+    );
+
+    let png = overlay.last_png().expect("WARP overlay PNG rendered");
+    assert!(png.starts_with(&PNG_MAGIC));
+    assert!(
+        tray.notifications
+            .iter()
+            .any(|n| n.title == "Transcript Saved" && n.body.contains(file_name)),
+        "expected Transcript Saved tray notification, got: {:?}",
+        tray.notifications
+    );
+    assert!(!contains_raw_audio_files(temp_root));
+}
+
 #[test]
 fn full_mvp_cross_crate_pipeline_migrates_replays_renders_saves_and_releases_worker() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -317,12 +364,12 @@ fn full_mvp_cross_crate_pipeline_migrates_replays_renders_saves_and_releases_wor
     };
     let paths = SessionPaths::from_app_dirs(temp.path().join("Documents"), &config_dir);
 
-    // Step 2: Queue 1.5 s pre-speech silent frames followed by Me + Remote speech onset.
+    // Step 2: Queue 1.5 s pre-speech silent frames followed by 4-frame Mic + System speech onset.
     let capture = DualStubAudioCapture::with_defaults();
     capture.push_silence(AudioSource::Mic, 1, 100);
     capture.push_silence(AudioSource::System, 1, 200);
     capture.push_silence(AudioSource::Mic, 1, 900);
-    capture.push_tone(AudioSource::Mic, 440.0, 0.5, 1, 1_500);
+    capture.push_tone(AudioSource::Mic, 440.0, 0.5, 4, 1_404);
     capture.push_tone(AudioSource::System, 520.0, 0.5, 2, 1_532);
 
     let vad = EnergyVad::default();
@@ -337,16 +384,16 @@ fn full_mvp_cross_crate_pipeline_migrates_replays_renders_saves_and_releases_wor
         .expect("start Auto-listen");
     assert_eq!(coordinator.state(), &ListeningState::Monitoring);
 
-    // Feed pre-speech silent frames: stays Monitoring, buffers in 1.5 s ring buffer.
-    for _ in 0..3 {
+    // Feed pre-speech silent frames and first 3 onset frames: stays Monitoring, buffers in 1.5 s ring buffer.
+    for _ in 0..6 {
         let frame = capture.frames_receiver().try_recv().expect("pre-speech");
         coordinator.on_audio_frame(frame).expect("buffer frame");
     }
     assert_eq!(coordinator.state(), &ListeningState::Monitoring);
     assert!(coordinator.current_transcript_path().is_none());
 
-    // Speech onset frame (`Me` at 1_500 ms): triggers EnergyVad, starts worker, replays pre-speech,
-    // and writes direct final `YYYYMMDDHHMM <summary>.txt` on the very first finalized utterance.
+    // 4th consecutive speech onset frame (`Mic` at 1_500 ms): confirms EnergyVad onset, starts
+    // worker, replays pre-speech, and writes direct final `YYYYMMDDHHMM <summary>.txt`.
     let onset_frame = capture.frames_receiver().try_recv().expect("onset frame");
     coordinator
         .on_audio_frame(onset_frame)
@@ -412,35 +459,7 @@ fn full_mvp_cross_crate_pipeline_migrates_replays_renders_saves_and_releases_wor
     assert!(idle_actions.shutdown_worker);
 
     let (_vad, backend, overlay, tray) = coordinator.into_parts();
-    assert!(!backend.is_worker_running());
-    assert_eq!(backend.start_count, 1);
-    assert_eq!(backend.shutdown_count, 1);
-
-    // Confirm 1.5 s pre-speech frames were replayed chronologically ahead of the onset frame.
-    assert!(backend.seen_frames.len() >= 6);
-    assert_eq!(
-        &backend.seen_frames[..4],
-        &[
-            (AudioSource::Mic, 100),
-            (AudioSource::System, 200),
-            (AudioSource::Mic, 900),
-            (AudioSource::Mic, 1_500),
-        ]
-    );
-
-    let png = overlay.last_png().expect("WARP overlay PNG rendered");
-    assert!(png.starts_with(&PNG_MAGIC));
-
-    assert!(
-        tray.notifications
-            .iter()
-            .any(|n| n.title == "Transcript Saved" && n.body.contains(file_name)),
-        "expected Transcript Saved tray notification, got: {:?}",
-        tray.notifications
-    );
-
-    // Strict privacy invariant: zero raw audio files anywhere on disk.
-    assert!(!contains_raw_audio_files(temp.path()));
+    assert_mvp_replay_and_artifacts(&backend, &overlay, &tray, file_name, temp.path());
 }
 
 #[test]
@@ -476,9 +495,10 @@ fn real_inference_worker_subprocess_round_trips_via_child_worker_backend() {
     stub.push_tone(AudioSource::System, 520.0, 0.35, 3, 200);
 
     let mut all_events = Vec::new();
+    let speech_vad = VadFrameDecision::new(0.90, true);
     while let Ok(frame) = stub.frames_receiver().try_recv() {
         let events = backend
-            .process_frame(&frame)
+            .process_frame(&frame, speech_vad)
             .expect("send PCM chunk to real worker subprocess");
         all_events.extend(events);
     }
@@ -704,11 +724,11 @@ fn missing_models_startup_offline_import_auto_starts_and_persists_transcript() {
     let import_note = append_auto_start_note("Imported: EU + EN High-Precision.", true);
     assert!(import_note.contains(AUTO_START_LISTENING_NOTE));
 
-    // Feed dual-source Me + Remote speech through EnergyVad + SessionCoordinator.
+    // Feed dual-source Mic + System speech through EnergyVad + SessionCoordinator.
     let capture = DualStubAudioCapture::with_defaults();
     capture.push_silence(AudioSource::Mic, 1, 100);
     capture.push_silence(AudioSource::System, 1, 200);
-    capture.push_tone(AudioSource::Mic, 440.0, 0.5, 1, 1_500);
+    capture.push_tone(AudioSource::Mic, 440.0, 0.5, 4, 1_404);
     capture.push_tone(AudioSource::System, 520.0, 0.5, 2, 1_532);
     while let Ok(frame) = capture.frames_receiver().try_recv() {
         coordinator
@@ -946,7 +966,11 @@ impl InferenceBackend for SyntheticSessionBackend {
         Ok(())
     }
 
-    fn process_frame(&mut self, frame: &DualAudioFrame) -> Result<Vec<UtteranceEvent>, PortError> {
+    fn process_frame(
+        &mut self,
+        frame: &DualAudioFrame,
+        vad: VadFrameDecision,
+    ) -> Result<Vec<UtteranceEvent>, PortError> {
         let Some(session) = self.session.as_mut() else {
             return Err(PortError::Inference(
                 "synthetic worker session not running".to_owned(),
@@ -955,6 +979,8 @@ impl InferenceBackend for SyntheticSessionBackend {
         let chunk = IpcAudioChunk {
             source: frame.source,
             timestamp_ms: frame.timestamp_ms,
+            vad_probability: vad.probability,
+            vad_speech: vad.is_speech,
             samples: frame.samples.clone(),
         };
         let responses = session.process_audio(&chunk).map_err(PortError::from)?;
@@ -1467,7 +1493,7 @@ fn list_txt_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Cross-crate test backend combining worker hysteresis RMS gating (`>= 0.008` for 3 onset frames)
-/// with [`is_whisper_non_speech_hallucination`] from `audex-inference`.
+/// with [`is_non_speech_or_degenerate_repetition`] from `audex-core`.
 struct WhisperFilteredHysteresisBackend {
     running: bool,
     start_count: usize,
@@ -1500,7 +1526,11 @@ impl InferenceBackend for WhisperFilteredHysteresisBackend {
         Ok(())
     }
 
-    fn process_frame(&mut self, frame: &DualAudioFrame) -> Result<Vec<UtteranceEvent>, PortError> {
+    fn process_frame(
+        &mut self,
+        frame: &DualAudioFrame,
+        _vad: VadFrameDecision,
+    ) -> Result<Vec<UtteranceEvent>, PortError> {
         if !self.running {
             return Err(PortError::Inference("worker not running".to_owned()));
         }
@@ -1525,7 +1555,7 @@ impl InferenceBackend for WhisperFilteredHysteresisBackend {
         let Some(raw_text) = self.scripted_decodes.pop_front() else {
             return Ok(Vec::new());
         };
-        if is_whisper_non_speech_hallucination(&raw_text) {
+        if is_non_speech_or_degenerate_repetition(&raw_text) {
             self.filtered_hallucinations += 1;
             return Ok(Vec::new());
         }
@@ -1647,7 +1677,7 @@ fn auto_listen_ambient_noise_and_filtered_whisper_hallucinations_emit_zero_files
 
     // 4. Subsequent real session respawns worker, creates 1 .txt file, and emits 1 Transcript Saved toast.
     let mut ts2 = ts + 70_000;
-    feed_constant_mic_frames(&mut coordinator, 0.15, 3, &mut ts2);
+    feed_constant_mic_frames(&mut coordinator, 0.15, 4, &mut ts2);
     assert_eq!(coordinator.inference_mut().start_count, 2);
     assert!(coordinator.subtitle_snapshot().visible);
     let saved_path = coordinator
@@ -1734,14 +1764,9 @@ fn explicit_cuda_whisper_fp32_fallback_notice_is_concise_and_deduplicated_across
         .start_listening(true)
         .expect("start Auto-listen");
 
-    // Session 1 onset spawns worker and reports the explicit CUDA fallback once.
-    coordinator
-        .on_audio_frame(make_audio_frame(
-            AudioSource::Mic,
-            vec![0.35_f32; VAD_FRAME_SAMPLES],
-            1_000,
-        ))
-        .expect("speech onset 1");
+    // Session 1 onset (4 consecutive frames) spawns worker and reports the explicit CUDA fallback once.
+    let mut ts1 = 1_000_u64;
+    feed_constant_mic_frames(&mut coordinator, 0.35, 4, &mut ts1);
     coordinator
         .report_worker_fallback(&preflight_notice)
         .expect("report explicit CUDA fallback");
@@ -1761,14 +1786,9 @@ fn explicit_cuda_whisper_fp32_fallback_notice_is_concise_and_deduplicated_across
     );
     assert!(!coordinator.inference_mut().is_worker_running());
 
-    // Session 2 onset respawns worker -> identical (model, EP) fallback must deduplicate.
-    coordinator
-        .on_audio_frame(make_audio_frame(
-            AudioSource::Mic,
-            vec![0.35_f32; VAD_FRAME_SAMPLES],
-            70_000,
-        ))
-        .expect("speech onset 2");
+    // Session 2 onset (4 consecutive frames) respawns worker -> identical (model, EP) fallback must deduplicate.
+    let mut ts2 = 70_000_u64;
+    feed_constant_mic_frames(&mut coordinator, 0.35, 4, &mut ts2);
     assert_eq!(coordinator.inference_mut().start_count, 2);
     coordinator
         .report_worker_fallback(&preflight_notice)
@@ -1827,4 +1847,773 @@ fn explicit_cuda_whisper_fp32_fallback_notice_is_concise_and_deduplicated_across
     );
     assert!(!warnings[1].body.contains("provider_bridge_ort"));
     assert!(!warnings[1].body.contains(r"E:\_work"));
+}
+
+#[test]
+fn repro_brief_chime_and_repetitive_hallucination_emit_no_transcript() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let scripted = [
+        (false, "I don't know. I don't know. I don't know."),
+        (true, "I don't know. I don't know. I don't know."),
+        (false, "你好好好好好好"),
+        (true, "你好好好好好好"),
+    ];
+    let (mut coordinator, output_dir, fallback_dir) =
+        start_ipc_auto_listen_coordinator(temp.path(), IpcRoundTripBackend::scripted(&scripted));
+
+    // (a) Brief 3-frame chime (96 ms) followed by silence must stay in Monitoring without
+    // spawning or starting the inference backend.
+    let mut ts = 1_000_u64;
+    feed_constant_mic_frames(&mut coordinator, 0.35, 3, &mut ts);
+    feed_constant_mic_frames(&mut coordinator, 0.0, 3, &mut ts);
+    assert_eq!(
+        coordinator.state(),
+        &ListeningState::Monitoring,
+        "brief 3-frame chime must not wake transcription"
+    );
+    assert_eq!(
+        coordinator.inference_mut().start_count,
+        0,
+        "brief 3-frame chime must not start the inference backend"
+    );
+
+    // (b) Sustained speech frames wake a session that receives only degenerate repetitive
+    // hallucinations; ending on silence timeout must create zero .txt files and zero toasts.
+    let mut session_ts = 2_000_u64;
+    feed_constant_mic_frames(&mut coordinator, 0.35, 8, &mut session_ts);
+    assert_eq!(coordinator.state(), &ListeningState::Transcribing);
+    assert_eq!(coordinator.inference_mut().start_count, 1);
+
+    let close = coordinator
+        .on_tick(session_ts + 30_000)
+        .expect("close session on silence timeout");
+    assert!(close.close_session && close.hide_overlay);
+    assert_eq!(coordinator.state(), &ListeningState::Monitoring);
+    assert!(!coordinator.subtitle_snapshot().visible);
+    assert!(coordinator.current_transcript_path().is_none());
+    assert_eq!(
+        list_txt_files(&output_dir),
+        Vec::<PathBuf>::new(),
+        "repetitive hallucinations must not create .txt files in output_dir"
+    );
+    assert_eq!(
+        list_txt_files(&fallback_dir),
+        Vec::<PathBuf>::new(),
+        "repetitive hallucinations must not create .txt files in fallback_dir"
+    );
+
+    let (_vad, backend, _overlay, tray) = coordinator.into_parts();
+    assert_eq!(
+        backend.scripted.as_ref().map(VecDeque::len),
+        Some(0),
+        "all 4 scripted degenerate hallucinations must have been emitted and filtered"
+    );
+    assert_eq!(
+        count_transcript_saved_toasts(&tray),
+        0,
+        "repetitive hallucinations must not post Transcript Saved notification, got: {:?}",
+        tray.notifications
+    );
+}
+
+/// Generates stationary synthetic fan noise combining `60 Hz` mains/motor rumble with steady
+/// broadband fan hiss at `16 kHz`.
+fn generate_fan_rumble_and_hiss(
+    num_samples: usize,
+    seed: u64,
+    rumble_amp: f32,
+    hiss_amp: f32,
+) -> Vec<f32> {
+    let mut prng = seed | 1;
+    let (mut p0, mut p1) = (0.0_f32, 0.0_f32);
+    #[allow(clippy::cast_precision_loss)]
+    let sr = AEC3_SAMPLE_RATE_HZ as f32;
+
+    (0..num_samples)
+        .map(|idx| {
+            prng = prng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            #[allow(clippy::cast_precision_loss)]
+            let white = ((prng >> 40) as f32 / ((1_u32 << 24) as f32)) * 2.0 - 1.0;
+            p0 = 0.96 * p0 + 0.04 * white;
+            p1 = 0.85 * p1 + 0.15 * white;
+            #[allow(clippy::cast_precision_loss)]
+            let t = (idx as f32) / sr;
+            let rumble = rumble_amp * (TAU * 60.0 * t).sin();
+            let hiss = hiss_amp * (p0 * 1.4 + p1 * 0.9 + white * 0.35);
+            (rumble + hiss).clamp(-0.95, 0.95)
+        })
+        .collect()
+}
+
+/// Binary `0x02` IPC round-trip [`InferenceBackend`] that encodes every frame with
+/// [`write_audio_samples`], decodes it back via [`read_parent_message`], records the decoded
+/// [`IpcAudioChunk`] metadata, and forwards to either [`SyntheticWorkerFactory`] or scripted
+/// utterance events triggered on VAD-confirmed frames.
+struct IpcRoundTripBackend {
+    running: bool,
+    start_count: usize,
+    shutdown_count: usize,
+    session: Option<Box<dyn WorkerSession>>,
+    scripted: Option<VecDeque<(bool, String)>>,
+    received_chunks: Vec<(AudioSource, u64, f32, bool)>,
+}
+
+impl IpcRoundTripBackend {
+    fn synthetic() -> Self {
+        Self {
+            running: false,
+            start_count: 0,
+            shutdown_count: 0,
+            session: None,
+            scripted: None,
+            received_chunks: Vec::new(),
+        }
+    }
+
+    fn scripted(events: &[(bool, &str)]) -> Self {
+        Self {
+            running: false,
+            start_count: 0,
+            shutdown_count: 0,
+            session: None,
+            scripted: Some(
+                events
+                    .iter()
+                    .map(|&(is_final, text)| (is_final, text.to_owned()))
+                    .collect(),
+            ),
+            received_chunks: Vec::new(),
+        }
+    }
+}
+
+impl InferenceBackend for IpcRoundTripBackend {
+    fn ensure_started(&mut self, config: &AppConfig) -> Result<(), PortError> {
+        if self.running {
+            return Ok(());
+        }
+        if self.scripted.is_none() {
+            let init = WorkerInitConfig {
+                profile_id: config.active_model_profile.clone(),
+                model_dir: PathBuf::from("synthetic-model"),
+                execution_provider: config.execution_provider,
+                enable_remote_diarization: false,
+                enable_overlap_separation: false,
+                diarization_dir: None,
+                separation_dir: None,
+            };
+            let session = SyntheticWorkerFactory
+                .create_session(&init)
+                .map_err(PortError::from)?;
+            self.session = Some(session);
+        }
+        self.running = true;
+        self.start_count += 1;
+        Ok(())
+    }
+
+    fn process_frame(
+        &mut self,
+        frame: &DualAudioFrame,
+        vad: VadFrameDecision,
+    ) -> Result<Vec<UtteranceEvent>, PortError> {
+        if !self.running {
+            return Err(PortError::Inference("IPC worker not running".to_owned()));
+        }
+
+        // Round-trip through the real binary `0x02` wire protocol.
+        let mut wire = Vec::new();
+        write_audio_samples(
+            &mut wire,
+            frame.source,
+            frame.timestamp_ms,
+            vad,
+            &frame.samples,
+        )
+        .map_err(|err| PortError::Inference(err.to_string()))?;
+
+        let mut cursor = Cursor::new(wire);
+        let decoded = match read_parent_message(&mut cursor)
+            .map_err(|err| PortError::Inference(err.to_string()))?
+        {
+            Some(ParentMessage::Audio(chunk)) => chunk,
+            other => {
+                return Err(PortError::Inference(format!(
+                    "expected binary 0x02 Audio frame, got {other:?}"
+                )));
+            }
+        };
+        assert_eq!(decoded.source, frame.source);
+        assert_eq!(decoded.timestamp_ms, frame.timestamp_ms);
+        assert_eq!(decoded.vad_speech, vad.is_speech);
+        assert_eq!(decoded.samples.len(), frame.samples.len());
+        self.received_chunks.push((
+            decoded.source,
+            decoded.timestamp_ms,
+            decoded.vad_probability,
+            decoded.vad_speech,
+        ));
+
+        if let Some(scripted) = self.scripted.as_mut() {
+            if !decoded.vad_speech {
+                return Ok(Vec::new());
+            }
+            let Some((is_final, text)) = scripted.pop_front() else {
+                return Ok(Vec::new());
+            };
+            return Ok(vec![UtteranceEvent {
+                source: decoded.source,
+                speaker: decoded.source.default_speaker(),
+                text,
+                is_final,
+                overlap: false,
+                timestamp_ms: decoded.timestamp_ms,
+            }]);
+        }
+
+        let session = self
+            .session
+            .as_mut()
+            .ok_or_else(|| PortError::Inference("synthetic session missing".to_owned()))?;
+        let responses = session.process_audio(&decoded).map_err(PortError::from)?;
+        Ok(responses
+            .into_iter()
+            .filter_map(audex_inference::WorkerResponse::into_utterance_event)
+            .collect())
+    }
+
+    fn flush_session(&mut self) -> Result<Vec<UtteranceEvent>, PortError> {
+        let Some(session) = self.session.as_mut() else {
+            return Ok(Vec::new());
+        };
+        let responses = session.flush().map_err(PortError::from)?;
+        Ok(responses
+            .into_iter()
+            .filter_map(audex_inference::WorkerResponse::into_utterance_event)
+            .collect())
+    }
+
+    fn shutdown_worker(&mut self) -> Result<(), PortError> {
+        if self.running {
+            self.running = false;
+            self.session = None;
+            self.shutdown_count += 1;
+        }
+        Ok(())
+    }
+
+    fn is_worker_running(&self) -> bool {
+        self.running
+    }
+}
+
+type IpcTestCoordinator =
+    SessionCoordinator<EnergyVad, IpcRoundTripBackend, WarpOverlayPresenter, RecordingTrayNotifier>;
+
+fn start_ipc_auto_listen_coordinator(
+    temp_root: &Path,
+    backend: IpcRoundTripBackend,
+) -> (IpcTestCoordinator, PathBuf, PathBuf) {
+    let config_dir = temp_root.join("config");
+    let output_dir = temp_root.join("transcripts");
+    fs::create_dir_all(&output_dir).expect("create output dir");
+    let paths = SessionPaths::from_app_dirs(temp_root.join("Documents"), &config_dir);
+    let fallback_dir = paths.fallback_output_dir.clone();
+    let config = AppConfig {
+        listening_mode: ListeningMode::VoiceActivated,
+        output_dir: Some(output_dir.clone()),
+        session_silence_timeout_secs: 30,
+        worker_idle_timeout_secs: 60,
+        ..AppConfig::default()
+    };
+    let mut coordinator = SessionCoordinator::new(
+        config,
+        paths,
+        EnergyVad::default(),
+        backend,
+        WarpOverlayPresenter::new(420, 132, 96.0),
+        RecordingTrayNotifier::default(),
+    )
+    .with_clock(fixed_clock);
+    coordinator
+        .start_listening(true)
+        .expect("start Auto-listen coordinator");
+    assert_eq!(coordinator.state(), &ListeningState::Monitoring);
+    (coordinator, output_dir, fallback_dir)
+}
+
+fn filter_mic_and_system_pair(
+    aec: &mut DualAecProcessor,
+    noise_filter: &mut MicNoiseFilter,
+    sys_samples: Vec<f32>,
+    mic_samples: Vec<f32>,
+    timestamp_ms: u64,
+) -> (Vec<DualAudioFrame>, Vec<DualAudioFrame>) {
+    let mut sys_out = aec.process_frame(make_audio_frame(
+        AudioSource::System,
+        sys_samples,
+        timestamp_ms,
+    ));
+    let mut mic_out = aec.process_frame(make_audio_frame(
+        AudioSource::Mic,
+        mic_samples,
+        timestamp_ms,
+    ));
+    for frame in &mut sys_out {
+        noise_filter.process_frame(frame);
+    }
+    for frame in &mut mic_out {
+        noise_filter.process_frame(frame);
+    }
+    (sys_out, mic_out)
+}
+
+fn count_transcript_saved_toasts(tray: &RecordingTrayNotifier) -> usize {
+    tray.notifications
+        .iter()
+        .filter(|note| note.title == "Transcript Saved")
+        .count()
+}
+
+#[test]
+fn stationary_fan_noise_through_aec_and_mic_noise_filter_never_wakes_coordinator() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (mut coordinator, output_dir, fallback_dir) =
+        start_ipc_auto_listen_coordinator(temp.path(), IpcRoundTripBackend::synthetic());
+
+    // 3.2 s (100 frames) of continuous stationary fan noise (60 Hz rumble + steady broadband hiss).
+    let total_frames = 100_usize;
+    let total_samples = total_frames * VAD_FRAME_SAMPLES;
+    let raw_fan = generate_fan_rumble_and_hiss(total_samples, 0xFA00_2901, 0.06, 0.045);
+
+    // Prove raw un-filtered fan noise WOULD trigger EnergyVad without MicNoiseFilter.
+    let mut raw_vad = EnergyVad::default();
+    let raw_triggers = (0..total_frames)
+        .filter(|&idx| {
+            let start = idx * VAD_FRAME_SAMPLES;
+            raw_vad
+                .speech_probability_for(
+                    AudioSource::Mic,
+                    &raw_fan[start..start + VAD_FRAME_SAMPLES],
+                )
+                .expect("raw fan vad")
+                >= VAD_ONSET_PROB_THRESHOLD
+        })
+        .count();
+    assert!(
+        raw_triggers >= 50,
+        "raw un-filtered fan noise must exceed VAD threshold, got {raw_triggers} frames"
+    );
+
+    let mut aec = DualAecProcessor::new().expect("construct DualAecProcessor");
+    let mut noise_filter = MicNoiseFilter::new();
+    let mut filtered_mic_all = Vec::with_capacity(total_samples);
+    let mut post_filter_frames = Vec::with_capacity(total_frames);
+    let mut last_ts = 0_u64;
+
+    for frame_idx in 0..total_frames {
+        let start = frame_idx * VAD_FRAME_SAMPLES;
+        let ts = (frame_idx as u64) * VAD_FRAME_DURATION_MS;
+        last_ts = ts;
+
+        let (sys_frames, mic_frames) = filter_mic_and_system_pair(
+            &mut aec,
+            &mut noise_filter,
+            vec![0.0_f32; VAD_FRAME_SAMPLES],
+            raw_fan[start..start + VAD_FRAME_SAMPLES].to_vec(),
+            ts,
+        );
+        assert!(
+            !aec.is_aec_active(),
+            "silent System loopback must keep AEC3 idle-bypassed (frame {frame_idx})"
+        );
+
+        for frame in sys_frames {
+            coordinator.on_audio_frame(frame).expect("system frame");
+        }
+        for frame in mic_frames {
+            filtered_mic_all.extend_from_slice(&frame.samples);
+            post_filter_frames.push(frame.clone());
+            coordinator.on_audio_frame(frame).expect("mic fan frame");
+        }
+
+        assert_eq!(
+            coordinator.state(),
+            &ListeningState::Monitoring,
+            "continuous fan noise must stay Monitoring (frame {frame_idx})"
+        );
+    }
+
+    // Verify >= 12 dB steady-state attenuation over the final 1.28 s after adaptation.
+    let steady_start = 60 * VAD_FRAME_SAMPLES;
+    let raw_steady_db = compute_rms_dbfs(&raw_fan[steady_start..]);
+    let post_steady_db = compute_rms_dbfs(&filtered_mic_all[steady_start..]);
+    let attenuation_db = raw_steady_db - post_steady_db;
+    assert!(
+        attenuation_db >= 12.0,
+        "expected >= 12 dB steady-state fan attenuation; raw={raw_steady_db:.2} dBFS, post={post_steady_db:.2} dBFS, atten={attenuation_db:.2} dB"
+    );
+
+    // Also verify binary `0x02` IPC + SyntheticWorkerSession emits zero events when fed the
+    // steady-state fan frames directly with non-speech VAD decisions.
+    let mut direct_ipc = IpcRoundTripBackend::synthetic();
+    direct_ipc
+        .ensure_started(&AppConfig::default())
+        .expect("start direct synthetic IPC backend");
+    let non_speech = VadFrameDecision::new(0.05, false);
+    for frame in &post_filter_frames[60..] {
+        let events = direct_ipc
+            .process_frame(frame, non_speech)
+            .expect("binary 0x02 IPC round-trip");
+        assert!(
+            events.is_empty(),
+            "non-speech fan frames over binary 0x02 IPC must emit zero events, got {events:?}"
+        );
+    }
+    assert_eq!(direct_ipc.flush_session().expect("flush"), Vec::new());
+    assert_eq!(direct_ipc.received_chunks.len(), total_frames - 60);
+
+    let _ = coordinator.on_tick(last_ts + 35_000).expect("silence tick");
+    assert_eq!(coordinator.state(), &ListeningState::Monitoring);
+    assert!(coordinator.current_transcript_path().is_none());
+    assert_eq!(list_txt_files(&output_dir), Vec::<PathBuf>::new());
+    assert_eq!(list_txt_files(&fallback_dir), Vec::<PathBuf>::new());
+
+    let (_vad, backend, _overlay, tray) = coordinator.into_parts();
+    assert_eq!(backend.start_count, 0);
+    assert_eq!(backend.received_chunks, Vec::new());
+    assert_eq!(count_transcript_saved_toasts(&tray), 0);
+    assert!(!contains_raw_audio_files(temp.path()));
+}
+
+#[test]
+fn brief_system_notification_chime_stays_monitoring_with_zero_worker_writes() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (mut coordinator, output_dir, fallback_dir) =
+        start_ipc_auto_listen_coordinator(temp.path(), IpcRoundTripBackend::synthetic());
+    let mut noise_filter = MicNoiseFilter::new();
+
+    #[allow(clippy::cast_precision_loss)]
+    let sr = AEC3_SAMPLE_RATE_HZ as f32;
+    let build_chime_frame = |idx: usize, ts: u64| -> DualAudioFrame {
+        let samples: Vec<f32> = (0..VAD_FRAME_SAMPLES)
+            .map(|s| {
+                #[allow(clippy::cast_precision_loss)]
+                let t = ((idx * VAD_FRAME_SAMPLES + s) as f32) / sr;
+                0.30 * (TAU * 880.0 * t).sin() + 0.25 * (TAU * 1_320.0 * t).sin()
+            })
+            .collect();
+        make_audio_frame(AudioSource::System, samples, ts)
+    };
+
+    // Two brief Windows notification chimes (3 frames = 96 ms, then 2 frames = 64 ms) on System
+    // separated and followed by silence.
+    let mut ts = 500_u64;
+    for chime_frames in [3_usize, 2_usize] {
+        for idx in 0..chime_frames {
+            let mut chime = build_chime_frame(idx, ts);
+            let before = chime.clone();
+            noise_filter.process_frame(&mut chime);
+            assert_eq!(
+                chime, before,
+                "System frames must bypass MicNoiseFilter untouched"
+            );
+            coordinator.on_audio_frame(chime).expect("chime frame");
+            ts += VAD_FRAME_DURATION_MS;
+            assert_eq!(coordinator.state(), &ListeningState::Monitoring);
+            assert!(!coordinator.subtitle_snapshot().visible);
+            assert_eq!(coordinator.subtitle_snapshot().lines, Vec::new());
+        }
+        for _ in 0..8 {
+            coordinator
+                .on_audio_frame(make_audio_frame(
+                    AudioSource::System,
+                    vec![0.0_f32; VAD_FRAME_SAMPLES],
+                    ts,
+                ))
+                .expect("post-chime silence");
+            ts += VAD_FRAME_DURATION_MS;
+            assert_eq!(coordinator.state(), &ListeningState::Monitoring);
+        }
+    }
+
+    let _ = coordinator.on_tick(ts + 35_000).expect("silence tick");
+    assert_eq!(coordinator.state(), &ListeningState::Monitoring);
+    assert!(coordinator.current_transcript_path().is_none());
+    assert_eq!(list_txt_files(&output_dir), Vec::<PathBuf>::new());
+    assert_eq!(list_txt_files(&fallback_dir), Vec::<PathBuf>::new());
+
+    let (_vad, backend, _overlay, tray) = coordinator.into_parts();
+    assert_eq!(backend.start_count, 0);
+    assert_eq!(backend.received_chunks, Vec::new());
+    assert_eq!(count_transcript_saved_toasts(&tray), 0);
+}
+
+fn assert_replayed_fan_and_onset_vad_decisions(
+    received_chunks: &[(AudioSource, u64, f32, bool)],
+    speech_start_ts: u64,
+    confirm_ts: u64,
+) {
+    let replayed_fan_mic: Vec<_> = received_chunks
+        .iter()
+        .filter(|&&(src, ts, _, _)| src == AudioSource::Mic && ts < speech_start_ts)
+        .collect();
+    assert!(
+        !replayed_fan_mic.is_empty(),
+        "pre-speech fan frames must be replayed over binary 0x02 IPC"
+    );
+    assert!(
+        replayed_fan_mic
+            .iter()
+            .all(|&&(_, _, prob, is_speech)| !is_speech && prob < VAD_ONSET_PROB_THRESHOLD),
+        "prior fan frames must replay with is_speech == false and low probability, got: {replayed_fan_mic:?}"
+    );
+
+    let onset_mic_frames: Vec<_> = received_chunks
+        .iter()
+        .filter(|&&(src, ts, _, _)| {
+            src == AudioSource::Mic && ts >= speech_start_ts && ts <= confirm_ts
+        })
+        .collect();
+    assert_eq!(onset_mic_frames.len(), VAD_ONSET_CONSECUTIVE_FRAMES);
+    assert!(
+        onset_mic_frames
+            .iter()
+            .all(|&&(_, _, prob, _)| prob >= VAD_ONSET_PROB_THRESHOLD),
+        "all 4 onset frames must carry probability >= {VAD_ONSET_PROB_THRESHOLD}, got: {onset_mic_frames:?}"
+    );
+    assert!(
+        onset_mic_frames[..VAD_ONSET_CONSECUTIVE_FRAMES - 1]
+            .iter()
+            .all(|&&(_, _, _, is_speech)| !is_speech),
+        "pre-confirmation onset frames keep is_speech == false when buffered"
+    );
+    assert!(onset_mic_frames[VAD_ONSET_CONSECUTIVE_FRAMES - 1].3);
+}
+
+#[test]
+fn speech_over_adapted_fan_noise_confirms_in_four_frames_replays_vad_and_saves_multilingual_speech()
+{
+    let temp = tempfile::tempdir().expect("tempdir");
+    let utterances = [
+        (false, "Yes"),
+        (true, "Yes."),
+        (false, "No, no, wait a second"),
+        (true, "No, no, wait a second."),
+        (false, "好的，谢谢"),
+        (true, "好的，谢谢。"),
+        (false, "今天我们一起 review the Q4 release"),
+        (true, "今天我们一起 review the Q4 release checklist."),
+    ];
+    let (mut coordinator, output_dir, fallback_dir) =
+        start_ipc_auto_listen_coordinator(temp.path(), IpcRoundTripBackend::scripted(&utterances));
+
+    // 1.664 s (52 frames) of steady fan noise followed by 12 frames of speech over the same fan.
+    let fan_frames = 52_usize;
+    let speech_frames = 12_usize;
+    let total_frames = fan_frames + speech_frames;
+    let total_samples = total_frames * VAD_FRAME_SAMPLES;
+
+    let fan = generate_fan_rumble_and_hiss(total_samples, 0xFA00_2903, 0.06, 0.045);
+    let speech = generate_speech_like_signal(speech_frames * VAD_FRAME_SAMPLES, 0x5EE0_2903, 0.55);
+    let mut mic_signal = fan;
+    let speech_start_sample = fan_frames * VAD_FRAME_SAMPLES;
+    for (offset, &sample) in speech.iter().enumerate() {
+        mic_signal[speech_start_sample + offset] =
+            (mic_signal[speech_start_sample + offset] + sample).clamp(-0.95, 0.95);
+    }
+
+    let mut aec = DualAecProcessor::new().expect("construct DualAecProcessor");
+    let mut noise_filter = MicNoiseFilter::new();
+    let mut last_ts = 0_u64;
+    let mut onset_frame_offset: Option<usize> = None;
+
+    for frame_idx in 0..total_frames {
+        let start = frame_idx * VAD_FRAME_SAMPLES;
+        let ts = (frame_idx as u64) * VAD_FRAME_DURATION_MS;
+        last_ts = ts;
+
+        let (sys_frames, mic_frames) = filter_mic_and_system_pair(
+            &mut aec,
+            &mut noise_filter,
+            vec![0.0_f32; VAD_FRAME_SAMPLES],
+            mic_signal[start..start + VAD_FRAME_SAMPLES].to_vec(),
+            ts,
+        );
+        assert!(!aec.is_aec_active());
+
+        for frame in sys_frames.into_iter().chain(mic_frames) {
+            coordinator.on_audio_frame(frame).expect("process frame");
+        }
+
+        if frame_idx < fan_frames {
+            assert_eq!(
+                coordinator.state(),
+                &ListeningState::Monitoring,
+                "fan adaptation frame {frame_idx} must stay Monitoring"
+            );
+        } else if onset_frame_offset.is_none()
+            && coordinator.state() == &ListeningState::Transcribing
+        {
+            onset_frame_offset = Some(frame_idx - fan_frames + 1);
+        }
+    }
+
+    // Confirm exact 4-frame (128 ms <= 300 ms) VAD onset confirmation over adapted fan noise.
+    assert_eq!(
+        onset_frame_offset,
+        Some(VAD_ONSET_CONSECUTIVE_FRAMES),
+        "speech over adapted fan noise must confirm onset in exactly {VAD_ONSET_CONSECUTIVE_FRAMES} frames (128 ms <= 300 ms)"
+    );
+    let onset_latency_ms = (VAD_ONSET_CONSECUTIVE_FRAMES as u64) * VAD_FRAME_DURATION_MS;
+    assert!(onset_latency_ms <= 300);
+
+    let expected_finals = [
+        "Yes.",
+        "No, no, wait a second.",
+        "好的，谢谢。",
+        "今天我们一起 review the Q4 release checklist.",
+    ];
+
+    // Live subtitles must show all 4 finalized genuine utterances cleanly while Transcribing.
+    let live_snapshot = coordinator.subtitle_snapshot();
+    assert!(live_snapshot.visible);
+    let live_texts: Vec<&str> = live_snapshot
+        .lines
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect();
+    assert_eq!(live_texts, expected_finals);
+
+    let transcript_path = coordinator
+        .current_transcript_path()
+        .expect("multilingual speech must create transcript file")
+        .to_path_buf();
+
+    let close = coordinator
+        .on_tick(last_ts + 35_000)
+        .expect("session silence close");
+    assert!(close.close_session && close.hide_overlay);
+    assert_eq!(coordinator.state(), &ListeningState::Monitoring);
+    assert!(!coordinator.subtitle_snapshot().visible);
+
+    assert_eq!(list_txt_files(&output_dir).len(), 1);
+    assert_eq!(list_txt_files(&fallback_dir), Vec::<PathBuf>::new());
+
+    let persisted = fs::read_to_string(&transcript_path).expect("read persisted transcript");
+    for expected in expected_finals {
+        assert!(
+            persisted.contains(expected),
+            "expected saved transcript to contain {expected:?}, got:\n{persisted}"
+        );
+    }
+
+    // Verify pre-speech replay over binary `0x02` IPC carried each frame's real VadFrameDecision.
+    let speech_start_ts = (fan_frames as u64) * VAD_FRAME_DURATION_MS;
+    let confirm_ts =
+        ((fan_frames + VAD_ONSET_CONSECUTIVE_FRAMES - 1) as u64) * VAD_FRAME_DURATION_MS;
+    let (_vad, backend, overlay, tray) = coordinator.into_parts();
+    assert_eq!(backend.start_count, 1);
+    assert_replayed_fan_and_onset_vad_decisions(
+        &backend.received_chunks,
+        speech_start_ts,
+        confirm_ts,
+    );
+
+    assert_eq!(count_transcript_saved_toasts(&tray), 1);
+    assert!(
+        overlay
+            .last_png()
+            .expect("WARP overlay PNG rendered")
+            .starts_with(&PNG_MAGIC)
+    );
+    assert!(!contains_raw_audio_files(temp.path()));
+}
+
+#[test]
+fn degenerate_partial_and_final_hallucinations_clear_stale_partials_and_emit_zero_files() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    // Session 1: exclusively degenerate Partial + Final loops and non-speech tags.
+    // Session 2: valid Partial followed by degenerate Final, then valid Partial followed by empty Final.
+    let scripted = [
+        // Session 1 (8 speech frames)
+        (false, "Thank you. Thank you. Thank you."),
+        (true, "Thank you. Thank you. Thank you."),
+        (false, "the the the the"),
+        (true, "the the the the"),
+        (false, "谢谢观看谢谢观看谢谢观看"),
+        (true, "你好好好好好好"),
+        (false, "[MUSIC]"),
+        (true, "（笑声） ♪ ♫ <|nospeech|>"),
+        // Session 2 (4 speech frames)
+        (false, "Checking microphone input"),
+        (true, "I don't know. I don't know. I don't know."),
+        (false, "Testing second phrase"),
+        (true, ""),
+    ];
+    let (mut coordinator, output_dir, fallback_dir) =
+        start_ipc_auto_listen_coordinator(temp.path(), IpcRoundTripBackend::scripted(&scripted));
+
+    // Session 1: wake with 4 speech frames (1st scripted event emitted on frame 4), then 7 more.
+    let mut ts = 1_000_u64;
+    feed_constant_mic_frames(&mut coordinator, 0.35, 3, &mut ts);
+    assert_eq!(coordinator.state(), &ListeningState::Monitoring);
+
+    for step in 0..8 {
+        feed_constant_mic_frames(&mut coordinator, 0.35, 1, &mut ts);
+        assert_eq!(coordinator.state(), &ListeningState::Transcribing);
+        assert!(
+            !coordinator.subtitle_snapshot().visible,
+            "degenerate Partial/Final at step {step} must never display subtitles"
+        );
+        assert!(coordinator.current_transcript_path().is_none());
+    }
+
+    let close1 = coordinator.on_tick(ts + 35_000).expect("close session 1");
+    assert!(close1.close_session && close1.hide_overlay);
+    assert_eq!(coordinator.state(), &ListeningState::Monitoring);
+    assert_eq!(list_txt_files(&output_dir), Vec::<PathBuf>::new());
+    assert_eq!(list_txt_files(&fallback_dir), Vec::<PathBuf>::new());
+
+    // Session 2: valid Partial shows live subtitle, then degenerate Final clears it cleanly;
+    // second valid Partial shows live subtitle, then empty Final (worker-suppressed) clears it.
+    let mut ts2 = ts + 70_000;
+    // Reset channel hysteresis with one silent frame, then wake in 4 speech frames.
+    feed_constant_mic_frames(&mut coordinator, 0.0, 2, &mut ts2);
+    feed_constant_mic_frames(&mut coordinator, 0.35, 4, &mut ts2);
+    assert_eq!(coordinator.state(), &ListeningState::Transcribing);
+    let snap_partial_1 = coordinator.subtitle_snapshot();
+    assert!(snap_partial_1.visible);
+    assert_eq!(snap_partial_1.lines.len(), 1);
+    assert_eq!(snap_partial_1.lines[0].text, "Checking microphone input");
+    assert!(!snap_partial_1.lines[0].is_final);
+
+    // Degenerate Final must clear the prior valid Partial and keep zero files on disk.
+    feed_constant_mic_frames(&mut coordinator, 0.35, 1, &mut ts2);
+    assert!(!coordinator.subtitle_snapshot().visible);
+    assert_eq!(coordinator.subtitle_snapshot().lines, Vec::new());
+    assert!(coordinator.current_transcript_path().is_none());
+
+    // Second valid Partial followed by empty Final (as emitted when worker suppresses Final).
+    feed_constant_mic_frames(&mut coordinator, 0.35, 1, &mut ts2);
+    let snap_partial_2 = coordinator.subtitle_snapshot();
+    assert!(snap_partial_2.visible);
+    assert_eq!(snap_partial_2.lines[0].text, "Testing second phrase");
+
+    feed_constant_mic_frames(&mut coordinator, 0.35, 1, &mut ts2);
+    assert!(!coordinator.subtitle_snapshot().visible);
+    assert_eq!(coordinator.subtitle_snapshot().lines, Vec::new());
+    assert!(coordinator.current_transcript_path().is_none());
+
+    let close2 = coordinator.on_tick(ts2 + 35_000).expect("close session 2");
+    assert!(close2.close_session && close2.hide_overlay);
+    assert_eq!(coordinator.state(), &ListeningState::Monitoring);
+    assert_eq!(list_txt_files(&output_dir), Vec::<PathBuf>::new());
+    assert_eq!(list_txt_files(&fallback_dir), Vec::<PathBuf>::new());
+
+    let (_vad, _backend, _overlay, tray) = coordinator.into_parts();
+    assert_eq!(count_transcript_saved_toasts(&tray), 0);
+    assert!(!contains_raw_audio_files(temp.path()));
 }

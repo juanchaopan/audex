@@ -780,6 +780,21 @@ impl TextTokenizer {
         self.piece_to_id.get(piece).copied()
     }
 
+    /// Looks up the raw vocabulary piece for a numeric token ID.
+    pub fn token_piece(&self, id: i64) -> Option<&str> {
+        self.id_to_piece.get(&id).map(String::as_str)
+    }
+
+    /// Returns `true` when `id` is a special/control token (registered in `special_ids` or
+    /// matching a special token piece such as `<|...|>` or `<blk>`).
+    pub fn is_special_id(&self, id: i64) -> bool {
+        self.special_ids.contains(&id)
+            || self
+                .id_to_piece
+                .get(&id)
+                .is_some_and(|piece| is_special_piece(piece))
+    }
+
     /// Returns the number of vocabulary entries loaded.
     pub fn vocab_size(&self) -> usize {
         self.id_to_piece.len()

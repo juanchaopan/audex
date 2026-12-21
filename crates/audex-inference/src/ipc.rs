@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 use std::path::PathBuf;
 
 use audex_core::catalog::ExecutionProvider;
-use audex_core::ports::{AudioSource, SpeakerLabel, UtteranceEvent};
+use audex_core::ports::{AudioSource, SpeakerLabel, UtteranceEvent, VadFrameDecision};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -25,7 +25,7 @@ pub const FRAME_KIND_PCM_AUDIO: u8 = 0x02;
 
 const AUDIO_SOURCE_MIC: u8 = 0;
 const AUDIO_SOURCE_SYSTEM: u8 = 1;
-const AUDIO_CHUNK_HEADER_BYTES: usize = 1 + 8 + 4;
+const AUDIO_CHUNK_HEADER_BYTES: usize = 1 + 8 + 4 + 1 + 4;
 
 /// Errors produced while framing, encoding, or decoding parent↔worker stdio IPC messages.
 #[derive(Debug, Error)]
@@ -66,6 +66,10 @@ pub struct IpcAudioChunk {
     pub source: AudioSource,
     /// Monotonic session timestamp in milliseconds.
     pub timestamp_ms: u64,
+    /// Per-frame parent VAD speech probability clamped to `0.0..=1.0`.
+    pub vad_probability: f32,
+    /// Whether the parent VAD hysteresis gate considers this frame active speech.
+    pub vad_speech: bool,
     /// 16 kHz mono `f32` PCM samples.
     pub samples: Vec<f32>,
 }
@@ -205,8 +209,10 @@ pub fn write_audio_samples<W: Write + ?Sized>(
     writer: &mut W,
     source: AudioSource,
     timestamp_ms: u64,
+    vad: VadFrameDecision,
     samples: &[f32],
 ) -> Result<(), IpcError> {
+    let vad = VadFrameDecision::new(vad.probability, vad.is_speech);
     let sample_bytes = samples
         .len()
         .checked_mul(4)
@@ -248,6 +254,8 @@ pub fn write_audio_samples<W: Write + ?Sized>(
         AudioSource::System => AUDIO_SOURCE_SYSTEM,
     });
     frame.extend_from_slice(&timestamp_ms.to_le_bytes());
+    frame.extend_from_slice(&vad.probability.to_le_bytes());
+    frame.push(u8::from(vad.is_speech));
     frame.extend_from_slice(&sample_count.to_le_bytes());
     for sample in samples {
         frame.extend_from_slice(&sample.to_le_bytes());
@@ -263,7 +271,13 @@ pub fn write_audio_chunk<W: Write + ?Sized>(
     writer: &mut W,
     chunk: &IpcAudioChunk,
 ) -> Result<(), IpcError> {
-    write_audio_samples(writer, chunk.source, chunk.timestamp_ms, &chunk.samples)
+    write_audio_samples(
+        writer,
+        chunk.source,
+        chunk.timestamp_ms,
+        VadFrameDecision::new(chunk.vad_probability, chunk.vad_speech),
+        &chunk.samples,
+    )
 }
 
 /// Reads the next parent→worker frame (`0x01` request or `0x02` audio chunk).
@@ -408,7 +422,24 @@ fn decode_audio_chunk(body: &[u8]) -> Result<IpcAudioChunk, IpcError> {
     let timestamp_ms = u64::from_le_bytes([
         body[1], body[2], body[3], body[4], body[5], body[6], body[7], body[8],
     ]);
-    let sample_count = u32::from_le_bytes([body[9], body[10], body[11], body[12]]) as usize;
+    let vad_probability = f32::from_le_bytes([body[9], body[10], body[11], body[12]]);
+    if !vad_probability.is_finite() || !(0.0..=1.0).contains(&vad_probability) {
+        return Err(IpcError::MalformedAudioChunk {
+            reason: format!(
+                "vad_probability {vad_probability} must be finite and within 0.0..=1.0"
+            ),
+        });
+    }
+    let vad_speech = match body[13] {
+        0 => false,
+        1 => true,
+        flag => {
+            return Err(IpcError::MalformedAudioChunk {
+                reason: format!("invalid vad_speech flag {flag} (expected 0 or 1)"),
+            });
+        }
+    };
+    let sample_count = u32::from_le_bytes([body[14], body[15], body[16], body[17]]) as usize;
 
     let expected_body_len = sample_count
         .checked_mul(4)
@@ -434,6 +465,8 @@ fn decode_audio_chunk(body: &[u8]) -> Result<IpcAudioChunk, IpcError> {
     Ok(IpcAudioChunk {
         source,
         timestamp_ms,
+        vad_probability,
+        vad_speech,
         samples,
     })
 }
@@ -485,16 +518,22 @@ mod tests {
             IpcAudioChunk {
                 source: AudioSource::Mic,
                 timestamp_ms: 1_234,
+                vad_probability: 0.875,
+                vad_speech: true,
                 samples: vec![0.0_f32, -0.5, 0.25, 1.0],
             },
             IpcAudioChunk {
                 source: AudioSource::System,
                 timestamp_ms: 5_678,
+                vad_probability: 0.125,
+                vad_speech: false,
                 samples: vec![-1.0_f32, 0.125, -0.75],
             },
             IpcAudioChunk {
                 source: AudioSource::System,
                 timestamp_ms: 9_000,
+                vad_probability: 0.0,
+                vad_speech: false,
                 samples: Vec::new(),
             },
         ];
@@ -617,7 +656,14 @@ mod tests {
         ));
 
         let mut audio_wire = Vec::new();
-        write_audio_samples(&mut audio_wire, AudioSource::Mic, 1, &[0.0]).expect("write audio");
+        write_audio_samples(
+            &mut audio_wire,
+            AudioSource::Mic,
+            1,
+            VadFrameDecision::new(0.9, true),
+            &[0.0],
+        )
+        .expect("write audio");
         assert!(matches!(
             read_worker_response(&mut Cursor::new(audio_wire)),
             Err(IpcError::UnexpectedFrameKind {
@@ -627,15 +673,31 @@ mod tests {
         ));
     }
 
+    fn build_raw_audio_frame(
+        source_byte: u8,
+        timestamp_ms: u64,
+        vad_prob_bits: u32,
+        vad_speech_byte: u8,
+        sample_count: u32,
+        sample_payload: &[u8],
+    ) -> Vec<u8> {
+        let mut wire = Vec::new();
+        let frame_len =
+            u32::try_from(1 + AUDIO_CHUNK_HEADER_BYTES + sample_payload.len()).expect("len");
+        wire.extend_from_slice(&frame_len.to_le_bytes());
+        wire.push(FRAME_KIND_PCM_AUDIO);
+        wire.push(source_byte);
+        wire.extend_from_slice(&timestamp_ms.to_le_bytes());
+        wire.extend_from_slice(&vad_prob_bits.to_le_bytes());
+        wire.push(vad_speech_byte);
+        wire.extend_from_slice(&sample_count.to_le_bytes());
+        wire.extend_from_slice(sample_payload);
+        wire
+    }
+
     #[test]
     fn rejects_invalid_audio_source_truncated_and_trailing_pcm_payloads() {
-        let mut invalid_src = Vec::new();
-        let body_len = u32::try_from(1 + AUDIO_CHUNK_HEADER_BYTES).expect("len");
-        invalid_src.extend_from_slice(&body_len.to_le_bytes());
-        invalid_src.push(FRAME_KIND_PCM_AUDIO);
-        invalid_src.push(2);
-        invalid_src.extend_from_slice(&0_u64.to_le_bytes());
-        invalid_src.extend_from_slice(&0_u32.to_le_bytes());
+        let invalid_src = build_raw_audio_frame(2, 0, 0.5_f32.to_bits(), 1, 0, &[]);
         assert!(matches!(
             read_parent_message(&mut Cursor::new(invalid_src)),
             Err(IpcError::InvalidAudioSource { tag: 2 })
@@ -650,27 +712,21 @@ mod tests {
             Err(IpcError::MalformedAudioChunk { .. })
         ));
 
-        let mut truncated_samples = Vec::new();
-        let len = u32::try_from(1 + AUDIO_CHUNK_HEADER_BYTES + 8).expect("len");
-        truncated_samples.extend_from_slice(&len.to_le_bytes());
-        truncated_samples.push(FRAME_KIND_PCM_AUDIO);
-        truncated_samples.push(AUDIO_SOURCE_MIC);
-        truncated_samples.extend_from_slice(&100_u64.to_le_bytes());
-        truncated_samples.extend_from_slice(&4_u32.to_le_bytes());
-        truncated_samples.extend_from_slice(&[0_u8; 8]);
+        let truncated_samples =
+            build_raw_audio_frame(AUDIO_SOURCE_MIC, 100, 0.5_f32.to_bits(), 1, 4, &[0_u8; 8]);
         assert!(matches!(
             read_parent_message(&mut Cursor::new(truncated_samples)),
             Err(IpcError::MalformedAudioChunk { .. })
         ));
 
-        let mut trailing = Vec::new();
-        let trailing_len = u32::try_from(1 + AUDIO_CHUNK_HEADER_BYTES + 5).expect("len");
-        trailing.extend_from_slice(&trailing_len.to_le_bytes());
-        trailing.push(FRAME_KIND_PCM_AUDIO);
-        trailing.push(AUDIO_SOURCE_SYSTEM);
-        trailing.extend_from_slice(&100_u64.to_le_bytes());
-        trailing.extend_from_slice(&1_u32.to_le_bytes());
-        trailing.extend_from_slice(&[0_u8; 5]);
+        let trailing = build_raw_audio_frame(
+            AUDIO_SOURCE_SYSTEM,
+            100,
+            0.25_f32.to_bits(),
+            0,
+            1,
+            &[0_u8; 5],
+        );
         assert!(matches!(
             read_parent_message(&mut Cursor::new(trailing)),
             Err(IpcError::MalformedAudioChunk { .. })
@@ -684,6 +740,74 @@ mod tests {
             read_parent_message(&mut Cursor::new(vec![0x05, 0x00, 0x00, 0x00, 0x01, b'{'])),
             Err(IpcError::UnexpectedEof)
         ));
+    }
+
+    #[test]
+    fn rejects_malformed_vad_probability_and_vad_speech_fields() {
+        let bad_flag = build_raw_audio_frame(AUDIO_SOURCE_MIC, 42, 0.5_f32.to_bits(), 2, 0, &[]);
+        assert!(matches!(
+            read_parent_message(&mut Cursor::new(bad_flag)),
+            Err(IpcError::MalformedAudioChunk { .. })
+        ));
+
+        for invalid_prob in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.1, 1.2] {
+            let bad_prob =
+                build_raw_audio_frame(AUDIO_SOURCE_SYSTEM, 42, invalid_prob.to_bits(), 0, 0, &[]);
+            assert!(
+                matches!(
+                    read_parent_message(&mut Cursor::new(bad_prob)),
+                    Err(IpcError::MalformedAudioChunk { .. })
+                ),
+                "expected MalformedAudioChunk for vad_probability={invalid_prob:?}"
+            );
+        }
+
+        // Verify write_audio_samples sanitizes/clamps out-of-range or NaN inputs on the wire.
+        let mut wire = Vec::new();
+        write_audio_samples(
+            &mut wire,
+            AudioSource::Mic,
+            77,
+            VadFrameDecision {
+                probability: 1.5,
+                is_speech: true,
+            },
+            &[0.25],
+        )
+        .expect("write clamped high prob");
+        write_audio_samples(
+            &mut wire,
+            AudioSource::System,
+            88,
+            VadFrameDecision {
+                probability: f32::NAN,
+                is_speech: false,
+            },
+            &[-0.25],
+        )
+        .expect("write sanitized NaN prob");
+
+        let mut cursor = Cursor::new(wire);
+        assert_eq!(
+            read_parent_message(&mut cursor).expect("read clamped"),
+            Some(ParentMessage::Audio(IpcAudioChunk {
+                source: AudioSource::Mic,
+                timestamp_ms: 77,
+                vad_probability: 1.0,
+                vad_speech: true,
+                samples: vec![0.25],
+            }))
+        );
+        assert_eq!(
+            read_parent_message(&mut cursor).expect("read sanitized"),
+            Some(ParentMessage::Audio(IpcAudioChunk {
+                source: AudioSource::System,
+                timestamp_ms: 88,
+                vad_probability: 0.0,
+                vad_speech: false,
+                samples: vec![-0.25],
+            }))
+        );
     }
 
     #[test]

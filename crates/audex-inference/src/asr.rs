@@ -13,6 +13,10 @@ use std::fs;
 use std::path::Path;
 
 use audex_core::catalog::{ExecutionProvider, ModelKind, find_profile};
+use audex_core::pipeline::{
+    VAD_ONSET_CONSECUTIVE_FRAMES, VAD_ONSET_PROB_THRESHOLD, VAD_SUSTAIN_PROB_THRESHOLD,
+    is_non_speech_or_degenerate_repetition,
+};
 use audex_core::ports::AudioSource;
 use ort::session::{Session, SessionInputValue};
 use ort::value::{Outlet, TensorElementType, TensorRef, ValueType};
@@ -46,17 +50,25 @@ pub const MAX_UTTERANCE_SAMPLES: usize = 240_000;
 /// Minimum speech duration (`160 ms` at 16 kHz) required to run chunked ASR.
 const MIN_UTTERANCE_SAMPLES: usize = 2_560;
 
-/// Speech onset RMS threshold (~`-42 dBFS`) required across [`SPEECH_ONSET_MIN_SAMPLES`]
-/// consecutive samples before opening a worker utterance.
-const SPEECH_ONSET_RMS_THRESHOLD: f32 = 0.008;
+/// Rolling pre-roll buffer retained immediately before confirmed VAD onset (`3 * 512` = `96 ms`
+/// at 16 kHz) so opening consonants and syllables are preserved without pulling in earlier fan noise.
+const PRE_ROLL_MAX_SAMPLES: usize = 3 * 512;
 
-/// Speech sustain RMS threshold (~`-48 dBFS`) that keeps an open utterance active and resets
-/// trailing silence without clipping quiet trailing syllables.
-const SPEECH_SUSTAIN_RMS_THRESHOLD: f32 = 0.004;
+/// Minimum consecutive VAD-onset samples (`4 * 512` = `128 ms` at 16 kHz) required to confirm
+/// speech onset and open an utterance on a channel.
+const SPEECH_ONSET_MIN_SAMPLES: usize = VAD_ONSET_CONSECUTIVE_FRAMES * 512;
 
-/// Minimum consecutive high-energy samples (`3 * 512` = `96 ms` at 16 kHz) required to confirm
-/// speech onset while preserving buffered opening phonemes.
-const SPEECH_ONSET_MIN_SAMPLES: usize = 1_536;
+/// Minimum RMS energy sanity floor preventing digital silence with bogus VAD flags from
+/// opening or sustaining an utterance.
+const MIN_SPEECH_RMS_SANITY: f32 = 0.002;
+
+/// Minimum consecutive identical non-special tokens that trigger autoregressive decoder early-stop.
+const TOKEN_LOOP_SINGLE_REPEAT: usize = 6;
+
+/// Token n-gram length bounds (`2..=8`) and repetition count (`>= 4`) for decoder early-stop.
+const TOKEN_LOOP_MIN_NGRAM: usize = 2;
+const TOKEN_LOOP_MAX_NGRAM: usize = 8;
+const TOKEN_LOOP_NGRAM_REPEATS: usize = 4;
 
 /// Softmax probability threshold on Whisper's `<|nospeech|>` token at decoder step 0 above
 /// which decoding aborts immediately to suppress non-speech hallucinations.
@@ -877,8 +889,47 @@ impl SenseVoiceModel {
             prev_id = id;
         }
 
-        Ok(self.tokenizer.decode_ids(&ctc_ids))
+        Ok(decode_sensevoice_ctc_ids(&self.tokenizer, &ctc_ids))
     }
+}
+
+fn is_sensevoice_non_speech_event_tag(piece: &str) -> bool {
+    let trimmed = piece.trim();
+    trimmed.eq_ignore_ascii_case("<|BGM|>")
+        || trimmed.eq_ignore_ascii_case("<|Applause|>")
+        || trimmed.eq_ignore_ascii_case("<|Laughter|>")
+        || trimmed.eq_ignore_ascii_case("<|Crying|>")
+        || trimmed.eq_ignore_ascii_case("<|Sneeze|>")
+        || trimmed.eq_ignore_ascii_case("<|Cough|>")
+}
+
+/// Inspects `SenseVoice` CTC collapsed token IDs before stripping `<|...|>` control tags.
+///
+/// Suppresses `<|nospeech|>` unconditionally (case-insensitive) and suppresses non-speech event
+/// tags (`<|BGM|>`, `<|Applause|>`, `<|Laughter|>`, `<|Crying|>`, `<|Sneeze|>`, `<|Cough|>`)
+/// when no genuine spoken text accompanies them.
+pub fn decode_sensevoice_ctc_ids(tokenizer: &TextTokenizer, ctc_ids: &[i64]) -> String {
+    let mut has_non_speech_event = false;
+    for &id in ctc_ids {
+        let Some(piece) = tokenizer.token_piece(id) else {
+            continue;
+        };
+        let trimmed = piece.trim();
+        if trimmed.eq_ignore_ascii_case("<|nospeech|>") {
+            return String::new();
+        }
+        if is_sensevoice_non_speech_event_tag(trimmed) {
+            has_non_speech_event = true;
+        }
+    }
+
+    let text = tokenizer.decode_ids(ctc_ids);
+    if (has_non_speech_event && !text.chars().any(char::is_alphanumeric))
+        || is_non_speech_or_degenerate_repetition(&text)
+    {
+        return String::new();
+    }
+    text
 }
 
 fn read_sensevoice_metadata(session: &Session) -> (Vec<f32>, Vec<f32>, FbankConfig) {
@@ -955,6 +1006,38 @@ struct Seq2SeqEncoderCtx<'a> {
     shape: &'a [usize],
     hidden: &'a [f32],
     attn_mask: &'a [i64],
+}
+
+struct Seq2SeqDecodeParams<'a> {
+    prompt_tokens: &'a [i64],
+    eos_token_id: i64,
+    max_tokens: usize,
+    tokenizer: &'a TextTokenizer,
+}
+
+/// Returns `true` when the tail of `tokens` has entered a degenerate autoregressive repetition
+/// loop: at least `6` consecutive identical tokens or at least `4` consecutive copies of any
+/// `2..=8`-token n-gram.
+pub fn has_token_repetition_loop(tokens: &[i64]) -> bool {
+    let len = tokens.len();
+    if len >= TOKEN_LOOP_SINGLE_REPEAT {
+        let tail = &tokens[len - TOKEN_LOOP_SINGLE_REPEAT..];
+        if tail.iter().all(|&tok| tok == tail[0]) {
+            return true;
+        }
+    }
+    for n in TOKEN_LOOP_MIN_NGRAM..=TOKEN_LOOP_MAX_NGRAM {
+        let span = n * TOKEN_LOOP_NGRAM_REPEATS;
+        if len < span {
+            break;
+        }
+        let window = &tokens[len - span..];
+        let pattern = &window[..n];
+        if window.chunks_exact(n).skip(1).all(|chunk| chunk == pattern) {
+            return true;
+        }
+    }
+    false
 }
 
 struct Seq2SeqDecoder {
@@ -1100,16 +1183,14 @@ impl Seq2SeqDecoder {
         &mut self,
         enc: &Seq2SeqEncoderCtx<'_>,
         kv_cache: &mut [TensorState],
-        prompt_tokens: &[i64],
-        eos_token_id: i64,
-        max_tokens: usize,
+        params: &Seq2SeqDecodeParams<'_>,
         meta: &WhisperMeta,
     ) -> Result<Vec<i64>, InferenceError> {
         // Step 0: feed [<|startoftranscript|>] with use_cache_branch = false to populate
         // decoder + encoder cross-attention KV caches and evaluate <|nospeech|> / language
         // logits directly from the borrowed ORT output slice (zero allocation).
         let Some((suppressed, detected_lang, step0_next)) =
-            self.run_step(enc, kv_cache, prompt_tokens, false, |logits| {
+            self.run_step(enc, kv_cache, params.prompt_tokens, false, |logits| {
                 let suppressed = should_suppress_whisper_nospeech(logits, meta.nospeech_token_id);
                 if suppressed {
                     return (true, None, None);
@@ -1167,12 +1248,21 @@ impl Seq2SeqDecoder {
         }
 
         let mut generated = Vec::new();
+        let mut non_special = Vec::new();
         while let Some(tok) = next_token {
-            if tok == eos_token_id {
+            if tok == params.eos_token_id {
                 break;
             }
-            generated.push(tok);
-            if generated.len() >= max_tokens {
+            if record_token_and_check_loop(
+                &mut generated,
+                &mut non_special,
+                params.tokenizer,
+                tok,
+                "Whisper",
+            ) {
+                return Ok(Vec::new());
+            }
+            if generated.len() >= params.max_tokens {
                 break;
             }
             let Some(next) = self.run_step(enc, kv_cache, &[tok], true, argmax_finite_token)?
@@ -1189,35 +1279,64 @@ impl Seq2SeqDecoder {
         &mut self,
         enc: &Seq2SeqEncoderCtx<'_>,
         kv_cache: &mut [TensorState],
-        prompt_tokens: &[i64],
-        eos_token_id: i64,
-        max_tokens: usize,
+        params: &Seq2SeqDecodeParams<'_>,
     ) -> Result<Vec<i64>, InferenceError> {
         let mut generated = Vec::new();
+        let mut non_special = Vec::new();
         let mut prev_token = [0_i64; 1];
 
-        for step in 0..max_tokens {
+        for step in 0..params.max_tokens {
             let step_tokens: &[i64] = if step == 0 {
-                prompt_tokens
+                params.prompt_tokens
             } else {
                 &prev_token
             };
             let Some(next_token) =
                 self.run_step(enc, kv_cache, step_tokens, step > 0, |logits| {
-                    i64::try_from(argmax_f32(logits)).unwrap_or(eos_token_id)
+                    i64::try_from(argmax_f32(logits)).unwrap_or(params.eos_token_id)
                 })?
             else {
                 break;
             };
-            if next_token == eos_token_id {
+            if next_token == params.eos_token_id {
                 break;
             }
-            generated.push(next_token);
+            if record_token_and_check_loop(
+                &mut generated,
+                &mut non_special,
+                params.tokenizer,
+                next_token,
+                "Moonshine",
+            ) {
+                return Ok(Vec::new());
+            }
             prev_token[0] = next_token;
         }
 
         Ok(generated)
     }
+}
+
+fn record_token_and_check_loop(
+    generated: &mut Vec<i64>,
+    non_special: &mut Vec<i64>,
+    tokenizer: &TextTokenizer,
+    token: i64,
+    decoder_name: &'static str,
+) -> bool {
+    generated.push(token);
+    if !tokenizer.is_special_id(token) {
+        non_special.push(token);
+        if has_token_repetition_loop(non_special) {
+            debug!(
+                decoder = decoder_name,
+                steps = generated.len(),
+                "aborting greedy decode due to token repetition loop"
+            );
+            return true;
+        }
+    }
+    false
 }
 
 struct Seq2SeqModel {
@@ -1318,79 +1437,6 @@ fn argmax_finite_token(values: &[f32]) -> Option<i64> {
         }
     }
     best_idx.and_then(|idx| i64::try_from(idx).ok())
-}
-
-const fn matching_hallucination_closer(opener: char) -> Option<char> {
-    match opener {
-        '[' => Some(']'),
-        '(' => Some(')'),
-        '（' => Some('）'),
-        '【' => Some('】'),
-        _ => None,
-    }
-}
-
-fn is_hallucination_filler_char(ch: char) -> bool {
-    ch.is_whitespace()
-        || matches!(
-            ch,
-            '♪' | '♫'
-                | '♬'
-                | '♩'
-                | '.'
-                | ','
-                | '!'
-                | '?'
-                | '-'
-                | '–'
-                | '—'
-                | '…'
-                | '~'
-                | '。'
-                | '，'
-                | '！'
-                | '？'
-                | '、'
-        )
-}
-
-/// Returns `true` when decoded Whisper output is empty or consists solely of standalone
-/// non-speech hallucination artifacts: balanced bracketed/parenthesized sound-event tags
-/// (`[MUSIC]`, `(gentle music)`, `[BLANK_AUDIO]`, `[APPLAUSE]`, `（音乐）`, `【音乐】`,
-/// including multiple adjacent tags), musical note glyphs (`♪`, `♫`, `♬`, `♩`), and
-/// surrounding whitespace/punctuation.
-///
-/// Returns `false` whenever genuine spoken words appear outside tags or when brackets are
-/// unclosed/malformed.
-pub fn is_whisper_non_speech_hallucination(text: &str) -> bool {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-
-    let mut chars = trimmed.chars();
-    while let Some(ch) = chars.next() {
-        if is_hallucination_filler_char(ch) {
-            continue;
-        }
-        if let Some(closer) = matching_hallucination_closer(ch) {
-            let mut depth = 1_usize;
-            while depth > 0 {
-                let Some(inner) = chars.next() else {
-                    return false;
-                };
-                if inner == ch {
-                    depth += 1;
-                } else if inner == closer {
-                    depth -= 1;
-                }
-            }
-            continue;
-        }
-        return false;
-    }
-
-    true
 }
 
 /// Scales Moonshine's maximum generated tokens with audio duration (`10 tok/s`, clamped to
@@ -1595,10 +1641,11 @@ impl Seq2SeqModel {
         };
         let (enc_shape, enc_hidden) = self.run_encoder(audio_16k)?;
         let generated = self.greedy_decode(&enc_shape, &enc_hidden, max_tokens)?;
+        if generated.is_empty() {
+            return Ok(String::new());
+        }
         let text = self.tokenizer.decode_ids(&generated);
-        if matches!(self.kind, Seq2SeqKind::Whisper(_))
-            && is_whisper_non_speech_hallucination(&text)
-        {
+        if is_non_speech_or_degenerate_repetition(&text) {
             return Ok(String::new());
         }
         Ok(text)
@@ -1661,22 +1708,22 @@ impl Seq2SeqModel {
             attn_mask: &enc_attn_mask,
         };
 
+        let params = Seq2SeqDecodeParams {
+            prompt_tokens: &self.prompt_tokens,
+            eos_token_id: self.eos_token_id,
+            max_tokens,
+            tokenizer: &self.tokenizer,
+        };
+
         match &self.kind {
-            Seq2SeqKind::Whisper(meta) => self.decoder.greedy_decode_whisper(
-                &enc,
-                &mut kv_cache,
-                &self.prompt_tokens,
-                self.eos_token_id,
-                max_tokens,
-                meta,
-            ),
-            Seq2SeqKind::Moonshine => self.decoder.greedy_decode_moonshine(
-                &enc,
-                &mut kv_cache,
-                &self.prompt_tokens,
-                self.eos_token_id,
-                max_tokens,
-            ),
+            Seq2SeqKind::Whisper(meta) => {
+                self.decoder
+                    .greedy_decode_whisper(&enc, &mut kv_cache, &params, meta)
+            }
+            Seq2SeqKind::Moonshine => {
+                self.decoder
+                    .greedy_decode_moonshine(&enc, &mut kv_cache, &params)
+            }
         }
     }
 }
@@ -2052,6 +2099,8 @@ enum AsrModel {
         empty_streaming: bool,
         empty_chunked: bool,
         empty_chunked_after_first: bool,
+        scripted_streaming: std::collections::VecDeque<String>,
+        scripted_chunked: std::collections::VecDeque<String>,
         chunked_decode_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     },
 }
@@ -2104,8 +2153,12 @@ impl AsrModel {
             Self::TestStub {
                 streaming: true,
                 empty_streaming,
+                scripted_streaming,
                 ..
             } => {
+                if let Some(scripted) = scripted_streaming.pop_front() {
+                    return Ok(Some(scripted));
+                }
                 if *empty_streaming {
                     return Ok(Some(String::new()));
                 }
@@ -2137,8 +2190,12 @@ impl AsrModel {
             Self::TestStub {
                 streaming: true,
                 empty_streaming,
+                scripted_streaming,
                 ..
             } => {
+                if let Some(scripted) = scripted_streaming.pop_front() {
+                    return Ok(scripted);
+                }
                 if *empty_streaming {
                     Ok(String::new())
                 } else if fallback_partial.is_empty() {
@@ -2161,11 +2218,15 @@ impl AsrModel {
             Self::TestStub {
                 empty_chunked,
                 empty_chunked_after_first,
+                scripted_chunked,
                 chunked_decode_calls,
                 ..
             } => {
                 let call_idx =
                     chunked_decode_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if let Some(scripted) = scripted_chunked.pop_front() {
+                    return Ok(scripted);
+                }
                 if *empty_chunked || (*empty_chunked_after_first && call_idx > 0) {
                     return Ok(String::new());
                 }
@@ -2180,14 +2241,80 @@ impl AsrModel {
     }
 }
 
+fn samples_to_ms(samples: usize) -> u64 {
+    u64::try_from(samples).unwrap_or(u64::MAX) / 16
+}
+
+#[derive(Default)]
+struct AudioWindow {
+    samples: Vec<f32>,
+    start_ms: Option<u64>,
+    start_sample: usize,
+}
+
+impl AudioWindow {
+    fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    fn clear(&mut self) {
+        self.samples.clear();
+        self.start_ms = None;
+        self.start_sample = 0;
+    }
+
+    fn push(&mut self, samples: &[f32], timestamp_ms: u64, start_sample: usize) {
+        if samples.is_empty() {
+            return;
+        }
+        if self.samples.is_empty() {
+            self.start_ms = Some(timestamp_ms);
+            self.start_sample = start_sample;
+        }
+        self.samples.extend_from_slice(samples);
+    }
+
+    fn push_capped(
+        &mut self,
+        samples: &[f32],
+        timestamp_ms: u64,
+        start_sample: usize,
+        max_samples: usize,
+    ) {
+        if samples.is_empty() || max_samples == 0 {
+            return;
+        }
+        let end_sample = start_sample.saturating_add(samples.len());
+        let end_ms = timestamp_ms.saturating_add(samples_to_ms(samples.len()));
+        if samples.len() >= max_samples {
+            let skip = samples.len() - max_samples;
+            self.samples.clear();
+            self.samples.extend_from_slice(&samples[skip..]);
+            self.start_sample = end_sample.saturating_sub(self.samples.len());
+            self.start_ms = Some(end_ms.saturating_sub(samples_to_ms(self.samples.len())));
+            return;
+        }
+        self.push(samples, timestamp_ms, start_sample);
+        if self.samples.len() > max_samples {
+            let excess = self.samples.len() - max_samples;
+            self.samples.drain(..excess);
+            self.start_sample = end_sample.saturating_sub(self.samples.len());
+            self.start_ms = Some(end_ms.saturating_sub(samples_to_ms(self.samples.len())));
+        }
+    }
+}
+
 /// Independent per-source (`Mic` or `System`) buffering and streaming state.
 struct SourceChannelState {
     source: AudioSource,
     buffer: Vec<f32>,
     pending_stream: Vec<f32>,
-    onset_buffer: Vec<f32>,
-    onset_start_ms: Option<u64>,
-    onset_start_sample: usize,
+    pre_roll: AudioWindow,
+    onset: AudioWindow,
     zipformer: Option<ZipformerStreamState>,
     utterance_start_ms: Option<u64>,
     utterance_start_sample: usize,
@@ -2205,9 +2332,8 @@ impl SourceChannelState {
             source,
             buffer: Vec::new(),
             pending_stream: Vec::new(),
-            onset_buffer: Vec::new(),
-            onset_start_ms: None,
-            onset_start_sample: 0,
+            pre_roll: AudioWindow::default(),
+            onset: AudioWindow::default(),
             zipformer,
             utterance_start_ms: None,
             utterance_start_sample: 0,
@@ -2220,78 +2346,99 @@ impl SourceChannelState {
         }
     }
 
-    fn clear_onset(&mut self) {
-        self.onset_buffer.clear();
-        self.onset_start_ms = None;
-        self.onset_start_sample = 0;
-    }
-
-    fn append_active_samples(&mut self, samples: &[f32], is_streaming: bool, buffer_audio: bool) {
-        self.utterance_samples = self.utterance_samples.saturating_add(samples.len());
-        if buffer_audio {
-            self.buffer.extend_from_slice(samples);
-        }
-        self.samples_since_partial = self.samples_since_partial.saturating_add(samples.len());
-        if is_streaming {
-            self.pending_stream.extend_from_slice(samples);
-        }
-    }
-
-    /// Applies per-channel hysteresis RMS gating and appends active speech samples.
+    /// Applies per-channel VAD hysteresis gating with a rolling `96 ms` pre-roll buffer and
+    /// `128 ms` (`4 * 512`) consecutive onset confirmation.
     ///
     /// Returns `true` when the channel has an active speech utterance ready for endpointing or
-    /// partial decoding, or `false` when the chunk was rejected or is still awaiting onset confirmation.
+    /// partial decoding, or `false` when the chunk was retained in pre-roll or is awaiting onset.
     fn ingest_chunk(
         &mut self,
-        samples: &[f32],
-        timestamp_ms: u64,
+        chunk: &IpcAudioChunk,
         rms: f32,
         is_streaming: bool,
         buffer_audio: bool,
     ) -> bool {
+        let samples = &chunk.samples;
+        let timestamp_ms = chunk.timestamp_ms;
         let chunk_start_sample = self.total_samples_seen;
         self.total_samples_seen = self.total_samples_seen.saturating_add(samples.len());
 
+        let mut append_active = |slice: &[f32]| {
+            self.utterance_samples = self.utterance_samples.saturating_add(slice.len());
+            if buffer_audio {
+                self.buffer.extend_from_slice(slice);
+            }
+            self.samples_since_partial = self.samples_since_partial.saturating_add(slice.len());
+            if is_streaming {
+                self.pending_stream.extend_from_slice(slice);
+            }
+        };
+
         if self.has_speech {
-            if rms >= SPEECH_SUSTAIN_RMS_THRESHOLD {
+            let is_sustained = (chunk.vad_probability >= VAD_SUSTAIN_PROB_THRESHOLD
+                || chunk.vad_speech)
+                && rms >= MIN_SPEECH_RMS_SANITY;
+            if is_sustained {
                 self.trailing_silence_samples = 0;
             } else {
                 self.trailing_silence_samples =
                     self.trailing_silence_samples.saturating_add(samples.len());
             }
-            self.append_active_samples(samples, is_streaming, buffer_audio);
+            append_active(samples);
             return true;
         }
 
-        if rms < SPEECH_ONSET_RMS_THRESHOLD {
-            self.clear_onset();
+        let is_onset_candidate = (chunk.vad_probability >= VAD_ONSET_PROB_THRESHOLD
+            || chunk.vad_speech)
+            && rms >= MIN_SPEECH_RMS_SANITY;
+        if !is_onset_candidate {
+            if !self.onset.is_empty() {
+                let onset_ts = self.onset.start_ms.unwrap_or(timestamp_ms);
+                self.pre_roll.push_capped(
+                    &self.onset.samples,
+                    onset_ts,
+                    self.onset.start_sample,
+                    PRE_ROLL_MAX_SAMPLES,
+                );
+                self.onset.clear();
+            }
+            self.pre_roll.push_capped(
+                samples,
+                timestamp_ms,
+                chunk_start_sample,
+                PRE_ROLL_MAX_SAMPLES,
+            );
             return false;
         }
 
-        if self.onset_buffer.is_empty() {
-            self.onset_start_ms = Some(timestamp_ms);
-            self.onset_start_sample = chunk_start_sample;
-        }
-        self.onset_buffer.extend_from_slice(samples);
-        if self.onset_buffer.len() < SPEECH_ONSET_MIN_SAMPLES {
+        self.onset.push(samples, timestamp_ms, chunk_start_sample);
+        if self.onset.len() < SPEECH_ONSET_MIN_SAMPLES {
             return false;
         }
 
         self.has_speech = true;
-        self.utterance_start_ms = self.onset_start_ms.take();
-        self.utterance_start_sample = self.onset_start_sample;
-        self.onset_start_sample = 0;
         self.trailing_silence_samples = 0;
 
-        let onset_samples = std::mem::take(&mut self.onset_buffer);
-        self.append_active_samples(&onset_samples, is_streaming, buffer_audio);
+        if self.pre_roll.is_empty() {
+            self.utterance_start_ms = self.onset.start_ms;
+            self.utterance_start_sample = self.onset.start_sample;
+        } else {
+            self.utterance_start_ms = self.pre_roll.start_ms.or(self.onset.start_ms);
+            self.utterance_start_sample = self.pre_roll.start_sample;
+            append_active(&self.pre_roll.samples);
+            self.pre_roll.clear();
+        }
+
+        append_active(&self.onset.samples);
+        self.onset.clear();
         true
     }
 
     fn reset_utterance(&mut self, model: &AsrModel) {
         self.buffer.clear();
         self.pending_stream.clear();
-        self.clear_onset();
+        self.pre_roll.clear();
+        self.onset.clear();
         self.utterance_start_ms = None;
         self.utterance_samples = 0;
         self.trailing_silence_samples = 0;
@@ -2481,13 +2628,7 @@ impl ProfileAsrEngine {
             AudioSource::System => &mut self.system_channel,
         };
 
-        if !channel.ingest_chunk(
-            &chunk.samples,
-            chunk.timestamp_ms,
-            rms,
-            is_streaming,
-            buffer_audio,
-        ) {
+        if !channel.ingest_chunk(chunk, rms, is_streaming, buffer_audio) {
             return Ok(Vec::new());
         }
 
@@ -2516,7 +2657,9 @@ impl ProfileAsrEngine {
 
                 match model.decode_streaming_chunk(&mut channel.zipformer, &to_decode) {
                     Ok(Some(text)) => {
-                        if !text.is_empty() && text != channel.last_partial_text {
+                        if !is_non_speech_or_degenerate_repetition(&text)
+                            && text != channel.last_partial_text
+                        {
                             channel.last_partial_text.clone_from(&text);
                             events.push(WorkerResponse::Partial {
                                 source,
@@ -2543,7 +2686,9 @@ impl ProfileAsrEngine {
             let ts = channel.utterance_start_ms.unwrap_or(chunk.timestamp_ms);
             match model.transcribe_chunked(&channel.buffer) {
                 Ok(text) => {
-                    if !text.trim().is_empty() && text != channel.last_partial_text {
+                    if !is_non_speech_or_degenerate_repetition(&text)
+                        && text != channel.last_partial_text
+                    {
                         channel.last_partial_text.clone_from(&text);
                         events.push(WorkerResponse::Partial {
                             source,
@@ -2652,7 +2797,7 @@ impl ProfileAsrEngine {
             }
         };
 
-        if is_streaming && streaming_text.trim().is_empty() {
+        if is_streaming && is_non_speech_or_degenerate_repetition(&streaming_text) {
             return Ok(clear_partial_if_needed());
         }
 
@@ -2669,7 +2814,7 @@ impl ProfileAsrEngine {
                 } else {
                     String::new()
                 };
-                if !text.trim().is_empty() {
+                if !is_non_speech_or_degenerate_repetition(&text) {
                     out.push(WorkerResponse::Final {
                         source,
                         speaker_label: seg.speaker,
@@ -2693,7 +2838,7 @@ impl ProfileAsrEngine {
             String::new()
         };
 
-        if text.trim().is_empty() {
+        if is_non_speech_or_degenerate_repetition(&text) {
             return Ok(clear_partial_if_needed());
         }
 
@@ -2868,8 +3013,8 @@ mod tests {
     }
 
     #[test]
-    fn whisper_non_speech_hallucination_filter_suppresses_artifacts_and_preserves_speech() {
-        let hallucinations = [
+    fn cross_profile_suppression_filters_non_speech_and_repetitions_while_preserving_real_speech() {
+        let suppressed = [
             "",
             "   \t\n ",
             "[MUSIC]",
@@ -2890,11 +3035,15 @@ mod tests {
             "...",
             "[Music].",
             "♪ (gentle music) ♫!",
+            "the the the the",
+            "Thank you. Thank you. Thank you.",
+            "谢谢观看谢谢观看谢谢观看",
+            "啊啊啊啊啊啊",
         ];
-        for sample in hallucinations {
+        for sample in suppressed {
             assert!(
-                is_whisper_non_speech_hallucination(sample),
-                "expected hallucination suppression for {sample:?}"
+                is_non_speech_or_degenerate_repetition(sample),
+                "expected suppression for {sample:?}"
             );
         }
 
@@ -2908,14 +3057,110 @@ mod tests {
             "[unclosed real words",
             "(unclosed speech",
             "OK",
+            "Yes",
+            "no, no",
+            "wait, wait, what did you say?",
+            "好，好",
+            "谢谢",
+            "哈哈",
             "1",
         ];
         for sample in real_speech {
             assert!(
-                !is_whisper_non_speech_hallucination(sample),
+                !is_non_speech_or_degenerate_repetition(sample),
                 "must preserve real speech for {sample:?}"
             );
         }
+    }
+
+    #[test]
+    fn token_repetition_loop_detects_single_token_and_ngram_loops_without_false_positives() {
+        // Single-token repetition: 5 identical passes, 6 identical triggers.
+        assert!(!has_token_repetition_loop(&[42, 42, 42, 42, 42]));
+        assert!(has_token_repetition_loop(&[42, 42, 42, 42, 42, 42]));
+        assert!(has_token_repetition_loop(&[1, 2, 3, 9, 9, 9, 9, 9, 9]));
+
+        // 2..=8-token n-grams: 3 copies pass, 4 consecutive copies trigger.
+        for n in 2_usize..=8 {
+            let pattern: Vec<i64> = (0..n).map(|i| 100 + i64::try_from(i).unwrap()).collect();
+            let mut three_copies = vec![7, 8];
+            for _ in 0..3 {
+                three_copies.extend_from_slice(&pattern);
+            }
+            assert!(
+                !has_token_repetition_loop(&three_copies),
+                "3 copies of {n}-gram must not trigger"
+            );
+
+            let mut four_copies = three_copies;
+            four_copies.extend_from_slice(&pattern);
+            assert!(
+                has_token_repetition_loop(&four_copies),
+                "4 copies of {n}-gram must trigger"
+            );
+        }
+
+        // Normal varied or mildly emphatic token sequences stay unflagged.
+        assert!(!has_token_repetition_loop(&[]));
+        assert!(!has_token_repetition_loop(&[10, 20, 30, 40, 50, 60]));
+        assert!(!has_token_repetition_loop(&[10, 10, 20, 30, 10, 10, 40]));
+    }
+
+    #[test]
+    fn sensevoice_ctc_decoder_suppresses_nospeech_and_event_only_tags_while_keeping_speech() {
+        let tokens = "\
+<blk> 0
+<|en|> 1
+<|zh|> 2
+<|NEUTRAL|> 3
+<|Speech|> 4
+<|nospeech|> 5
+<|BGM|> 6
+<|Applause|> 7
+<|Laughter|> 8
+<|Crying|> 9
+<|Sneeze|> 10
+<|Cough|> 11
+▁Hello 12
+▁world 13
+. 14
+▁the 15
+";
+        let tok = TextTokenizer::from_tokens_str(tokens).expect("parse sensevoice tokens");
+
+        // <|nospeech|> suppresses unconditionally even if a stray token follows.
+        assert_eq!(decode_sensevoice_ctc_ids(&tok, &[5]), "");
+        assert_eq!(decode_sensevoice_ctc_ids(&tok, &[5, 12, 13]), "");
+
+        // Non-speech event tags with no spoken text (or only punctuation) suppress.
+        for event_id in [6_i64, 7, 8, 9, 10, 11] {
+            assert_eq!(
+                decode_sensevoice_ctc_ids(&tok, &[1, 3, event_id]),
+                "",
+                "event-only token id {event_id} must suppress"
+            );
+            assert_eq!(
+                decode_sensevoice_ctc_ids(&tok, &[1, 3, event_id, 14]),
+                "",
+                "event + punctuation for token id {event_id} must suppress"
+            );
+        }
+
+        // Normal speech with <|Speech|> or speech over <|BGM|> passes through.
+        assert_eq!(
+            decode_sensevoice_ctc_ids(&tok, &[1, 3, 4, 12, 13]),
+            "Hello world"
+        );
+        assert_eq!(
+            decode_sensevoice_ctc_ids(&tok, &[1, 3, 6, 12, 13]),
+            "Hello world"
+        );
+
+        // Degenerate repetition under <|Speech|> is still suppressed.
+        assert_eq!(
+            decode_sensevoice_ctc_ids(&tok, &[1, 3, 4, 15, 15, 15, 15]),
+            ""
+        );
     }
 
     #[test]
@@ -3289,6 +3534,8 @@ mod tests {
                 empty_streaming,
                 empty_chunked,
                 empty_chunked_after_first: false,
+                scripted_streaming: std::collections::VecDeque::new(),
+                scripted_chunked: std::collections::VecDeque::new(),
                 chunked_decode_calls,
             },
             diarizer,
@@ -3298,17 +3545,60 @@ mod tests {
         }
     }
 
+    fn make_scripted_engine(
+        streaming: bool,
+        scripted_streaming: &[&str],
+        scripted_chunked: &[&str],
+        diarizer: SpeakerDiarizer,
+    ) -> ProfileAsrEngine {
+        ProfileAsrEngine {
+            profile_id: if streaming {
+                "streaming-bilingual-zh-en".to_owned()
+            } else {
+                "moonshine-base-en".to_owned()
+            },
+            model: AsrModel::TestStub {
+                streaming,
+                empty_streaming: false,
+                empty_chunked: false,
+                empty_chunked_after_first: false,
+                scripted_streaming: scripted_streaming.iter().map(|s| (*s).to_owned()).collect(),
+                scripted_chunked: scripted_chunked.iter().map(|s| (*s).to_owned()).collect(),
+                chunked_decode_calls: Arc::new(AtomicUsize::new(0)),
+            },
+            diarizer,
+            mic_channel: SourceChannelState::new(AudioSource::Mic, None),
+            system_channel: SourceChannelState::new(AudioSource::System, None),
+            fallback_reason: None,
+        }
+    }
+
+    fn constant_chunk_with_vad(
+        source: AudioSource,
+        timestamp_ms: u64,
+        value: f32,
+        len: usize,
+        vad_probability: f32,
+        vad_speech: bool,
+    ) -> IpcAudioChunk {
+        IpcAudioChunk {
+            source,
+            timestamp_ms,
+            vad_probability,
+            vad_speech,
+            samples: vec![value; len],
+        }
+    }
+
     fn constant_chunk(
         source: AudioSource,
         timestamp_ms: u64,
         value: f32,
         len: usize,
     ) -> IpcAudioChunk {
-        IpcAudioChunk {
-            source,
-            timestamp_ms,
-            samples: vec![value; len],
-        }
+        let is_speech = value.abs() >= 0.01;
+        let vad_probability = if is_speech { 0.90 } else { 0.05 };
+        constant_chunk_with_vad(source, timestamp_ms, value, len, vad_probability, is_speech)
     }
 
     #[test]
@@ -3770,9 +4060,30 @@ mod tests {
         );
     }
 
+    fn feed_vad_frames(
+        engine: &mut ProfileAsrEngine,
+        source: AudioSource,
+        ts: &mut u64,
+        value: f32,
+        vad: (f32, bool),
+        count: usize,
+    ) -> Vec<WorkerResponse> {
+        let mut out = Vec::new();
+        for _ in 0..count {
+            out.extend(
+                engine
+                    .process_audio(&constant_chunk_with_vad(
+                        source, *ts, value, 512, vad.0, vad.1,
+                    ))
+                    .expect("process VAD frame"),
+            );
+            *ts += 32;
+        }
+        out
+    }
+
     #[test]
-    fn worker_hysteresis_gating_rejects_two_frame_spike_preserves_onset_sustains_quiet_tail_and_isolates_channels()
-     {
+    fn worker_vad_gating_rejects_stationary_fan_noise_chimes_and_bogus_digital_silence() {
         let calls = Arc::new(AtomicUsize::new(0));
         let mut engine = make_stub_engine_with_options(
             false,
@@ -3781,102 +4092,185 @@ mod tests {
             Arc::clone(&calls),
         );
 
-        // 1. Two consecutive 512-sample frames (1024 < 1536) at 0.02 followed by silence -> rejected.
         let mut ts = 0_u64;
-        for _ in 0..2 {
-            let ev = engine
-                .process_audio(&constant_chunk(AudioSource::Mic, ts, 0.02, 512))
-                .expect("two-frame spike");
-            assert!(ev.is_empty(), "two-frame spike must not emit: {ev:?}");
-            ts += 32;
-        }
+        // 1. Loud stationary fan noise (RMS = 0.03) with low VAD (0.05, false) never opens speech
+        //    and caps rolling pre-roll to 96 ms (1,536 samples).
+        assert_eq!(
+            feed_vad_frames(
+                &mut engine,
+                AudioSource::Mic,
+                &mut ts,
+                0.03,
+                (0.05, false),
+                10
+            ),
+            Vec::new()
+        );
         assert!(!engine.mic_channel.has_speech);
-        assert_eq!(engine.mic_channel.onset_buffer.len(), 1_024);
-
-        // Silence clears candidate onset buffer without opening speech.
-        let ev = engine
-            .process_audio(&constant_chunk(AudioSource::Mic, ts, 0.0, 512))
-            .expect("silence after two-frame spike");
-        assert!(ev.is_empty(), "silence after spike must not emit: {ev:?}");
-        assert!(!engine.mic_channel.has_speech);
-        assert_eq!(engine.mic_channel.onset_buffer.len(), 0);
+        assert_eq!(engine.mic_channel.pre_roll.len(), PRE_ROLL_MAX_SAMPLES);
         assert_eq!(calls.load(Ordering::Relaxed), 0);
-        ts += 32;
 
-        // 2. Three consecutive 512-sample frames at 0.01 (>= 0.008) open speech on Mic while
-        //    preserving all 1,536 onset samples and opening timestamp_ms, while System receives
-        //    ambient 0.0025 noise and stays completely silent.
-        let speech_start_ts = ts;
-        for frame_idx in 0..3 {
-            let mic_ev = engine
-                .process_audio(&constant_chunk(AudioSource::Mic, ts, 0.01, 512))
-                .expect("mic onset frame");
-            assert!(
-                mic_ev.is_empty(),
-                "onset frames must not emit yet: {mic_ev:?}"
-            );
-            let sys_ev = engine
-                .process_audio(&constant_chunk(AudioSource::System, ts, 0.0025, 512))
-                .expect("system ambient frame");
-            assert!(
-                sys_ev.is_empty(),
-                "ambient system noise must not emit: {sys_ev:?}"
-            );
-            if frame_idx < 2 {
-                assert!(!engine.mic_channel.has_speech);
-            } else {
-                assert!(engine.mic_channel.has_speech);
-            }
-            assert!(!engine.system_channel.has_speech);
-            ts += 32;
-        }
-        assert_eq!(engine.mic_channel.buffer.len(), 1_536);
-        assert_eq!(engine.mic_channel.utterance_samples, 1_536);
-        assert_eq!(engine.mic_channel.utterance_start_ms, Some(speech_start_ts));
-        assert_eq!(engine.mic_channel.onset_buffer.len(), 0);
+        // 2. Brief 3-frame chime (96 ms, prob = 0.85) followed by fan noise never opens speech.
+        assert_eq!(
+            feed_vad_frames(
+                &mut engine,
+                AudioSource::Mic,
+                &mut ts,
+                0.04,
+                (0.85, false),
+                3
+            ),
+            Vec::new()
+        );
+        assert!(!engine.mic_channel.has_speech);
+        assert_eq!(engine.mic_channel.onset.len(), 3 * 512);
 
-        // 3. Subsequent quiet sustain frames at 0.005 (>= 0.004, < 0.008) keep Mic open across
-        //    more than ENDPOINT_SILENCE_SAMPLES without prematurely endpointing, while System
-        //    continues receiving ambient 0.0025 noise and remains closed.
-        for _ in 0..24 {
-            let mic_ev = engine
-                .process_audio(&constant_chunk(AudioSource::Mic, ts, 0.005, 512))
-                .expect("mic sustain frame");
-            assert!(
-                mic_ev
-                    .iter()
-                    .all(|e| !matches!(e, WorkerResponse::Final { .. })),
-                "0.005 sustain frames must not prematurely finalize Mic: {mic_ev:?}"
+        assert_eq!(
+            feed_vad_frames(
+                &mut engine,
+                AudioSource::Mic,
+                &mut ts,
+                0.03,
+                (0.05, false),
+                5
+            ),
+            Vec::new()
+        );
+        assert!(!engine.mic_channel.has_speech);
+        assert_eq!(engine.mic_channel.onset.len(), 0);
+        assert_eq!(engine.mic_channel.pre_roll.len(), PRE_ROLL_MAX_SAMPLES);
+
+        // 3. Digital silence (RMS = 0.0) with bogus vad_speech = true never opens speech.
+        assert_eq!(
+            feed_vad_frames(&mut engine, AudioSource::Mic, &mut ts, 0.0, (0.95, true), 5),
+            Vec::new()
+        );
+        assert!(!engine.mic_channel.has_speech);
+        assert_eq!(engine.flush_session().expect("flush"), Vec::new());
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn worker_vad_gating_opens_on_four_frames_prepends_preroll_and_endpoints_on_fan_hangover() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut engine = make_stub_engine_with_options(
+            false,
+            false,
+            SpeakerDiarizer::disabled(),
+            Arc::clone(&calls),
+        );
+
+        let mut ts = 0_u64;
+        // Earlier fan noise (0.03) should be evicted by the 3 immediately preceding pre-roll frames.
+        assert_eq!(
+            feed_vad_frames(
+                &mut engine,
+                AudioSource::Mic,
+                &mut ts,
+                0.03,
+                (0.05, false),
+                6
+            ),
+            Vec::new()
+        );
+
+        let expected_preroll_start_ts = ts;
+        assert_eq!(
+            feed_vad_frames(
+                &mut engine,
+                AudioSource::Mic,
+                &mut ts,
+                0.011,
+                (0.10, false),
+                3
+            ),
+            Vec::new()
+        );
+
+        // 4 consecutive speech frames (128 ms, prob = 0.75) confirm onset on Mic while System
+        // receives loud fan noise (0.03, prob = 0.05) and remains isolated/closed.
+        for frame_idx in 0..4 {
+            let mut sys_ts = ts;
+            assert_eq!(
+                feed_vad_frames(
+                    &mut engine,
+                    AudioSource::Mic,
+                    &mut ts,
+                    0.05,
+                    (0.75, false),
+                    1
+                ),
+                Vec::new()
             );
-            let sys_ev = engine
-                .process_audio(&constant_chunk(AudioSource::System, ts, 0.0025, 512))
-                .expect("system ambient frame during mic sustain");
-            assert!(
-                sys_ev.is_empty(),
-                "ambient system channel must stay silent: {sys_ev:?}"
+            assert_eq!(
+                feed_vad_frames(
+                    &mut engine,
+                    AudioSource::System,
+                    &mut sys_ts,
+                    0.03,
+                    (0.05, false),
+                    1
+                ),
+                Vec::new()
             );
+            assert_eq!(engine.mic_channel.has_speech, frame_idx == 3);
             assert!(!engine.system_channel.has_speech);
-            ts += 32;
         }
+
+        assert_eq!(
+            engine.mic_channel.buffer.len(),
+            PRE_ROLL_MAX_SAMPLES + SPEECH_ONSET_MIN_SAMPLES
+        );
+        assert_eq!(
+            engine.mic_channel.utterance_start_ms,
+            Some(expected_preroll_start_ts)
+        );
+        assert!(
+            engine.mic_channel.buffer[..PRE_ROLL_MAX_SAMPLES]
+                .iter()
+                .all(|&s| (s - 0.011).abs() < 1e-6),
+            "pre-roll must contain the last 96 ms before onset and discard earlier fan noise"
+        );
+        assert!(
+            engine.mic_channel.buffer[PRE_ROLL_MAX_SAMPLES..]
+                .iter()
+                .all(|&s| (s - 0.05).abs() < 1e-6),
+            "onset samples must follow pre-roll intact"
+        );
+        assert_eq!(engine.mic_channel.pre_roll.len(), 0);
+        assert_eq!(engine.mic_channel.onset.len(), 0);
+
+        // Sustain frames (prob = 0.40 >= 0.35) keep Mic active past 640 ms.
+        let sustain_ev = feed_vad_frames(
+            &mut engine,
+            AudioSource::Mic,
+            &mut ts,
+            0.01,
+            (0.40, false),
+            22,
+        );
+        assert!(
+            sustain_ev
+                .iter()
+                .all(|e| !matches!(e, WorkerResponse::Final { .. }))
+        );
         assert!(engine.mic_channel.has_speech);
         assert_eq!(engine.mic_channel.trailing_silence_samples, 0);
 
-        // 4. Trailing silence below 0.004 endpoints Mic cleanly; System still produces zero events.
-        let mut finals = Vec::new();
-        for _ in 0..20 {
-            finals.extend(
-                engine
-                    .process_audio(&constant_chunk(AudioSource::Mic, ts, 0.002, 512))
-                    .expect("mic trailing silence"),
-            );
-            ts += 32;
-        }
-        finals.extend(engine.flush_session().expect("flush session"));
-
+        // Loud stationary fan noise (RMS = 0.03, prob = 0.05) does NOT sustain the active utterance
+        // and finalizes cleanly at 640 ms (20 * 512 = 10,240 samples).
+        let finals = feed_vad_frames(
+            &mut engine,
+            AudioSource::Mic,
+            &mut ts,
+            0.03,
+            (0.05, false),
+            20,
+        );
         assert_eq!(
             finals.len(),
             1,
-            "expected exactly one Mic Final: {finals:?}"
+            "expected clean finalization at 640 ms: {finals:?}"
         );
         assert!(matches!(
             &finals[0],
@@ -3885,7 +4279,144 @@ mod tests {
                 speaker_label: SpeakerLabel::Mic,
                 timestamp_ms,
                 ..
-            } if *timestamp_ms == speech_start_ts
+            } if *timestamp_ms == expected_preroll_start_ts
+        ));
+        assert!(!engine.mic_channel.has_speech);
+        assert_eq!(engine.mic_channel.pre_roll.len(), 0);
+        assert_eq!(engine.flush_session().expect("flush"), Vec::new());
+    }
+
+    #[test]
+    fn profile_engine_suppresses_streaming_hallucinations_and_clears_stale_partial() {
+        let mut stream_suppressed = make_scripted_engine(
+            true,
+            &["the the the the", "Thank you. Thank you. Thank you."],
+            &[],
+            SpeakerDiarizer::disabled(),
+        );
+        assert_eq!(
+            stream_suppressed
+                .process_audio(&constant_chunk(
+                    AudioSource::Mic,
+                    100,
+                    0.2,
+                    STREAMING_CHUNK_SAMPLES,
+                ))
+                .expect("streaming suppressed partial"),
+            Vec::new()
+        );
+        assert_eq!(
+            stream_suppressed
+                .process_audio(&constant_chunk(
+                    AudioSource::Mic,
+                    500,
+                    0.0,
+                    ENDPOINT_SILENCE_SAMPLES,
+                ))
+                .expect("streaming suppressed final"),
+            Vec::new()
+        );
+
+        let mut stream_clear = make_scripted_engine(
+            true,
+            &["Hello team", "谢谢观看谢谢观看谢谢观看"],
+            &[],
+            SpeakerDiarizer::disabled(),
+        );
+        let p = stream_clear
+            .process_audio(&constant_chunk(
+                AudioSource::Mic,
+                200,
+                0.2,
+                STREAMING_CHUNK_SAMPLES,
+            ))
+            .expect("valid streaming partial");
+        assert_eq!(p.len(), 1);
+        let f = stream_clear
+            .process_audio(&constant_chunk(
+                AudioSource::Mic,
+                600,
+                0.0,
+                ENDPOINT_SILENCE_SAMPLES,
+            ))
+            .expect("cleared streaming final");
+        assert_eq!(
+            f,
+            vec![WorkerResponse::Final {
+                source: AudioSource::Mic,
+                speaker_label: SpeakerLabel::Mic,
+                text: String::new(),
+                timestamp_ms: 200,
+                overlap: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn profile_engine_suppresses_diarized_segment_hallucinations_and_preserves_valid_segments() {
+        let make_two_speaker_diarizer = || {
+            SpeakerDiarizer::with_components(
+                Some(Box::new(TestSegmenter(OverlapState::TwoSpeakerOverlap))),
+                Some(Box::new(TestFourVoiceEmbedder)),
+                Some(Box::new(TestTwoSpeakerSeparator)),
+                SpeakerClusterer::default(),
+            )
+        };
+
+        let mut all_suppressed = make_scripted_engine(
+            false,
+            &[],
+            &["Opening draft", "[MUSIC]", "the the the the"],
+            make_two_speaker_diarizer(),
+        );
+        let cp = all_suppressed
+            .process_audio(&constant_chunk(
+                AudioSource::System,
+                300,
+                0.2,
+                CHUNKED_PARTIAL_STRIDE_SAMPLES,
+            ))
+            .expect("chunked partial");
+        assert_eq!(cp.len(), 1);
+        let cf = all_suppressed
+            .process_audio(&constant_chunk(
+                AudioSource::System,
+                1_200,
+                0.0,
+                ENDPOINT_SILENCE_SAMPLES,
+            ))
+            .expect("chunked diarized cleared final");
+        assert_eq!(
+            cf,
+            vec![WorkerResponse::Final {
+                source: AudioSource::System,
+                speaker_label: SpeakerLabel::System,
+                text: String::new(),
+                timestamp_ms: 300,
+                overlap: false,
+            }]
+        );
+
+        let mut mixed_engine = make_scripted_engine(
+            false,
+            &[],
+            &["[BLANK_AUDIO]", "Let's finalize the schedule."],
+            make_two_speaker_diarizer(),
+        );
+        let _ = mixed_engine
+            .process_audio(&constant_chunk(AudioSource::Mic, 400, 0.2, 4_000))
+            .expect("mixed speech");
+        let mixed_finals = mixed_engine.flush_session().expect("flush mixed");
+        assert_eq!(mixed_finals.len(), 1);
+        assert!(matches!(
+            &mixed_finals[0],
+            WorkerResponse::Final {
+                source: AudioSource::Mic,
+                speaker_label: SpeakerLabel::Speaker(2),
+                text,
+                overlap: true,
+                ..
+            } if text == "Let's finalize the schedule."
         ));
     }
 
@@ -3938,6 +4469,8 @@ mod tests {
                 empty_streaming: false,
                 empty_chunked: false,
                 empty_chunked_after_first: true,
+                scripted_streaming: std::collections::VecDeque::new(),
+                scripted_chunked: std::collections::VecDeque::new(),
                 chunked_decode_calls: Arc::clone(&calls),
             },
             diarizer: SpeakerDiarizer::disabled(),

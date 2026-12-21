@@ -1,8 +1,9 @@
 //! Audio capture adapter crate (Windows WASAPI dual-source capture, `rubato` 16 kHz mono
-//! resampling, WebRTC AEC3 echo suppression, hot-plug/sleep-wake recovery, RMS metering, and
-//! deterministic headless stubs).
+//! resampling, WebRTC AEC3 echo suppression, always-on microphone noise preprocessing,
+//! hot-plug/sleep-wake recovery, RMS metering, and deterministic headless stubs).
 
 pub mod aec;
+pub mod noise_filter;
 pub mod resampler;
 pub mod wasapi;
 
@@ -19,6 +20,10 @@ use windows::Win32::Media::Audio::AUDCLNT_STREAMFLAGS_LOOPBACK;
 pub use crate::aec::{
     AEC3_FRAME_SAMPLES, AEC3_SAMPLE_RATE_HZ, Aec3Error, Aec3Processor, DualAecProcessor,
     IDLE_HANGOVER_SAMPLES, SYSTEM_ACTIVE_THRESHOLD_DBFS,
+};
+pub use crate::noise_filter::{
+    HIGH_PASS_CUTOFF_HZ, MicNoiseFilter, NOISE_FILTER_FFT_SIZE, NOISE_FILTER_HOP_SIZE,
+    NOISE_FILTER_SAMPLE_RATE_HZ,
 };
 pub use crate::resampler::{
     MAX_SUPPORTED_SAMPLE_RATE_HZ, MIN_SUPPORTED_SAMPLE_RATE_HZ, MonoResampler, ResamplerError,
