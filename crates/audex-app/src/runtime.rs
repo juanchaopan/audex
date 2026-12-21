@@ -1789,7 +1789,15 @@ fn find_offline_source_dir(root: &Path, spec: &ModelProfileSpec) -> Option<PathB
 
 fn push_live_audio_levels(ctx: &mut RuntimeContext, capture: Option<&DualWasapiCapture>) {
     let levels = capture.map_or_else(LiveAudioLevels::default, DualWasapiCapture::live_levels);
-    let (mic_fallback, system_fallback) = if capture.is_some() {
+    push_live_audio_levels_from_levels(ctx, capture.is_some(), levels);
+}
+
+fn push_live_audio_levels_from_levels(
+    ctx: &mut RuntimeContext,
+    capture_active: bool,
+    levels: LiveAudioLevels,
+) {
+    let (mic_fallback, system_fallback) = if capture_active {
         ("Microphone Unavailable", "System Playback Unavailable")
     } else {
         ("Microphone (Idle)", "System Playback (Idle)")
@@ -4485,5 +4493,42 @@ mod tests {
             "expected 1 warning after model switch: {model_notes:?}"
         );
         assert_eq!(model_notes[0].title, "Switched Inference to CPU");
+    }
+
+    #[test]
+    fn repro_push_live_audio_levels_suppresses_sub_decibel_noise_jitter_ui_wakeups() {
+        let mut harness = TestRuntimeHarness::with_fakes(AppConfig::default());
+
+        push_live_audio_levels_from_levels(
+            &mut harness.controller.ctx,
+            true,
+            LiveAudioLevels {
+                mic_dbfs: -54.12,
+                system_dbfs: -96.0,
+                mic_device: Some("USB Mic".to_owned()),
+                system_device: Some("Speakers".to_owned()),
+            },
+        );
+        assert!(
+            harness.loop_rx.take_latest_audio_levels().is_some(),
+            "initial live audio levels snapshot must be delivered to the UI"
+        );
+
+        for jitter_dbfs in [-54.18_f32, -54.09_f32, -54.24_f32] {
+            push_live_audio_levels_from_levels(
+                &mut harness.controller.ctx,
+                true,
+                LiveAudioLevels {
+                    mic_dbfs: jitter_dbfs,
+                    system_dbfs: -96.0,
+                    mic_device: Some("USB Mic".to_owned()),
+                    system_device: Some("Speakers".to_owned()),
+                },
+            );
+            assert!(
+                harness.loop_rx.take_latest_audio_levels().is_none(),
+                "sub-decibel ambient floor jitter ({jitter_dbfs} dBFS) must not trigger a UI wakeup"
+            );
+        }
     }
 }

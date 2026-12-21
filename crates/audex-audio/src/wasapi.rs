@@ -3156,4 +3156,46 @@ mod tests {
             "apply_aec_reset must reset MicNoiseFilter even when AEC3 is unavailable"
         );
     }
+
+    #[test]
+    fn repro_idle_system_loopback_stops_synthesizing_endless_zero_frames() {
+        let mic_state = Arc::new(Mutex::new(SyntheticDeviceState {
+            present: false,
+            ..SyntheticDeviceState::default()
+        }));
+        let system_state = Arc::new(Mutex::new(SyntheticDeviceState {
+            device_id: "spk-idle-tail".to_owned(),
+            device_name: "Loopback Idle Tail".to_owned(),
+            sample_value: 0.4,
+            samples_per_read: VAD_FRAME_SAMPLES * 3,
+            stop_delivering_after_reads: Some(1),
+            ..SyntheticDeviceState::default()
+        }));
+        let mut capture = start_synthetic_capture(&mic_state, &system_state);
+
+        let mut system_frames = Vec::new();
+        let deadline = Instant::now() + Duration::from_millis(3_600);
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if let Ok(frame) = capture
+                .frames_receiver()
+                .recv_timeout(remaining.min(Duration::from_millis(50)))
+                && frame.source == AudioSource::System
+            {
+                system_frames.push(frame);
+            }
+        }
+        capture.stop();
+
+        assert!(
+            system_frames.len() >= 35,
+            "expected at least 3 burst frames + >= 32 trailing silent frames for AEC3 hangover and ASR endpointing, got {}",
+            system_frames.len()
+        );
+        assert!(
+            system_frames.len() <= 80,
+            "idle system loopback must stop synthesizing zero frames after a finite tail; got {} frames over 3.6 s",
+            system_frames.len()
+        );
+    }
 }

@@ -1766,4 +1766,45 @@ mod tests {
             )
         );
     }
+
+    #[test]
+    fn repro_all_catalog_profiles_disable_spinning_and_bound_intra_threads() {
+        let assert_bounded_no_spin = |label: &str, plan: &ResolvedEpPlan| {
+            assert!(
+                plan.disable_spinning,
+                "{label}: expected disable_spinning == true"
+            );
+            assert_eq!(
+                plan.inter_threads,
+                Some(1),
+                "{label}: expected inter_threads == Some(1)"
+            );
+            assert!(
+                plan.intra_threads.is_some_and(|n| (1..=4).contains(&n)),
+                "{label}: expected intra_threads in Some(1..=4), got {:?}",
+                plan.intra_threads
+            );
+        };
+
+        for profile in default_catalog() {
+            for ep in ALL_EPS {
+                let plan = resolve_execution_provider(profile.id, ep);
+                assert_bounded_no_spin(&format!("{} ({ep:?})", profile.id), &plan);
+            }
+        }
+
+        for ep in ALL_EPS {
+            for cuda_preflight in [Ok(()), Err("missing")] {
+                for directml_available in [true, false] {
+                    let fp32 = resolve_whisper_fp32_ep_plan(ep, cuda_preflight, directml_available);
+                    let ctx = format!(
+                        "whisper-fp32 ({ep:?}, cuda_ok={}, dml={directml_available})",
+                        cuda_preflight.is_ok()
+                    );
+                    assert_bounded_no_spin(&format!("{ctx} encoder"), &fp32.encoder);
+                    assert_bounded_no_spin(&format!("{ctx} decoder"), &fp32.decoder);
+                }
+            }
+        }
+    }
 }
