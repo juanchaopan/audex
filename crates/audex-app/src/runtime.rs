@@ -36,7 +36,8 @@ use audex_inference::{
 };
 use audex_ui::{
     AudioLevelsSnapshot, DesktopUiConfig, ModelInstallStatus, UiCommand, UiEvent, UiHandle,
-    open_folder_in_explorer, reveal_transcript_in_explorer_maximized, run_desktop_ui_loop,
+    dbfs_to_meter_percent, open_folder_in_explorer, reveal_transcript_in_explorer_maximized,
+    run_desktop_ui_loop,
 };
 use crossbeam_channel::{Receiver, Sender, bounded, never, select, tick};
 use directories::{BaseDirs, UserDirs};
@@ -1792,6 +1793,21 @@ fn push_live_audio_levels(ctx: &mut RuntimeContext, capture: Option<&DualWasapiC
     push_live_audio_levels_from_levels(ctx, capture.is_some(), levels);
 }
 
+#[allow(clippy::cast_possible_truncation)]
+fn display_dbfs_key(dbfs: f32) -> (i32, i32) {
+    let clean = if dbfs.is_finite() { dbfs } else { -96.0 };
+    let rounded_db = clean.clamp(-96.0, 0.0).round() as i32;
+    (rounded_db, dbfs_to_meter_percent(clean))
+}
+
+fn audio_levels_display_equal(a: &AudioLevelsSnapshot, b: &AudioLevelsSnapshot) -> bool {
+    a.mic_device_name == b.mic_device_name
+        && a.system_device_name == b.system_device_name
+        && a.recovery_status == b.recovery_status
+        && display_dbfs_key(a.mic_dbfs) == display_dbfs_key(b.mic_dbfs)
+        && display_dbfs_key(a.system_dbfs) == display_dbfs_key(b.system_dbfs)
+}
+
 fn push_live_audio_levels_from_levels(
     ctx: &mut RuntimeContext,
     capture_active: bool,
@@ -1812,7 +1828,11 @@ fn push_live_audio_levels_from_levels(
         recovery_status: ctx.recovery_status.clone(),
     };
 
-    if ctx.last_audio_levels.as_ref() == Some(&snapshot) {
+    if ctx
+        .last_audio_levels
+        .as_ref()
+        .is_some_and(|prev| audio_levels_display_equal(prev, &snapshot))
+    {
         return;
     }
     ctx.last_audio_levels = Some(snapshot.clone());
@@ -4530,5 +4550,125 @@ mod tests {
                 "sub-decibel ambient floor jitter ({jitter_dbfs} dBFS) must not trigger a UI wakeup"
             );
         }
+    }
+
+    #[test]
+    fn push_live_audio_levels_propagates_visible_dbfs_device_and_recovery_changes() {
+        let mut harness = TestRuntimeHarness::with_fakes(AppConfig::default());
+
+        let base = LiveAudioLevels {
+            mic_dbfs: -54.12,
+            system_dbfs: -96.0,
+            mic_device: Some("USB Mic".to_owned()),
+            system_device: Some("Speakers".to_owned()),
+        };
+        push_live_audio_levels_from_levels(&mut harness.controller.ctx, true, base.clone());
+        let initial = harness
+            .loop_rx
+            .take_latest_audio_levels()
+            .expect("initial snapshot must be pushed");
+        assert_eq!(initial.mic_device_name, "USB Mic");
+        assert_eq!(initial.system_device_name, "Speakers");
+
+        // 1. Meter-percent-only change (-54.12 -> -54.4 keeps rounded -54 dBFS, changes 10% -> 9%).
+        let meter_change = LiveAudioLevels {
+            mic_dbfs: -54.4,
+            ..base.clone()
+        };
+        push_live_audio_levels_from_levels(&mut harness.controller.ctx, true, meter_change.clone());
+        let updated_meter = harness
+            .loop_rx
+            .take_latest_audio_levels()
+            .expect("visible meter percent change must wake UI");
+        assert!((updated_meter.mic_dbfs - -54.4).abs() < f32::EPSILON);
+
+        // 2. Visible rounded dBFS change (-54.4 -> -52.0).
+        let db_change = LiveAudioLevels {
+            mic_dbfs: -52.0,
+            ..meter_change
+        };
+        push_live_audio_levels_from_levels(&mut harness.controller.ctx, true, db_change.clone());
+        let updated_db = harness
+            .loop_rx
+            .take_latest_audio_levels()
+            .expect("visible rounded dBFS change must wake UI");
+        assert!((updated_db.mic_dbfs - -52.0).abs() < f32::EPSILON);
+
+        // 3. System playback dBFS change (-96.0 -> -24.0).
+        let sys_db_change = LiveAudioLevels {
+            system_dbfs: -24.0,
+            ..db_change
+        };
+        push_live_audio_levels_from_levels(
+            &mut harness.controller.ctx,
+            true,
+            sys_db_change.clone(),
+        );
+        let updated_sys_db = harness
+            .loop_rx
+            .take_latest_audio_levels()
+            .expect("visible system dBFS change must wake UI");
+        assert!((updated_sys_db.system_dbfs - -24.0).abs() < f32::EPSILON);
+
+        // 4. Device name change (mic and system).
+        let device_change = LiveAudioLevels {
+            mic_device: Some("Headset Mic".to_owned()),
+            ..sys_db_change
+        };
+        push_live_audio_levels_from_levels(
+            &mut harness.controller.ctx,
+            true,
+            device_change.clone(),
+        );
+        let updated_mic_dev = harness
+            .loop_rx
+            .take_latest_audio_levels()
+            .expect("mic device name change must wake UI");
+        assert_eq!(updated_mic_dev.mic_device_name, "Headset Mic");
+
+        let sys_device_change = LiveAudioLevels {
+            system_device: Some("HDMI Monitor".to_owned()),
+            ..device_change
+        };
+        push_live_audio_levels_from_levels(
+            &mut harness.controller.ctx,
+            true,
+            sys_device_change.clone(),
+        );
+        let updated_sys_dev = harness
+            .loop_rx
+            .take_latest_audio_levels()
+            .expect("system device name change must wake UI");
+        assert_eq!(updated_sys_dev.system_device_name, "HDMI Monitor");
+
+        // 5. Recovery status change.
+        harness.controller.ctx.recovery_status = "Mic reconnected (Headset Mic)".to_owned();
+        push_live_audio_levels_from_levels(&mut harness.controller.ctx, true, sys_device_change);
+        let updated_recovery = harness
+            .loop_rx
+            .take_latest_audio_levels()
+            .expect("recovery status change must wake UI");
+        assert_eq!(
+            updated_recovery.recovery_status,
+            "Mic reconnected (Headset Mic)"
+        );
+
+        // 6. Non-finite dBFS values normalize to -96 dBFS without spurious repeated wakeups.
+        let nan_levels = LiveAudioLevels {
+            mic_dbfs: f32::NAN,
+            system_dbfs: f32::NEG_INFINITY,
+            mic_device: Some("Headset Mic".to_owned()),
+            system_device: Some("HDMI Monitor".to_owned()),
+        };
+        push_live_audio_levels_from_levels(&mut harness.controller.ctx, true, nan_levels.clone());
+        assert!(
+            harness.loop_rx.take_latest_audio_levels().is_some(),
+            "transition from active levels to non-finite silence must push once"
+        );
+        push_live_audio_levels_from_levels(&mut harness.controller.ctx, true, nan_levels);
+        assert!(
+            harness.loop_rx.take_latest_audio_levels().is_none(),
+            "repeated non-finite dBFS values must not cause endless UI wakeups"
+        );
     }
 }
