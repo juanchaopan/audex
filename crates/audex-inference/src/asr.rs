@@ -1,9 +1,11 @@
-//! Multi-profile ONNX Runtime ASR engine supporting all 7 pinned catalog profiles:
+//! Multi-profile ONNX Runtime ASR engine supporting pinned catalog profiles:
 //! - Streaming Zipformer transducers (`streaming-bilingual-zh-en`, `streaming-en`)
 //! - `SenseVoice` CTC (`sense-voice-cjk-en`)
 //! - Moonshine Base seq2seq (`moonshine-base-en`)
 //! - Whisper Base INT8 & FP32 (`whisper-base-int8`, `whisper-base-fp32-gpu`)
-//! - Parakeet-TDT 0.6B v3 (`parakeet-tdt-0.6b-v3-int8`)
+//! - Distil-Whisper Large v3.5 FP32 (`distil-whisper-large-v3.5-fp32-gpu`)
+//! - Whisper Large v3 FP32 (`whisper-large-v3-fp32-gpu`)
+//! - Parakeet-TDT 0.6B v2 & v3 (`parakeet-tdt-0.6b-v2-int8`, `parakeet-tdt-0.6b-v3-int8`)
 //!
 //! Maintains strictly independent per-source (`Mic` vs `System`) streaming/chunked state
 //! and routes both `Mic` and `System` utterances through [`SpeakerDiarizer`] when enabled.
@@ -30,8 +32,10 @@ use crate::features::{
 };
 use crate::ipc::{IpcAudioChunk, WorkerResponse};
 use crate::runtime::{
-    InferenceError, ResolvedEpPlan, build_session, build_session_with_fallback_chain,
-    resolve_execution_provider, resolve_whisper_fp32_ep_plan_live, session_run_err,
+    DISTIL_WHISPER_LARGE_V3_5_FP32_PROFILE_ID, InferenceError, PARAKEET_TDT_V2_PROFILE_ID,
+    PARAKEET_TDT_V3_PROFILE_ID, ResolvedEpPlan, WHISPER_FP32_PROFILE_ID,
+    WHISPER_LARGE_V3_FP32_PROFILE_ID, build_session, build_session_with_fallback_chain,
+    resolve_execution_provider, resolve_whisper_fp32_ep_plan_live_for_profile, session_run_err,
 };
 use crate::vad::compute_rms;
 
@@ -976,6 +980,7 @@ fn read_sensevoice_metadata(session: &Session) -> (Vec<f32>, Vec<f32>, FbankConf
 struct WhisperMeta {
     n_mels: usize,
     language_token_ids: Vec<i64>,
+    forced_language_token_id: Option<i64>,
     transcribe_token_id: Option<i64>,
     notimestamps_token_id: Option<i64>,
     nospeech_token_id: Option<i64>,
@@ -1196,7 +1201,11 @@ impl Seq2SeqDecoder {
                 if suppressed {
                     return (true, None, None);
                 }
-                let lang = select_whisper_language_token(logits, &meta.language_token_ids);
+                let lang = resolve_whisper_step0_language(
+                    logits,
+                    meta.forced_language_token_id,
+                    &meta.language_token_ids,
+                );
                 let has_suffix = lang.is_some()
                     || meta.transcribe_token_id.is_some()
                     || meta.notimestamps_token_id.is_some();
@@ -1355,9 +1364,11 @@ struct Seq2SeqModel {
 
 /// Builds the initial step-0 Whisper decoder prompt token sequence: `[<|startoftranscript|>]`.
 ///
-/// Never hardcodes `<|en|>`: language auto-detection across Whisper's 99 supported languages
-/// and `<|nospeech|>` thresholding are evaluated from step-0 logits before feeding
-/// `[<detected_lang>, <|transcribe|>, <|notimestamps|>]`.
+/// Never hardcodes `<|en|>` into step 0: `<|nospeech|>` thresholding is always evaluated from
+/// step-0 logits first, after which multilingual profiles auto-detect across Whisper's 99/100
+/// supported languages while English-distilled profiles (`distil-whisper-large-v3.5-fp32-gpu`)
+/// select `<|en|>` via [`resolve_whisper_step0_language`] before feeding
+/// `[<lang>, <|transcribe|>, <|notimestamps|>]`.
 fn build_whisper_prompt_tokens(tokenizer: &TextTokenizer, cfg: Option<&Value>) -> Vec<i64> {
     let sot = tokenizer
         .token_id("<|startoftranscript|>")
@@ -1418,6 +1429,31 @@ pub fn select_whisper_language_token(logits: &[f32], language_token_ids: &[i64])
     best.map(|(id, _)| id)
 }
 
+/// Resolves the Whisper language token ID to feed after step-0 `<|startoftranscript|>`:
+/// returns `forced_language_token_id` when configured (for English-only distilled models such as
+/// `distil-whisper-large-v3.5-fp32-gpu`), or delegates to [`select_whisper_language_token`] for
+/// multilingual auto-detection across Whisper's 99/100 language tokens.
+pub fn resolve_whisper_step0_language(
+    logits: &[f32],
+    forced_language_token_id: Option<i64>,
+    language_token_ids: &[i64],
+) -> Option<i64> {
+    forced_language_token_id.or_else(|| select_whisper_language_token(logits, language_token_ids))
+}
+
+/// Resolves Whisper's Mel bin count from optional `config.json` (`num_mel_bins`), falling back
+/// to `128` for 128-bin Large v3 profiles (`distil-whisper-large-v3.5-fp32-gpu`,
+/// `whisper-large-v3-fp32-gpu`) and `80` otherwise.
+pub fn resolve_whisper_n_mels(profile_id: &str, cfg: Option<&Value>) -> usize {
+    json_i64(cfg, "num_mel_bins")
+        .and_then(|v| usize::try_from(v).ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(match profile_id {
+            DISTIL_WHISPER_LARGE_V3_5_FP32_PROFILE_ID | WHISPER_LARGE_V3_FP32_PROFILE_ID => 128,
+            _ => 80,
+        })
+}
+
 fn should_suppress_whisper_nospeech(logits: &[f32], nospeech_token_id: Option<i64>) -> bool {
     let Some(token_id) = nospeech_token_id else {
         return false;
@@ -1452,7 +1488,7 @@ fn moonshine_max_decode_tokens(audio_samples: usize) -> usize {
     (duration_secs * 10.0).clamp(16.0, 192.0).round() as usize
 }
 
-/// Combines any pre-flight or runtime GPU fallback notices from loading `whisper-base-fp32-gpu`
+/// Combines any pre-flight or runtime GPU fallback notices from loading FP32 Whisper GPU profiles
 /// into a single concise user-facing English message without duplicating errors.
 fn combine_whisper_fp32_fallback_reason(
     preflight_notice: Option<String>,
@@ -1524,8 +1560,10 @@ impl Seq2SeqModel {
     }
 
     fn load_whisper(
+        profile_id: &str,
         model_dir: &Path,
         int8: bool,
+        forced_language_token: Option<&str>,
         plan: &ResolvedEpPlan,
         requested_ep: ExecutionProvider,
     ) -> Result<Self, InferenceError> {
@@ -1543,6 +1581,22 @@ impl Seq2SeqModel {
         if !dec_path.is_file() {
             return Err(InferenceError::ModelFileMissing { path: dec_path });
         }
+        if let Some(spec) = find_profile(profile_id) {
+            for file in spec.files {
+                if file.relative_path.ends_with(".onnx_data") {
+                    let data_path = model_dir.join(file.relative_path);
+                    if !data_path.is_file() {
+                        return Err(InferenceError::ModelFileMissing { path: data_path });
+                    }
+                }
+            }
+        }
+        let tokenizer_path = model_dir.join("tokenizer.json");
+        if !tokenizer_path.is_file() {
+            return Err(InferenceError::ModelFileMissing {
+                path: tokenizer_path,
+            });
+        }
 
         let (enc_built, dec_built, fallback_reason) = if int8 {
             let enc_built = build_session(&enc_path, plan)?;
@@ -1553,7 +1607,8 @@ impl Seq2SeqModel {
                 .or_else(|| dec_built.fallback_reason.clone());
             (enc_built, dec_built, fallback_reason)
         } else {
-            let fp32_plan = resolve_whisper_fp32_ep_plan_live(requested_ep)?;
+            let fp32_plan =
+                resolve_whisper_fp32_ep_plan_live_for_profile(profile_id, requested_ep)?;
             let enc_built = build_session_with_fallback_chain(
                 &enc_path,
                 &fp32_plan.encoder,
@@ -1567,7 +1622,7 @@ impl Seq2SeqModel {
             {
                 fp32_plan.decoder.clone()
             } else {
-                ResolvedEpPlan::cpu_default("whisper-base-fp32-gpu")
+                ResolvedEpPlan::cpu_default(profile_id)
             };
             let dec_built = build_session(&dec_path, &dec_plan)?;
             let fallback_reason = combine_whisper_fp32_fallback_reason(
@@ -1581,12 +1636,10 @@ impl Seq2SeqModel {
             (enc_built, dec_built, fallback_reason)
         };
 
-        let tokenizer = TextTokenizer::from_hf_tokenizer_json(&model_dir.join("tokenizer.json"))?;
+        let tokenizer = TextTokenizer::from_hf_tokenizer_json(&tokenizer_path)?;
         let cfg = read_json_optional(&model_dir.join("config.json"));
 
-        let n_mels = json_i64(cfg.as_ref(), "num_mel_bins")
-            .and_then(|v| usize::try_from(v).ok())
-            .unwrap_or(80);
+        let n_mels = resolve_whisper_n_mels(profile_id, cfg.as_ref());
         let eos = tokenizer
             .token_id("<|endoftext|>")
             .or_else(|| json_i64(cfg.as_ref(), "eos_token_id"))
@@ -1597,6 +1650,8 @@ impl Seq2SeqModel {
         let transcribe_token_id = tokenizer.token_id("<|transcribe|>");
         let notimestamps_token_id = tokenizer.token_id("<|notimestamps|>");
         let nospeech_token_id = tokenizer.token_id("<|nospeech|>");
+        let forced_language_token_id =
+            forced_language_token.and_then(|tok| tokenizer.token_id(tok));
         let lang_stop_id = match (translate_token_id, transcribe_token_id) {
             (Some(a), Some(b)) => a.min(b),
             (Some(a), None) | (None, Some(a)) => a,
@@ -1615,6 +1670,7 @@ impl Seq2SeqModel {
             kind: Seq2SeqKind::Whisper(WhisperMeta {
                 n_mels,
                 language_token_ids,
+                forced_language_token_id,
                 transcribe_token_id,
                 notimestamps_token_id,
                 nospeech_token_id,
@@ -1817,9 +1873,12 @@ struct ParakeetTdtModel {
 }
 
 impl ParakeetTdtModel {
-    fn load(model_dir: &Path, plan: &ResolvedEpPlan) -> Result<Self, InferenceError> {
-        let cpu_plan =
-            ResolvedEpPlan::cpu_default("parakeet-tdt-0.6b-v3-int8").with_intra_threads(1);
+    fn load(
+        profile_id: &str,
+        model_dir: &Path,
+        plan: &ResolvedEpPlan,
+    ) -> Result<Self, InferenceError> {
+        let cpu_plan = ResolvedEpPlan::cpu_default(profile_id).with_intra_threads(1);
         let joint_plan = plan.clone().with_intra_threads(1);
         let pre_built = build_session(&model_dir.join("nemo128.onnx"), &cpu_plan)?;
         let enc_built = build_session(&model_dir.join("encoder-model.int8.onnx"), plan)?;
@@ -2534,20 +2593,44 @@ impl ProfileAsrEngine {
                 AsrModel::Moonshine(Box::new(Seq2SeqModel::load_moonshine(model_dir, &plan)?))
             }
             "whisper-base-int8" => AsrModel::Whisper(Box::new(Seq2SeqModel::load_whisper(
+                profile_id,
                 model_dir,
                 true,
+                None,
                 &plan,
                 requested_ep,
             )?)),
-            "whisper-base-fp32-gpu" => AsrModel::Whisper(Box::new(Seq2SeqModel::load_whisper(
+            WHISPER_FP32_PROFILE_ID => AsrModel::Whisper(Box::new(Seq2SeqModel::load_whisper(
+                profile_id,
                 model_dir,
                 false,
+                None,
                 &plan,
                 requested_ep,
             )?)),
-            "parakeet-tdt-0.6b-v3-int8" => {
-                AsrModel::Parakeet(Box::new(ParakeetTdtModel::load(model_dir, &plan)?))
+            DISTIL_WHISPER_LARGE_V3_5_FP32_PROFILE_ID => {
+                AsrModel::Whisper(Box::new(Seq2SeqModel::load_whisper(
+                    profile_id,
+                    model_dir,
+                    false,
+                    Some("<|en|>"),
+                    &plan,
+                    requested_ep,
+                )?))
             }
+            WHISPER_LARGE_V3_FP32_PROFILE_ID => {
+                AsrModel::Whisper(Box::new(Seq2SeqModel::load_whisper(
+                    profile_id,
+                    model_dir,
+                    false,
+                    None,
+                    &plan,
+                    requested_ep,
+                )?))
+            }
+            PARAKEET_TDT_V2_PROFILE_ID | PARAKEET_TDT_V3_PROFILE_ID => AsrModel::Parakeet(
+                Box::new(ParakeetTdtModel::load(profile_id, model_dir, &plan)?),
+            ),
             _ => {
                 return Err(InferenceError::UnknownProfile {
                     profile_id: profile_id.to_owned(),
@@ -3283,15 +3366,119 @@ mod tests {
     }
 
     #[test]
-    fn profile_asr_engine_reports_missing_model_files_for_all_seven_asr_profiles() {
+    fn resolve_whisper_n_mels_reads_config_and_applies_profile_aware_fallback() {
+        let cfg_128 = serde_json::json!({ "num_mel_bins": 128 });
+        let cfg_80 = serde_json::json!({ "num_mel_bins": 80 });
+        let cfg_missing = serde_json::json!({ "d_model": 1280 });
+        let cfg_zero = serde_json::json!({ "num_mel_bins": 0 });
+
+        // Explicit config.json num_mel_bins takes precedence.
+        assert_eq!(
+            resolve_whisper_n_mels(WHISPER_FP32_PROFILE_ID, Some(&cfg_128)),
+            128
+        );
+        assert_eq!(
+            resolve_whisper_n_mels(WHISPER_LARGE_V3_FP32_PROFILE_ID, Some(&cfg_128)),
+            128
+        );
+        assert_eq!(
+            resolve_whisper_n_mels(DISTIL_WHISPER_LARGE_V3_5_FP32_PROFILE_ID, Some(&cfg_128)),
+            128
+        );
+        assert_eq!(
+            resolve_whisper_n_mels(WHISPER_LARGE_V3_FP32_PROFILE_ID, Some(&cfg_80)),
+            80
+        );
+
+        // Missing or invalid num_mel_bins falls back to 128 for Large v3 / Distil v3.5 and 80 otherwise.
+        for cfg in [None, Some(&cfg_missing), Some(&cfg_zero)] {
+            assert_eq!(
+                resolve_whisper_n_mels(DISTIL_WHISPER_LARGE_V3_5_FP32_PROFILE_ID, cfg),
+                128
+            );
+            assert_eq!(
+                resolve_whisper_n_mels(WHISPER_LARGE_V3_FP32_PROFILE_ID, cfg),
+                128
+            );
+            assert_eq!(resolve_whisper_n_mels(WHISPER_FP32_PROFILE_ID, cfg), 80);
+            assert_eq!(resolve_whisper_n_mels("whisper-base-int8", cfg), 80);
+        }
+    }
+
+    #[test]
+    fn resolve_whisper_step0_language_honors_forced_english_and_multilingual_v3_100_tokens() {
+        let v3_lang_ids: Vec<i64> = (50_259..=50_358).collect();
+        assert_eq!(v3_lang_ids.len(), 100);
+        let en_id = 50_259_i64;
+        let zh_id = 50_260_i64;
+        let yue_id = 50_358_i64;
+
+        let mut logits = vec![-6.0_f32; 51_866];
+        logits[usize::try_from(en_id).unwrap()] = 1.2;
+        logits[usize::try_from(zh_id).unwrap()] = 4.5;
+        logits[usize::try_from(yue_id).unwrap()] = 8.75;
+        // Higher non-language control token must never be selected.
+        logits[50_360] = 50.0;
+
+        // Multilingual Whisper Large v3 (forced_language_token_id = None) picks highest of all 100 languages (<|yue|>).
+        assert_eq!(
+            resolve_whisper_step0_language(&logits, None, &v3_lang_ids),
+            Some(yue_id)
+        );
+
+        // English-forced Distil-Whisper Large v3.5 always keeps <|en|> even when non-English logits score higher.
+        assert_eq!(
+            resolve_whisper_step0_language(&logits, Some(en_id), &v3_lang_ids),
+            Some(en_id)
+        );
+        assert_eq!(
+            resolve_whisper_step0_language(&[], Some(en_id), &[]),
+            Some(en_id)
+        );
+    }
+
+    #[test]
+    fn whisper_large_v3_nospeech_token_50363_suppresses_at_or_above_threshold() {
+        // Whisper Large v3 51,866-token vocab places <|nospeech|> at 50,363.
+        let nospeech_id = 50_363_i64;
+        let nospeech_idx = usize::try_from(nospeech_id).unwrap();
+        let en_idx = 50_259_usize;
+        let mut logits = vec![-100.0_f32; 51_866];
+
+        // Below threshold: p(<|nospeech|>) = 1 / (1 + e^0.2) ~= 0.45 < 0.60.
+        logits[en_idx] = 0.2;
+        logits[nospeech_idx] = 0.0;
+        assert!(softmax_prob(&logits, nospeech_idx) < WHISPER_NOSPEECH_THRESHOLD);
+        assert!(!should_suppress_whisper_nospeech(
+            &logits,
+            Some(nospeech_id)
+        ));
+
+        // At/above threshold: p(<|nospeech|>) = 1.5 / 2.5 = 0.60 >= 0.60 -> suppressed.
+        logits[en_idx] = 0.0;
+        logits[nospeech_idx] = 1.5_f32.ln();
+        assert!(softmax_prob(&logits, nospeech_idx) >= WHISPER_NOSPEECH_THRESHOLD - 1e-6);
+        assert!(should_suppress_whisper_nospeech(&logits, Some(nospeech_id)));
+
+        // High non-speech probability (~0.92) -> suppressed even before any forced <|en|> selection.
+        logits[en_idx] = 0.0;
+        logits[nospeech_idx] = 2.5;
+        assert!(should_suppress_whisper_nospeech(&logits, Some(nospeech_id)));
+    }
+
+    #[test]
+    fn profile_asr_engine_reports_missing_model_files_for_all_supported_asr_profiles() {
         let profiles = [
             "streaming-bilingual-zh-en",
             "streaming-en",
             "sense-voice-cjk-en",
             "moonshine-base-en",
             "whisper-base-int8",
-            "parakeet-tdt-0.6b-v3-int8",
-            "whisper-base-fp32-gpu",
+            PARAKEET_TDT_V2_PROFILE_ID,
+            PARAKEET_TDT_V3_PROFILE_ID,
+            WHISPER_FP32_PROFILE_ID,
+            DISTIL_WHISPER_LARGE_V3_5_FP32_PROFILE_ID,
+            WHISPER_LARGE_V3_FP32_PROFILE_ID,
         ];
         for profile_id in profiles {
             let err = ProfileAsrEngine::load(
@@ -3307,6 +3494,84 @@ mod tests {
                 "profile {profile_id} returned unexpected error: {err}"
             );
         }
+    }
+
+    #[test]
+    fn profile_asr_engine_reports_missing_external_onnx_data_for_large_whisper_and_parakeet_v2() {
+        // Parakeet-TDT v2 missing nemo128.onnx reports ModelFileMissing cleanly before ORT.
+        let parakeet_dir = tempfile::tempdir().expect("tempdir for parakeet v2");
+        let parakeet_err = ProfileAsrEngine::load(
+            PARAKEET_TDT_V2_PROFILE_ID,
+            parakeet_dir.path(),
+            ExecutionProvider::Auto,
+            SpeakerDiarizer::disabled(),
+        )
+        .err()
+        .expect("missing parakeet v2 files must fail");
+        assert!(
+            matches!(
+                &parakeet_err,
+                InferenceError::ModelFileMissing { path }
+                    if path.file_name().and_then(|n| n.to_str()) == Some("nemo128.onnx")
+            ),
+            "unexpected parakeet v2 error: {parakeet_err}"
+        );
+
+        // Distil-Whisper Large v3.5 with .onnx present but encoder_model.onnx_data missing.
+        let distil_dir = tempfile::tempdir().expect("tempdir for distil whisper");
+        for name in [
+            "encoder_model.onnx",
+            "decoder_model_merged.onnx",
+            "tokenizer.json",
+            "config.json",
+        ] {
+            fs::write(distil_dir.path().join(name), b"{}").expect("write dummy distil file");
+        }
+        let distil_err = ProfileAsrEngine::load(
+            DISTIL_WHISPER_LARGE_V3_5_FP32_PROFILE_ID,
+            distil_dir.path(),
+            ExecutionProvider::Auto,
+            SpeakerDiarizer::disabled(),
+        )
+        .err()
+        .expect("missing encoder_model.onnx_data must fail");
+        assert!(
+            matches!(
+                &distil_err,
+                InferenceError::ModelFileMissing { path }
+                    if path.file_name().and_then(|n| n.to_str()) == Some("encoder_model.onnx_data")
+            ),
+            "unexpected distil whisper error: {distil_err}"
+        );
+
+        // Whisper Large v3 with encoder_model.onnx_data present but decoder_model_merged.onnx_data missing.
+        let large_v3_dir = tempfile::tempdir().expect("tempdir for whisper large v3");
+        for name in [
+            "encoder_model.onnx",
+            "encoder_model.onnx_data",
+            "decoder_model_merged.onnx",
+            "tokenizer.json",
+            "config.json",
+        ] {
+            fs::write(large_v3_dir.path().join(name), b"{}").expect("write dummy large v3 file");
+        }
+        let large_v3_err = ProfileAsrEngine::load(
+            WHISPER_LARGE_V3_FP32_PROFILE_ID,
+            large_v3_dir.path(),
+            ExecutionProvider::Auto,
+            SpeakerDiarizer::disabled(),
+        )
+        .err()
+        .expect("missing decoder_model_merged.onnx_data must fail");
+        assert!(
+            matches!(
+                &large_v3_err,
+                InferenceError::ModelFileMissing { path }
+                    if path.file_name().and_then(|n| n.to_str())
+                        == Some("decoder_model_merged.onnx_data")
+            ),
+            "unexpected whisper large v3 error: {large_v3_err}"
+        );
     }
 
     #[test]
