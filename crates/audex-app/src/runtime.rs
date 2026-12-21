@@ -4755,4 +4755,177 @@ mod tests {
             .expect("-54.5 (-54 dBFS) -> -54.6 (-55 dBFS) must emit a UI update");
         assert!((rounded_down.mic_dbfs - -54.6).abs() < f32::EPSILON);
     }
+
+    #[test]
+    fn set_active_large_gpu_models_persists_tier_preserves_drafts_and_resets_fallback_dedup() {
+        use audex_core::catalog::ExecutionProvider;
+        use audex_core::ports::AudioSource;
+
+        let mut cfg = AppConfig {
+            listening_mode: ListeningMode::VoiceActivated,
+            execution_provider: ExecutionProvider::Cuda,
+            subtitle_font_size: 22,
+            session_silence_timeout_secs: 45,
+            ..AppConfig::default()
+        };
+        cfg.set_active_model_profile("whisper-base-fp32-gpu")
+            .expect("select whisper-base-fp32-gpu");
+
+        let mut harness = TestRuntimeHarness::with_fakes(cfg);
+        harness.install_profile(SILERO_VAD_PROFILE_ID);
+        harness.install_profile("whisper-base-fp32-gpu");
+        harness.install_profile("distil-whisper-large-v3.5-fp32-gpu");
+        harness.install_profile("whisper-large-v3-fp32-gpu");
+        harness.controller.vad_handle.set_speech_probability(0.92);
+        harness
+            .controller
+            .coordinator
+            .inference_mut()
+            .fallback_on_each_start = Some(
+            "CUDA provider requires missing runtime libraries: cudnn64_9.dll; continuing with DirectML Encoder + CPU Decoder."
+                .to_owned(),
+        );
+
+        let _ = harness.run_startup();
+        assert_eq!(
+            harness.controller.coordinator.state(),
+            &ListeningState::Monitoring
+        );
+
+        let speech_frame = |timestamp_ms: u64| DualAudioFrame {
+            source: AudioSource::Mic,
+            samples: vec![0.35_f32; 512],
+            sample_rate_hz: 16_000,
+            rms_dbfs: -15.0,
+            timestamp_ms,
+        };
+
+        // 1. Live Set Active to Distil-Whisper Large v3.5 persists LargeGpu tier and preserves
+        //    unsaved draft edits (never emits UiCommand::UpdateConfig).
+        let distil_cmds = harness.send_set_active("distil-whisper-large-v3.5-fp32-gpu");
+        harness.assert_persisted_and_live_profile(
+            "distil-whisper-large-v3.5-fp32-gpu",
+            ModelTier::LargeGpu,
+        );
+        let persisted_distil = AppConfig::load_from_file(&harness.controller.ctx.config_path)
+            .expect("reload config after Distil-Whisper Set Active");
+        assert_eq!(persisted_distil.subtitle_font_size, 22);
+        assert_eq!(persisted_distil.session_silence_timeout_secs, 45);
+        assert!(distil_cmds.iter().any(|cmd| matches!(
+            cmd,
+            UiCommand::UpdateActiveModelProfile(id) if id == "distil-whisper-large-v3.5-fp32-gpu"
+        )));
+        assert!(
+            !distil_cmds
+                .iter()
+                .any(|cmd| matches!(cmd, UiCommand::UpdateConfig(_)))
+        );
+        assert!(distil_cmds.iter().any(|cmd| matches!(
+            cmd,
+            UiCommand::UpdateTrayState { tooltip, .. }
+                if tooltip.contains("Distil-Whisper Large v3.5")
+        )));
+
+        // 2. Speech onset #1 spawns worker -> emits one GPU fallback notice; idle exit + respawn
+        //    deduplicates for unchanged (distil-whisper-large-v3.5-fp32-gpu, Cuda).
+        for idx in 0_u64..4 {
+            harness
+                .controller
+                .handle_audio_frame(speech_frame(1_000 + idx * 32));
+        }
+        let onset1_cmds = harness.drain_commands();
+        let onset1_notes = collect_notifications(&onset1_cmds);
+        assert_eq!(onset1_notes.len(), 1);
+        assert_eq!(onset1_notes[0].title, "Switched Inference to DirectML");
+
+        let close = harness
+            .controller
+            .coordinator
+            .on_tick(50_000)
+            .expect("silence timeout");
+        let idle = harness
+            .controller
+            .coordinator
+            .on_tick(70_000)
+            .expect("idle timeout");
+        assert!(close.close_session && idle.shutdown_worker);
+        let _ = harness.drain_commands();
+
+        for idx in 0_u64..4 {
+            harness
+                .controller
+                .handle_audio_frame(speech_frame(80_000 + idx * 32));
+        }
+        let respawn_cmds = harness.drain_commands();
+        let respawn_notes = collect_notifications(&respawn_cmds);
+        assert!(
+            respawn_notes.is_empty(),
+            "idle respawn on same Large GPU profile must deduplicate fallback notice: {respawn_notes:?}"
+        );
+
+        // 3. Live Set Active to Whisper Large v3 persists LargeGpu tier, keeps drafts intact,
+        //    and resets GPU fallback deduplication so the newly chosen profile reports once.
+        let large_cmds = harness.send_set_active("whisper-large-v3-fp32-gpu");
+        harness.assert_persisted_and_live_profile("whisper-large-v3-fp32-gpu", ModelTier::LargeGpu);
+        assert!(large_cmds.iter().any(|cmd| matches!(
+            cmd,
+            UiCommand::UpdateActiveModelProfile(id) if id == "whisper-large-v3-fp32-gpu"
+        )));
+        assert!(
+            !large_cmds
+                .iter()
+                .any(|cmd| matches!(cmd, UiCommand::UpdateConfig(_)))
+        );
+        assert!(large_cmds.iter().any(|cmd| matches!(
+            cmd,
+            UiCommand::UpdateTrayState { tooltip, .. } if tooltip.contains("Whisper Large v3")
+        )));
+        let large_notes = collect_notifications(&large_cmds);
+        assert_eq!(
+            large_notes.len(),
+            1,
+            "switching to Whisper Large v3 must reset GPU fallback deduplication: {large_notes:?}"
+        );
+        assert_eq!(large_notes[0].title, "Switched Inference to DirectML");
+    }
+
+    #[test]
+    fn missing_active_large_gpu_model_never_auto_downloads_and_names_distil_whisper() {
+        for mode in [ListeningMode::VoiceActivated, ListeningMode::AlwaysOn] {
+            let mut cfg = AppConfig {
+                listening_mode: mode,
+                ..AppConfig::default()
+            };
+            cfg.set_active_model_profile("distil-whisper-large-v3.5-fp32-gpu")
+                .expect("select distil-whisper-large-v3.5-fp32-gpu");
+
+            let mut harness = TestRuntimeHarness::with_fakes(cfg);
+            let cmds = harness.run_startup();
+
+            let expected_downloads = if mode == ListeningMode::VoiceActivated {
+                vec![SILERO_VAD_PROFILE_ID.to_owned()]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(
+                harness.controller.download_starter.started, expected_downloads,
+                "large-GPU ASR profile must never auto-download in {mode:?}"
+            );
+            assert!(matches!(
+                harness.controller.coordinator.state(),
+                ListeningState::Error { .. }
+            ));
+            assert!(!harness.controller.capture.active);
+
+            let notes = collect_notifications(&cmds);
+            assert_eq!(notes.len(), 1);
+            assert_eq!(notes[0].level, NotificationLevel::Error);
+            assert_eq!(notes[0].title, "Models Required");
+            assert!(
+                notes[0].body.contains("Distil-Whisper Large v3.5"),
+                "Models Required must name Distil-Whisper Large v3.5 in {mode:?}, got: {}",
+                notes[0].body
+            );
+        }
+    }
 }
