@@ -1838,8 +1838,9 @@ mod tests {
                 "{label}: expected inter_threads == Some(1)"
             );
             assert!(
-                plan.intra_threads.is_some_and(|n| (1..=4).contains(&n)),
-                "{label}: expected intra_threads in Some(1..=4), got {:?}",
+                plan.intra_threads
+                    .is_some_and(|n| (1..=MAX_WORKER_INTRA_THREADS).contains(&n)),
+                "{label}: expected intra_threads in Some(1..={MAX_WORKER_INTRA_THREADS}), got {:?}",
                 plan.intra_threads
             );
         };

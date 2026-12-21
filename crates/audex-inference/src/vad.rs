@@ -90,9 +90,9 @@ impl SileroChannelState {
     /// Returns `None` during the settle window, whenever `last_prob >= 0.01`, or on the very first
     /// non-silent frame (zero wakeup latency, no state mutation before inference commits).
     fn try_bypass_digital_silence(&mut self, frame_512: &[f32]) -> Option<f32> {
-        if is_pure_digital_silence(frame_512)
-            && self.consecutive_digital_silence_frames >= SILERO_DIGITAL_SILENCE_SETTLE_FRAMES
+        if self.consecutive_digital_silence_frames >= SILERO_DIGITAL_SILENCE_SETTLE_FRAMES
             && self.last_prob < SILERO_DIGITAL_SILENCE_PROB_CEILING
+            && is_pure_digital_silence(frame_512)
         {
             self.context.fill(0.0);
             self.last_prob = 0.0;

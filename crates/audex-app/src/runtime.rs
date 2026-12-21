@@ -1793,19 +1793,19 @@ fn push_live_audio_levels(ctx: &mut RuntimeContext, capture: Option<&DualWasapiC
     push_live_audio_levels_from_levels(ctx, capture.is_some(), levels);
 }
 
-#[allow(clippy::cast_possible_truncation)]
-fn display_dbfs_key(dbfs: f32) -> (i32, i32) {
-    let clean = if dbfs.is_finite() { dbfs } else { -96.0 };
-    let rounded_db = clean.clamp(-96.0, 0.0).round() as i32;
-    (rounded_db, dbfs_to_meter_percent(clean))
+fn sanitize_display_dbfs(dbfs: f32) -> f32 {
+    if dbfs.is_finite() {
+        dbfs.clamp(-96.0, 0.0)
+    } else {
+        -96.0
+    }
 }
 
-fn audio_levels_display_equal(a: &AudioLevelsSnapshot, b: &AudioLevelsSnapshot) -> bool {
-    a.mic_device_name == b.mic_device_name
-        && a.system_device_name == b.system_device_name
-        && a.recovery_status == b.recovery_status
-        && display_dbfs_key(a.mic_dbfs) == display_dbfs_key(b.mic_dbfs)
-        && display_dbfs_key(a.system_dbfs) == display_dbfs_key(b.system_dbfs)
+#[allow(clippy::cast_possible_truncation)]
+fn display_dbfs_key(dbfs: f32) -> (i32, i32) {
+    let clean = sanitize_display_dbfs(dbfs);
+    let rounded_db = clean.round_ties_even() as i32;
+    (rounded_db, dbfs_to_meter_percent(clean))
 }
 
 fn push_live_audio_levels_from_levels(
@@ -1818,23 +1818,30 @@ fn push_live_audio_levels_from_levels(
     } else {
         ("Microphone (Idle)", "System Playback (Idle)")
     };
+    let mic_dbfs = sanitize_display_dbfs(levels.mic_dbfs);
+    let system_dbfs = sanitize_display_dbfs(levels.system_dbfs);
+    let mic_device_name = levels.mic_device.as_deref().unwrap_or(mic_fallback);
+    let system_device_name = levels.system_device.as_deref().unwrap_or(system_fallback);
+
+    if ctx.last_audio_levels.as_ref().is_some_and(|prev| {
+        prev.mic_device_name == mic_device_name
+            && prev.system_device_name == system_device_name
+            && prev.recovery_status == ctx.recovery_status
+            && display_dbfs_key(prev.mic_dbfs) == display_dbfs_key(mic_dbfs)
+            && display_dbfs_key(prev.system_dbfs) == display_dbfs_key(system_dbfs)
+    }) {
+        return;
+    }
+
     let snapshot = AudioLevelsSnapshot {
         mic_device_name: levels.mic_device.unwrap_or_else(|| mic_fallback.to_owned()),
-        mic_dbfs: levels.mic_dbfs,
+        mic_dbfs,
         system_device_name: levels
             .system_device
             .unwrap_or_else(|| system_fallback.to_owned()),
-        system_dbfs: levels.system_dbfs,
+        system_dbfs,
         recovery_status: ctx.recovery_status.clone(),
     };
-
-    if ctx
-        .last_audio_levels
-        .as_ref()
-        .is_some_and(|prev| audio_levels_display_equal(prev, &snapshot))
-    {
-        return;
-    }
     ctx.last_audio_levels = Some(snapshot.clone());
     if let Err(err) = ctx.ui_handle.update_audio_levels(snapshot) {
         warn!(error = %err, "failed to send live audio levels to Settings UI");
@@ -4652,8 +4659,23 @@ mod tests {
             updated_recovery.recovery_status,
             "Mic reconnected (Headset Mic)"
         );
+    }
 
-        // 6. Non-finite dBFS values normalize to -96 dBFS without spurious repeated wakeups.
+    #[test]
+    fn push_live_audio_levels_sanitizes_non_finite_and_uses_ties_to_even_rounding() {
+        let mut harness = TestRuntimeHarness::with_fakes(AppConfig::default());
+
+        let active = LiveAudioLevels {
+            mic_dbfs: -30.0,
+            system_dbfs: -24.0,
+            mic_device: Some("Headset Mic".to_owned()),
+            system_device: Some("HDMI Monitor".to_owned()),
+        };
+        push_live_audio_levels_from_levels(&mut harness.controller.ctx, true, active);
+        assert!(harness.loop_rx.take_latest_audio_levels().is_some());
+
+        // 1. Non-finite dBFS values are sanitized to -96.0 in the emitted snapshot so UI never
+        //    renders "NaN dBFS" or "-inf dBFS", and subsequent -96.0 silence deduplicates cleanly.
         let nan_levels = LiveAudioLevels {
             mic_dbfs: f32::NAN,
             system_dbfs: f32::NEG_INFINITY,
@@ -4661,14 +4683,76 @@ mod tests {
             system_device: Some("HDMI Monitor".to_owned()),
         };
         push_live_audio_levels_from_levels(&mut harness.controller.ctx, true, nan_levels.clone());
+        let sanitized = harness
+            .loop_rx
+            .take_latest_audio_levels()
+            .expect("transition from active levels to non-finite silence must push once");
         assert!(
-            harness.loop_rx.take_latest_audio_levels().is_some(),
-            "transition from active levels to non-finite silence must push once"
+            (sanitized.mic_dbfs - -96.0).abs() < f32::EPSILON,
+            "NaN mic_dbfs must be sanitized to -96.0, got {}",
+            sanitized.mic_dbfs
+        );
+        assert!(
+            (sanitized.system_dbfs - -96.0).abs() < f32::EPSILON,
+            "-inf system_dbfs must be sanitized to -96.0, got {}",
+            sanitized.system_dbfs
         );
         push_live_audio_levels_from_levels(&mut harness.controller.ctx, true, nan_levels);
         assert!(
             harness.loop_rx.take_latest_audio_levels().is_none(),
             "repeated non-finite dBFS values must not cause endless UI wakeups"
         );
+        push_live_audio_levels_from_levels(
+            &mut harness.controller.ctx,
+            true,
+            LiveAudioLevels {
+                mic_dbfs: -96.0,
+                system_dbfs: -96.0,
+                mic_device: Some("Headset Mic".to_owned()),
+                system_device: Some("HDMI Monitor".to_owned()),
+            },
+        );
+        assert!(
+            harness.loop_rx.take_latest_audio_levels().is_none(),
+            "finite -96.0 silence following sanitized non-finite silence must deduplicate cleanly"
+        );
+
+        // 2. Half-to-even rounding consistency with Rust `{dbfs:.0}` formatting:
+        //    -54.5 formats as "-54" and -54.6 formats as "-55" while both map to 9% meter width,
+        //    so transitioning -54.5 -> -54.6 MUST emit a UI update.
+        assert_eq!(format!("{:.0}", -54.5_f32), "-54");
+        assert_eq!(format!("{:.0}", -54.6_f32), "-55");
+        assert_eq!(dbfs_to_meter_percent(-54.5), dbfs_to_meter_percent(-54.6));
+        push_live_audio_levels_from_levels(
+            &mut harness.controller.ctx,
+            true,
+            LiveAudioLevels {
+                mic_dbfs: -54.5,
+                system_dbfs: -96.0,
+                mic_device: Some("Headset Mic".to_owned()),
+                system_device: Some("HDMI Monitor".to_owned()),
+            },
+        );
+        let half_even = harness
+            .loop_rx
+            .take_latest_audio_levels()
+            .expect("-54.5 dBFS transition must push");
+        assert!((half_even.mic_dbfs - -54.5).abs() < f32::EPSILON);
+
+        push_live_audio_levels_from_levels(
+            &mut harness.controller.ctx,
+            true,
+            LiveAudioLevels {
+                mic_dbfs: -54.6,
+                system_dbfs: -96.0,
+                mic_device: Some("Headset Mic".to_owned()),
+                system_device: Some("HDMI Monitor".to_owned()),
+            },
+        );
+        let rounded_down = harness
+            .loop_rx
+            .take_latest_audio_levels()
+            .expect("-54.5 (-54 dBFS) -> -54.6 (-55 dBFS) must emit a UI update");
+        assert!((rounded_down.mic_dbfs - -54.6).abs() < f32::EPSILON);
     }
 }
