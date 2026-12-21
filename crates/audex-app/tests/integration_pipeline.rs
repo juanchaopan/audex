@@ -14,16 +14,16 @@ use std::f32::consts::TAU;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use audex_audio::{
-    AEC3_SAMPLE_RATE_HZ, DualAecProcessor, DualStubAudioCapture, MicNoiseFilter,
+    AEC3_SAMPLE_RATE_HZ, DualAecProcessor, DualStubAudioCapture, MicNoiseFilter, MonoResampler,
     VAD_FRAME_DURATION_MS, VAD_FRAME_SAMPLES, compute_rms_dbfs,
 };
 use audex_core::catalog::{
     ExecutionProvider, InstalledModelManifest, MANIFEST_FILE_NAME, ModelArtifactSpec,
     ModelFileSpec, ModelProfileSpec, REMOTE_DIARIZATION_PROFILE_ID, SILERO_VAD_PROFILE_ID,
-    find_profile, required_profiles_for_mode,
+    default_catalog, find_profile, required_profiles_for_mode,
 };
 use audex_core::config::{AppConfig, CONFIG_FILE_NAME, ListeningMode};
 use audex_core::migrations::MigrationRunner;
@@ -41,9 +41,10 @@ use audex_core::storage::summarize_for_filename;
 use audex_inference::ipc::read_parent_message;
 use audex_inference::{
     ChildWorkerBackend, DownloadError, ENV_SYNTHETIC_WORKER, EnergyVad, IpcAudioChunk,
-    ParentMessage, SyntheticWorkerFactory, WorkerEngineFactory, WorkerInitConfig, WorkerLaunchSpec,
-    WorkerSession, delete_installed_profile, import_offline_profile, is_profile_installed,
-    is_profile_spec_installed, resolve_whisper_fp32_ep_plan, sanitize_ort_error_summary,
+    MAX_WORKER_INTRA_THREADS, ParentMessage, SyntheticWorkerFactory, WorkerEngineFactory,
+    WorkerInitConfig, WorkerLaunchSpec, WorkerSession, delete_installed_profile,
+    import_offline_profile, is_profile_installed, is_profile_spec_installed,
+    resolve_execution_provider, resolve_whisper_fp32_ep_plan, sanitize_ort_error_summary,
     verify_installed_profile, write_audio_samples,
 };
 use audex_ui::{PNG_MAGIC, WarpOverlayPresenter};
@@ -1917,9 +1918,10 @@ fn repro_brief_chime_and_repetitive_hallucination_emit_no_transcript() {
 }
 
 /// Generates stationary synthetic fan noise combining `60 Hz` mains/motor rumble with steady
-/// broadband fan hiss at `16 kHz`.
-fn generate_fan_rumble_and_hiss(
+/// broadband fan hiss at an arbitrary sample rate.
+fn generate_fan_rumble_and_hiss_at_rate(
     num_samples: usize,
+    sample_rate_hz: u32,
     seed: u64,
     rumble_amp: f32,
     hiss_amp: f32,
@@ -1927,7 +1929,7 @@ fn generate_fan_rumble_and_hiss(
     let mut prng = seed | 1;
     let (mut p0, mut p1) = (0.0_f32, 0.0_f32);
     #[allow(clippy::cast_precision_loss)]
-    let sr = AEC3_SAMPLE_RATE_HZ as f32;
+    let sr = sample_rate_hz as f32;
 
     (0..num_samples)
         .map(|idx| {
@@ -1945,6 +1947,23 @@ fn generate_fan_rumble_and_hiss(
             (rumble + hiss).clamp(-0.95, 0.95)
         })
         .collect()
+}
+
+/// Generates stationary synthetic fan noise combining `60 Hz` mains/motor rumble with steady
+/// broadband fan hiss at `16 kHz`.
+fn generate_fan_rumble_and_hiss(
+    num_samples: usize,
+    seed: u64,
+    rumble_amp: f32,
+    hiss_amp: f32,
+) -> Vec<f32> {
+    generate_fan_rumble_and_hiss_at_rate(
+        num_samples,
+        AEC3_SAMPLE_RATE_HZ,
+        seed,
+        rumble_amp,
+        hiss_amp,
+    )
 }
 
 /// Binary `0x02` IPC round-trip [`InferenceBackend`] that encodes every frame with
@@ -2616,4 +2635,196 @@ fn degenerate_partial_and_final_hallucinations_clear_stale_partials_and_emit_zer
     let (_vad, _backend, _overlay, tray) = coordinator.into_parts();
     assert_eq!(count_transcript_saved_toasts(&tray), 0);
     assert!(!contains_raw_audio_files(temp.path()));
+}
+
+#[test]
+fn auto_listen_standby_quiet_and_stationary_fan_noise_stays_low_cpu_without_worker_wake() {
+    const NATIVE_RATE_HZ: u32 = 48_000;
+    const CHUNK_SAMPLES_48K: usize =
+        VAD_FRAME_SAMPLES * (NATIVE_RATE_HZ as usize / AEC3_SAMPLE_RATE_HZ as usize);
+    const PHASE_FRAMES: usize = 156; // ~5 s per phase (312 frames = 9.984 s total)
+    const TOTAL_FRAMES: usize = PHASE_FRAMES * 2;
+    #[cfg(debug_assertions)]
+    const MAX_STANDBY_ELAPSED: Duration = Duration::from_secs(2);
+    #[cfg(not(debug_assertions))]
+    const MAX_STANDBY_ELAPSED: Duration = Duration::from_millis(200);
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let config_dir = temp.path().join("config");
+    let output_dir = temp.path().join("transcripts");
+    fs::create_dir_all(&output_dir).expect("create output dir");
+    let paths = SessionPaths::from_app_dirs(temp.path().join("Documents"), &config_dir);
+    let fallback_dir = paths.fallback_output_dir.clone();
+
+    let config = AppConfig {
+        listening_mode: ListeningMode::VoiceActivated,
+        output_dir: Some(output_dir.clone()),
+        session_silence_timeout_secs: 30,
+        worker_idle_timeout_secs: 60,
+        ..AppConfig::default()
+    };
+
+    let mut coordinator = build_test_coordinator(config, temp.path(), &config_dir);
+    coordinator
+        .start_listening(true)
+        .expect("start Auto-listen coordinator");
+    assert_eq!(coordinator.state(), &ListeningState::Monitoring);
+
+    // Pre-generate 10 s of 48 kHz standby audio before starting the wall-clock timer:
+    // Phase A (0..5 s): pure digital silence; Phase B (5..10 s): stationary fan noise (~0.08..0.12 peak).
+    let quiet_48k = vec![0.0_f32; PHASE_FRAMES * CHUNK_SAMPLES_48K];
+    let fan_48k = generate_fan_rumble_and_hiss_at_rate(
+        PHASE_FRAMES * CHUNK_SAMPLES_48K,
+        NATIVE_RATE_HZ,
+        0xFA00_3004,
+        0.06,
+        0.045,
+    );
+
+    let mut mic_resampler = MonoResampler::new(NATIVE_RATE_HZ).expect("48 kHz -> 16 kHz resampler");
+    let mut aec = DualAecProcessor::new().expect("construct DualAecProcessor");
+    let mut noise_filter = MicNoiseFilter::new();
+    let mut resampled_frames: Vec<Vec<f32>> = Vec::with_capacity(2);
+    let mut processed_mic_frames = 0_usize;
+    let mut timestamp_ms = 0_u64;
+
+    let started = Instant::now();
+    for frame_idx in 0..TOTAL_FRAMES {
+        let chunk_48k = if frame_idx < PHASE_FRAMES {
+            let start = frame_idx * CHUNK_SAMPLES_48K;
+            &quiet_48k[start..start + CHUNK_SAMPLES_48K]
+        } else {
+            let start = (frame_idx - PHASE_FRAMES) * CHUNK_SAMPLES_48K;
+            &fan_48k[start..start + CHUNK_SAMPLES_48K]
+        };
+
+        // Occasional quiet System loopback silence tail (keeps AEC3 idle-bypassed).
+        if frame_idx % 4 == 0 {
+            let mut sys_out = aec.process_frame(make_audio_frame(
+                AudioSource::System,
+                vec![0.0_f32; VAD_FRAME_SAMPLES],
+                timestamp_ms,
+            ));
+            for mut sys_frame in sys_out.drain(..) {
+                noise_filter.process_frame(&mut sys_frame);
+                coordinator
+                    .on_audio_frame(sys_frame)
+                    .expect("process quiet System standby frame");
+            }
+        }
+
+        resampled_frames.clear();
+        mic_resampler
+            .push_mono_into(chunk_48k, &mut resampled_frames)
+            .expect("resample 48 kHz Mic frame to 16 kHz");
+
+        for mic_16k in resampled_frames.drain(..) {
+            let mic_out =
+                aec.process_frame(make_audio_frame(AudioSource::Mic, mic_16k, timestamp_ms));
+            assert!(
+                !aec.is_aec_active(),
+                "quiet System loopback must keep AEC3 idle-bypassed (frame {frame_idx})"
+            );
+            for mut mic_frame in mic_out {
+                noise_filter.process_frame(&mut mic_frame);
+                coordinator
+                    .on_audio_frame(mic_frame)
+                    .expect("process Mic standby frame");
+                processed_mic_frames += 1;
+                assert_eq!(
+                    coordinator.state(),
+                    &ListeningState::Monitoring,
+                    "Auto-listen standby must stay Monitoring throughout quiet and fan phases (frame {frame_idx})"
+                );
+            }
+            timestamp_ms += VAD_FRAME_DURATION_MS;
+        }
+    }
+    let elapsed = started.elapsed();
+
+    println!(
+        "auto_listen_standby_10s_48khz: processed_mic_frames={processed_mic_frames}, elapsed={elapsed:?}"
+    );
+    assert!(
+        processed_mic_frames >= TOTAL_FRAMES - 2,
+        "expected ~{TOTAL_FRAMES} resampled 16 kHz Mic frames, got {processed_mic_frames}"
+    );
+    assert!(
+        elapsed < MAX_STANDBY_ELAPSED,
+        "10 s of simulated 48 kHz Auto-listen standby took {elapsed:?} (budget < {MAX_STANDBY_ELAPSED:?})"
+    );
+
+    let _ = coordinator
+        .on_tick(timestamp_ms + 35_000)
+        .expect("standby silence tick");
+    assert_eq!(coordinator.state(), &ListeningState::Monitoring);
+    assert!(coordinator.current_transcript_path().is_none());
+    assert_eq!(list_txt_files(&output_dir), Vec::<PathBuf>::new());
+    assert_eq!(list_txt_files(&fallback_dir), Vec::<PathBuf>::new());
+
+    let (_vad, backend, _overlay, tray) = coordinator.into_parts();
+    assert_eq!(
+        backend.start_count, 0,
+        "inference worker must never spawn during quiet or stationary fan standby"
+    );
+    assert!(!backend.is_worker_running());
+    assert_eq!(backend.seen_frames, Vec::new());
+    assert_eq!(count_transcript_saved_toasts(&tray), 0);
+    assert!(!contains_raw_audio_files(temp.path()));
+}
+
+#[test]
+fn all_catalog_profiles_enforce_non_spinning_bounded_ort_session_plans() {
+    let providers = [
+        ExecutionProvider::Auto,
+        ExecutionProvider::Cpu,
+        ExecutionProvider::DirectMl,
+        ExecutionProvider::Cuda,
+    ];
+
+    for profile in default_catalog() {
+        for requested in providers {
+            let plan = resolve_execution_provider(profile.id, requested);
+            assert!(
+                plan.disable_spinning,
+                "profile {} ({requested:?}) must disable ORT threadpool spin-waiting",
+                profile.id
+            );
+            assert_eq!(
+                plan.inter_threads,
+                Some(1),
+                "profile {} ({requested:?}) must cap inter_threads to 1",
+                profile.id
+            );
+            let intra = plan.intra_threads.expect("bounded intra_threads required");
+            assert!(
+                (1..=MAX_WORKER_INTRA_THREADS).contains(&intra),
+                "profile {} ({requested:?}) intra_threads={intra} outside 1..={MAX_WORKER_INTRA_THREADS}",
+                profile.id
+            );
+            if profile.id == SILERO_VAD_PROFILE_ID {
+                assert_eq!(plan.intra_threads, Some(1));
+                assert!(plan.sequential_execution);
+            }
+        }
+    }
+
+    for requested in providers {
+        for cuda_result in [Ok(()), Err("CUDA unavailable")] {
+            for directml_available in [false, true] {
+                let whisper =
+                    resolve_whisper_fp32_ep_plan(requested, cuda_result, directml_available);
+                for (stage, plan) in [("encoder", &whisper.encoder), ("decoder", &whisper.decoder)]
+                {
+                    assert!(
+                        plan.disable_spinning,
+                        "whisper {stage} ({requested:?}) must disable ORT spinning"
+                    );
+                    assert_eq!(plan.inter_threads, Some(1));
+                    let intra = plan.intra_threads.expect("bounded intra_threads required");
+                    assert!((1..=MAX_WORKER_INTRA_THREADS).contains(&intra));
+                }
+            }
+        }
+    }
 }
