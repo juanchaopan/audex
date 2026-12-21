@@ -16,7 +16,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use audex_core::catalog::{
-    ExecutionProvider, OVERLAP_SEPARATION_PROFILE_ID, REMOTE_DIARIZATION_PROFILE_ID,
+    ExecutionProvider, ModelProfileSpec, OVERLAP_SEPARATION_PROFILE_ID,
+    REMOTE_DIARIZATION_PROFILE_ID, find_profile,
 };
 use audex_core::config::AppConfig;
 use audex_core::ports::{
@@ -39,6 +40,42 @@ pub const DEFAULT_WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Default timeout waiting for `WorkerResponse::FlushAck` after sending `FlushSession`.
 pub const DEFAULT_WORKER_FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
+
+const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
+const STARTUP_EXTRA_SECS_PER_GIB: u64 = 12;
+const MAX_SCALED_STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
+const FLUSH_EXTRA_SECS_PER_GIB: u64 = 6;
+const MAX_SCALED_FLUSH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Scales the worker `Init` -> `Ready` timeout for multi-GB catalog profiles that undergo full
+/// SHA-256 verification and large ONNX/DirectML session loading on startup.
+///
+/// Short custom timeouts (`base < DEFAULT_WORKER_STARTUP_TIMEOUT`, such as test overrides) are
+/// returned unchanged. Otherwise adds 12 s per whole GiB of pinned profile size, capped at 120 s.
+pub fn effective_worker_startup_timeout(base: Duration, profile_id: &str) -> Duration {
+    if base < DEFAULT_WORKER_STARTUP_TIMEOUT {
+        return base;
+    }
+    let total_size_bytes = find_profile(profile_id).map_or(0, ModelProfileSpec::total_size_bytes);
+    let extra_secs = (total_size_bytes / BYTES_PER_GIB).saturating_mul(STARTUP_EXTRA_SECS_PER_GIB);
+    base.saturating_add(Duration::from_secs(extra_secs))
+        .min(MAX_SCALED_STARTUP_TIMEOUT)
+}
+
+/// Scales the `FlushSession` -> `FlushAck` timeout for multi-GB catalog profiles whose final CPU
+/// decoder flush can take longer than the 10 s default.
+///
+/// Short custom timeouts (`base < DEFAULT_WORKER_FLUSH_TIMEOUT`, such as test overrides) are
+/// returned unchanged. Otherwise adds 6 s per whole GiB of pinned profile size, capped at 60 s.
+pub fn effective_worker_flush_timeout(base: Duration, profile_id: &str) -> Duration {
+    if base < DEFAULT_WORKER_FLUSH_TIMEOUT {
+        return base;
+    }
+    let total_size_bytes = find_profile(profile_id).map_or(0, ModelProfileSpec::total_size_bytes);
+    let extra_secs = (total_size_bytes / BYTES_PER_GIB).saturating_mul(FLUSH_EXTRA_SECS_PER_GIB);
+    base.saturating_add(Duration::from_secs(extra_secs))
+        .min(MAX_SCALED_FLUSH_TIMEOUT)
+}
 
 const RESPONSE_CHANNEL_CAPACITY: usize = 256;
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -652,7 +689,11 @@ impl ChildWorkerBackend {
             )));
         }
 
-        match pending.responses_rx.recv_timeout(self.spec.startup_timeout) {
+        let startup_timeout = effective_worker_startup_timeout(
+            self.spec.startup_timeout,
+            &config.active_model_profile,
+        );
+        match pending.responses_rx.recv_timeout(startup_timeout) {
             Ok(ReaderEvent::Response(WorkerResponse::Ready {
                 profile_id,
                 active_ep,
@@ -730,7 +771,7 @@ impl ChildWorkerBackend {
                 pending.terminate(self.spec.shutdown_timeout, false);
                 Err(PortError::Inference(format!(
                     "inference worker timed out after {} ms waiting for Ready",
-                    self.spec.startup_timeout.as_millis()
+                    startup_timeout.as_millis()
                 )))
             }
         }
@@ -985,7 +1026,10 @@ impl InferenceBackend for ChildWorkerBackend {
             }
         }
 
-        let deadline = Instant::now() + self.spec.flush_timeout;
+        let flush_timeout = self.worker.as_ref().map_or(self.spec.flush_timeout, |w| {
+            effective_worker_flush_timeout(self.spec.flush_timeout, &w.info.profile_id)
+        });
+        let deadline = Instant::now() + flush_timeout;
         let mut flush_err: Option<PortError> = None;
 
         loop {
@@ -997,7 +1041,7 @@ impl InferenceBackend for ChildWorkerBackend {
                 self.drop_active_worker(false);
                 return Err(PortError::Inference(format!(
                     "inference worker timed out after {} ms waiting for FlushAck",
-                    self.spec.flush_timeout.as_millis()
+                    flush_timeout.as_millis()
                 )));
             }
             let remaining = deadline.saturating_duration_since(now);
@@ -1057,7 +1101,7 @@ impl InferenceBackend for ChildWorkerBackend {
                     self.drop_active_worker(false);
                     return Err(PortError::Inference(format!(
                         "inference worker timed out after {} ms waiting for FlushAck",
-                        self.spec.flush_timeout.as_millis()
+                        flush_timeout.as_millis()
                     )));
                 }
                 Ok(ReaderEvent::Error(err)) => {
@@ -1692,6 +1736,83 @@ mod tests {
             started.elapsed() < Duration::from_secs(3),
             "force-kill took too long: {:?}",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn worker_timeouts_scale_for_large_gpu_profiles_without_inflating_small_or_short_timeouts() {
+        use audex_core::catalog::{
+            DEFAULT_ASR_PROFILE_ID, DISTIL_WHISPER_LARGE_V3_5_FP32_PROFILE_ID,
+            PARAKEET_TDT_V3_PROFILE_ID, WHISPER_LARGE_V3_FP32_PROFILE_ID,
+        };
+
+        // Small profiles (< 1 GiB) stay at default 15 s startup / 10 s flush.
+        for small_id in [
+            DEFAULT_ASR_PROFILE_ID,
+            PARAKEET_TDT_V3_PROFILE_ID,
+            "unknown",
+        ] {
+            assert_eq!(
+                effective_worker_startup_timeout(DEFAULT_WORKER_STARTUP_TIMEOUT, small_id),
+                DEFAULT_WORKER_STARTUP_TIMEOUT
+            );
+            assert_eq!(
+                effective_worker_flush_timeout(DEFAULT_WORKER_FLUSH_TIMEOUT, small_id),
+                DEFAULT_WORKER_FLUSH_TIMEOUT
+            );
+        }
+
+        // Short custom test timeouts are never inflated even for multi-GB LargeGpu profiles.
+        let short = Duration::from_secs(2);
+        for large_id in [
+            DISTIL_WHISPER_LARGE_V3_5_FP32_PROFILE_ID,
+            WHISPER_LARGE_V3_FP32_PROFILE_ID,
+        ] {
+            assert_eq!(effective_worker_startup_timeout(short, large_id), short);
+            assert_eq!(effective_worker_flush_timeout(short, large_id), short);
+        }
+
+        // Multi-GB LargeGpu profiles scale cleanly within the 120 s startup / 60 s flush caps.
+        let distil_startup = effective_worker_startup_timeout(
+            DEFAULT_WORKER_STARTUP_TIMEOUT,
+            DISTIL_WHISPER_LARGE_V3_5_FP32_PROFILE_ID,
+        );
+        let distil_flush = effective_worker_flush_timeout(
+            DEFAULT_WORKER_FLUSH_TIMEOUT,
+            DISTIL_WHISPER_LARGE_V3_5_FP32_PROFILE_ID,
+        );
+        assert!(distil_startup > DEFAULT_WORKER_STARTUP_TIMEOUT);
+        assert!(distil_startup <= MAX_SCALED_STARTUP_TIMEOUT);
+        assert!(distil_flush > DEFAULT_WORKER_FLUSH_TIMEOUT);
+        assert!(distil_flush <= MAX_SCALED_FLUSH_TIMEOUT);
+
+        let large_v3_startup = effective_worker_startup_timeout(
+            DEFAULT_WORKER_STARTUP_TIMEOUT,
+            WHISPER_LARGE_V3_FP32_PROFILE_ID,
+        );
+        let large_v3_flush = effective_worker_flush_timeout(
+            DEFAULT_WORKER_FLUSH_TIMEOUT,
+            WHISPER_LARGE_V3_FP32_PROFILE_ID,
+        );
+        assert!(large_v3_startup > distil_startup);
+        assert!(large_v3_startup <= MAX_SCALED_STARTUP_TIMEOUT);
+        assert!(large_v3_flush > distil_flush);
+        assert!(large_v3_flush <= MAX_SCALED_FLUSH_TIMEOUT);
+
+        // Caps hold even when a very large base timeout is supplied.
+        assert_eq!(
+            effective_worker_startup_timeout(
+                Duration::from_secs(110),
+                WHISPER_LARGE_V3_FP32_PROFILE_ID
+            ),
+            MAX_SCALED_STARTUP_TIMEOUT
+        );
+        assert_eq!(
+            effective_worker_flush_timeout(
+                Duration::from_secs(50),
+                WHISPER_LARGE_V3_FP32_PROFILE_ID
+            ),
+            MAX_SCALED_FLUSH_TIMEOUT
         );
     }
 }

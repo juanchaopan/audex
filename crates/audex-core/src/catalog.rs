@@ -22,6 +22,24 @@ pub const SILERO_VAD_PROFILE_ID: &str = "silero-vad-v6.3";
 /// Default active ASR profile ID for new V2 configurations.
 pub const DEFAULT_ASR_PROFILE_ID: &str = "streaming-bilingual-zh-en";
 
+/// Pinned catalog ID for NVIDIA Parakeet-TDT 0.6B v2 (English, INT8).
+pub const PARAKEET_TDT_V2_PROFILE_ID: &str = "parakeet-tdt-0.6b-v2-int8";
+
+/// Pinned catalog ID for NVIDIA Parakeet-TDT 0.6B v3 (Multilingual EU+EN, INT8).
+pub const PARAKEET_TDT_V3_PROFILE_ID: &str = "parakeet-tdt-0.6b-v3-int8";
+
+/// Pinned catalog ID for Whisper Base FP32 GPU (99 languages).
+pub const WHISPER_FP32_PROFILE_ID: &str = "whisper-base-fp32-gpu";
+
+/// Pinned catalog ID for NVIDIA Canary 1B v2 (English + EU, INT8).
+pub const CANARY_1B_V2_PROFILE_ID: &str = "canary-1b-v2-int8";
+
+/// Pinned catalog ID for Distil-Whisper Large v3.5 FP32 GPU (English).
+pub const DISTIL_WHISPER_LARGE_V3_5_FP32_PROFILE_ID: &str = "distil-whisper-large-v3.5-fp32-gpu";
+
+/// Pinned catalog ID for Whisper Large v3 FP32 GPU (100 languages).
+pub const WHISPER_LARGE_V3_FP32_PROFILE_ID: &str = "whisper-large-v3-fp32-gpu";
+
 /// Pinned catalog ID for the optional dual-channel multi-speaker diarization pack.
 /// Retained as `"remote-diarization-pack"` so existing local model caches remain valid.
 pub const REMOTE_DIARIZATION_PROFILE_ID: &str = "remote-diarization-pack";
@@ -849,7 +867,7 @@ const CATALOG: &[ModelProfileSpec] = &[
         files: WHISPER_BASE_INT8_FILES,
     },
     ModelProfileSpec {
-        id: "parakeet-tdt-0.6b-v2-int8",
+        id: PARAKEET_TDT_V2_PROFILE_ID,
         display_name: "NVIDIA Parakeet-TDT 0.6B v2",
         kind: ModelKind::Asr,
         tier: Some(ModelTier::Balanced),
@@ -868,7 +886,7 @@ const CATALOG: &[ModelProfileSpec] = &[
         files: PARAKEET_TDT_V2_FILES,
     },
     ModelProfileSpec {
-        id: "parakeet-tdt-0.6b-v3-int8",
+        id: PARAKEET_TDT_V3_PROFILE_ID,
         display_name: "EU + EN High-Precision",
         kind: ModelKind::Asr,
         tier: Some(ModelTier::Balanced),
@@ -887,7 +905,7 @@ const CATALOG: &[ModelProfileSpec] = &[
         files: PARAKEET_TDT_V3_FILES,
     },
     ModelProfileSpec {
-        id: "whisper-base-fp32-gpu",
+        id: WHISPER_FP32_PROFILE_ID,
         display_name: "Multilingual 99-Lang GPU",
         kind: ModelKind::Asr,
         tier: Some(ModelTier::HighAccuracy),
@@ -904,7 +922,7 @@ const CATALOG: &[ModelProfileSpec] = &[
         files: WHISPER_BASE_FP32_FILES,
     },
     ModelProfileSpec {
-        id: "canary-1b-v2-int8",
+        id: CANARY_1B_V2_PROFILE_ID,
         display_name: "NVIDIA Canary 1B v2",
         kind: ModelKind::Asr,
         tier: Some(ModelTier::HighAccuracy),
@@ -923,7 +941,7 @@ const CATALOG: &[ModelProfileSpec] = &[
         files: CANARY_1B_V2_FILES,
     },
     ModelProfileSpec {
-        id: "distil-whisper-large-v3.5-fp32-gpu",
+        id: DISTIL_WHISPER_LARGE_V3_5_FP32_PROFILE_ID,
         display_name: "Distil-Whisper Large v3.5",
         kind: ModelKind::Asr,
         tier: Some(ModelTier::LargeGpu),
@@ -940,7 +958,7 @@ const CATALOG: &[ModelProfileSpec] = &[
         files: DISTIL_WHISPER_LARGE_V3_5_FP32_FILES,
     },
     ModelProfileSpec {
-        id: "whisper-large-v3-fp32-gpu",
+        id: WHISPER_LARGE_V3_FP32_PROFILE_ID,
         display_name: "Whisper Large v3",
         kind: ModelKind::Asr,
         tier: Some(ModelTier::LargeGpu),
@@ -1021,9 +1039,9 @@ pub fn is_valid_asr_profile(id: &str) -> bool {
 pub const fn default_profile_for_tier(tier: ModelTier) -> &'static str {
     match tier {
         ModelTier::UltraLight => DEFAULT_ASR_PROFILE_ID,
-        ModelTier::Balanced => "parakeet-tdt-0.6b-v3-int8",
-        ModelTier::HighAccuracy => "whisper-base-fp32-gpu",
-        ModelTier::LargeGpu => "distil-whisper-large-v3.5-fp32-gpu",
+        ModelTier::Balanced => PARAKEET_TDT_V3_PROFILE_ID,
+        ModelTier::HighAccuracy => WHISPER_FP32_PROFILE_ID,
+        ModelTier::LargeGpu => DISTIL_WHISPER_LARGE_V3_5_FP32_PROFILE_ID,
     }
 }
 

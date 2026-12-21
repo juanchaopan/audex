@@ -23,7 +23,7 @@ use audex_audio::{
 use audex_core::catalog::{
     ExecutionProvider, InstalledModelManifest, MANIFEST_FILE_NAME, ModelArtifactSpec,
     ModelFileSpec, ModelProfileSpec, REMOTE_DIARIZATION_PROFILE_ID, SILERO_VAD_PROFILE_ID,
-    find_profile, required_profiles_for_mode,
+    WHISPER_FP32_PROFILE_ID, find_profile, required_profiles_for_mode,
 };
 use audex_core::config::{AppConfig, CONFIG_FILE_NAME, ListeningMode, ModelTier};
 use audex_core::migrations::MigrationRunner;
@@ -1724,6 +1724,7 @@ fn explicit_cuda_whisper_fp32_fallback_notice_is_concise_and_deduplicated_across
 
     // 1. Auto mode with missing CUDA and DirectML available must select Hybrid DirectML+CPU silently.
     let auto_plan = resolve_whisper_fp32_ep_plan(
+        WHISPER_FP32_PROFILE_ID,
         ExecutionProvider::Auto,
         Err("CUDA provider requires missing runtime libraries: cudnn64_9.dll"),
         true,
@@ -1737,6 +1738,7 @@ fn explicit_cuda_whisper_fp32_fallback_notice_is_concise_and_deduplicated_across
 
     // 2. Explicit CUDA mode with missing cudnn64_9.dll falls back to Hybrid DirectML+CPU with a notice.
     let cuda_plan = resolve_whisper_fp32_ep_plan(
+        WHISPER_FP32_PROFILE_ID,
         ExecutionProvider::Cuda,
         Err("CUDA provider requires missing runtime libraries: cudnn64_9.dll"),
         true,

@@ -313,12 +313,12 @@ impl SettingsValidation {
     }
 }
 
-/// Formats a catalog disk footprint in binary MiB (`< 1024 MiB` as `MB`, `>= 1024 MiB` as `GB`).
+/// Formats a catalog disk footprint in binary MiB (`< 1023.95 MiB` as `MB`, `>= 1023.95 MiB` as `GB`).
 pub fn format_disk_size_mb(disk_size_mb: f32) -> String {
-    if !disk_size_mb.is_finite() || disk_size_mb < 0.0 {
+    if !disk_size_mb.is_finite() || disk_size_mb <= 0.0 {
         return "0.0 MB".to_owned();
     }
-    if disk_size_mb >= 1024.0 {
+    if disk_size_mb >= 1023.95 {
         format!("{:.2} GB", disk_size_mb / 1024.0)
     } else {
         format!("{disk_size_mb:.1} MB")
@@ -5613,10 +5613,12 @@ mod tests {
     #[test]
     fn format_disk_size_mb_formats_mb_gb_and_invalid_edge_cases() {
         assert_eq!(format_disk_size_mb(0.0), "0.0 MB");
+        assert_eq!(format_disk_size_mb(-0.0_f32), "0.0 MB");
         assert_eq!(format_disk_size_mb(1.2), "1.2 MB");
         assert_eq!(format_disk_size_mb(616.3), "616.3 MB");
         assert_eq!(format_disk_size_mb(1001.6), "1001.6 MB");
         assert_eq!(format_disk_size_mb(1023.9), "1023.9 MB");
+        assert_eq!(format_disk_size_mb(1023.96_f32), "1.00 GB");
         assert_eq!(format_disk_size_mb(1024.0), "1.00 GB");
         assert_eq!(format_disk_size_mb(2889.8), "2.82 GB");
         assert_eq!(format_disk_size_mb(5894.3), "5.76 GB");

@@ -37,7 +37,7 @@ use crate::runtime::{
     PARAKEET_TDT_V2_PROFILE_ID, PARAKEET_TDT_V3_PROFILE_ID, ResolvedEpPlan,
     WHISPER_FP32_PROFILE_ID, WHISPER_LARGE_V3_FP32_PROFILE_ID, build_session,
     build_session_with_fallback_chain, resolve_execution_provider,
-    resolve_whisper_fp32_ep_plan_live_for_profile, session_run_err,
+    resolve_whisper_fp32_ep_plan_live, session_run_err,
 };
 use crate::vad::compute_rms;
 
@@ -1447,13 +1447,10 @@ pub fn resolve_whisper_step0_language(
 /// to `128` for 128-bin Large v3 profiles (`distil-whisper-large-v3.5-fp32-gpu`,
 /// `whisper-large-v3-fp32-gpu`) and `80` otherwise.
 pub fn resolve_whisper_n_mels(profile_id: &str, cfg: Option<&Value>) -> usize {
-    json_i64(cfg, "num_mel_bins")
-        .and_then(|v| usize::try_from(v).ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(match profile_id {
-            DISTIL_WHISPER_LARGE_V3_5_FP32_PROFILE_ID | WHISPER_LARGE_V3_FP32_PROFILE_ID => 128,
-            _ => 80,
-        })
+    json_positive_usize(cfg, "num_mel_bins").unwrap_or(match profile_id {
+        DISTIL_WHISPER_LARGE_V3_5_FP32_PROFILE_ID | WHISPER_LARGE_V3_FP32_PROFILE_ID => 128,
+        _ => 80,
+    })
 }
 
 fn should_suppress_whisper_nospeech(logits: &[f32], nospeech_token_id: Option<i64>) -> bool {
@@ -1609,8 +1606,7 @@ impl Seq2SeqModel {
                 .or_else(|| dec_built.fallback_reason.clone());
             (enc_built, dec_built, fallback_reason)
         } else {
-            let fp32_plan =
-                resolve_whisper_fp32_ep_plan_live_for_profile(profile_id, requested_ep)?;
+            let fp32_plan = resolve_whisper_fp32_ep_plan_live(profile_id, requested_ep)?;
             let enc_built = build_session_with_fallback_chain(
                 &enc_path,
                 &fp32_plan.encoder,
@@ -1905,6 +1901,26 @@ fn run_nemo128_preprocessor(
     Ok(Nemo128Features { dims, data, len })
 }
 
+/// Aligns a companion decoder/joint session plan with the encoder's resolved EP so a GPU->CPU
+/// encoder fallback never leaves the decoder on GPU while `active_ep` reports `Cpu`.
+fn aligned_decoder_plan(
+    profile_id: &str,
+    encoder_active_ep: ExecutionProvider,
+    requested_plan: &ResolvedEpPlan,
+    single_thread: bool,
+) -> ResolvedEpPlan {
+    let base = if encoder_active_ep == ExecutionProvider::Cpu {
+        ResolvedEpPlan::cpu_default(profile_id)
+    } else {
+        requested_plan.clone()
+    };
+    if single_thread {
+        base.with_intra_threads(1)
+    } else {
+        base
+    }
+}
+
 struct ParakeetTdtModel {
     preprocessor: Session,
     encoder: Session,
@@ -1927,9 +1943,9 @@ impl ParakeetTdtModel {
         plan: &ResolvedEpPlan,
     ) -> Result<Self, InferenceError> {
         let cpu_plan = ResolvedEpPlan::cpu_default(profile_id).with_intra_threads(1);
-        let joint_plan = plan.clone().with_intra_threads(1);
         let pre_built = build_session(&model_dir.join("nemo128.onnx"), &cpu_plan)?;
         let enc_built = build_session(&model_dir.join("encoder-model.int8.onnx"), plan)?;
+        let joint_plan = aligned_decoder_plan(profile_id, enc_built.active_ep, plan, true);
         let joint_built = build_session(
             &model_dir.join("decoder_joint-model.int8.onnx"),
             &joint_plan,
@@ -2228,6 +2244,9 @@ pub fn build_canary_english_prompt_tokens(
 /// Resolves the initial `decoder_mems` KV-cache shape `[slots, 1, 0, kv_size]` for Canary 1B v2
 /// from the ONNX `decoder_mems` input outlet shape and `config.json` decoder dimensions.
 ///
+/// `onnx-asr >= 0.14` Canary exports (`istupakov/canary-1b-v2-onnx` rev
+/// `dde2d9c2f15edb274b8751790c1437e361594838`) use packed self-attention KV caching
+/// (`2 * decoder_layers` slots) rather than legacy `NeMo` hidden-state caches.
 /// Axis 0 (`slots`) falls back to `2 * decoder_layers` (default `16`), axis 1 (`batch`) is `1`,
 /// axis 2 (`history`) is `0`, and axis 3 (`kv_size`) falls back to `decoder_hidden_size`
 /// (default `1024`).
@@ -2285,6 +2304,27 @@ enum CanaryMaskTensor {
 }
 
 impl CanaryMaskTensor {
+    fn from_flags(
+        shape: Vec<usize>,
+        flags: impl Iterator<Item = bool>,
+        target_dtype: TensorElementType,
+    ) -> Self {
+        match target_dtype {
+            TensorElementType::Float32 => Self::F32 {
+                shape,
+                data: flags.map(|b| if b { 1.0_f32 } else { 0.0_f32 }).collect(),
+            },
+            TensorElementType::Bool => Self::Bool {
+                shape,
+                data: flags.collect(),
+            },
+            _ => Self::I64 {
+                shape,
+                data: flags.map(i64::from).collect(),
+            },
+        }
+    }
+
     fn extract_for_dtype(
         output: &ort::value::DynValue,
         target_dtype: TensorElementType,
@@ -2298,17 +2338,9 @@ impl CanaryMaskTensor {
         if let Ok((shape, data)) = output.try_extract_tensor::<i64>() {
             let dims = to_dims(shape);
             return Ok(match target_dtype {
-                TensorElementType::Float32 => Self::F32 {
-                    shape: dims,
-                    data: data
-                        .iter()
-                        .map(|&v| if v != 0 { 1.0 } else { 0.0 })
-                        .collect(),
-                },
-                TensorElementType::Bool => Self::Bool {
-                    shape: dims,
-                    data: data.iter().map(|&v| v != 0).collect(),
-                },
+                TensorElementType::Float32 | TensorElementType::Bool => {
+                    Self::from_flags(dims, data.iter().map(|&v| v != 0), target_dtype)
+                }
                 _ => Self::I64 {
                     shape: dims,
                     data: data.to_vec(),
@@ -2317,36 +2349,24 @@ impl CanaryMaskTensor {
         }
         if let Ok((shape, data)) = output.try_extract_tensor::<f32>() {
             let dims = to_dims(shape);
-            return Ok(match target_dtype {
-                TensorElementType::Float32 => Self::F32 {
+            return Ok(if target_dtype == TensorElementType::Float32 {
+                Self::F32 {
                     shape: dims,
                     data: data.to_vec(),
-                },
-                TensorElementType::Bool => Self::Bool {
-                    shape: dims,
-                    data: data.iter().map(|&v| v != 0.0).collect(),
-                },
-                _ => Self::I64 {
-                    shape: dims,
-                    data: data.iter().map(|&v| i64::from(v != 0.0)).collect(),
-                },
+                }
+            } else {
+                Self::from_flags(dims, data.iter().map(|&v| v != 0.0), target_dtype)
             });
         }
         if let Ok((shape, data)) = output.try_extract_tensor::<bool>() {
             let dims = to_dims(shape);
-            return Ok(match target_dtype {
-                TensorElementType::Float32 => Self::F32 {
-                    shape: dims,
-                    data: data.iter().map(|&v| if v { 1.0 } else { 0.0 }).collect(),
-                },
-                TensorElementType::Bool => Self::Bool {
+            return Ok(if target_dtype == TensorElementType::Bool {
+                Self::Bool {
                     shape: dims,
                     data: data.to_vec(),
-                },
-                _ => Self::I64 {
-                    shape: dims,
-                    data: data.iter().map(|&v| i64::from(v)).collect(),
-                },
+                }
+            } else {
+                Self::from_flags(dims, data.iter().copied(), target_dtype)
             });
         }
         Err(InferenceError::SessionRun {
@@ -2358,21 +2378,11 @@ impl CanaryMaskTensor {
     }
 
     fn ones_for_frames(frames: usize, target_dtype: TensorElementType) -> Self {
-        let shape = vec![1, frames];
-        match target_dtype {
-            TensorElementType::Float32 => Self::F32 {
-                shape,
-                data: vec![1.0_f32; frames],
-            },
-            TensorElementType::Bool => Self::Bool {
-                shape,
-                data: vec![true; frames],
-            },
-            _ => Self::I64 {
-                shape,
-                data: vec![1_i64; frames],
-            },
-        }
+        Self::from_flags(
+            vec![1, frames],
+            std::iter::repeat_n(true, frames),
+            target_dtype,
+        )
     }
 
     fn as_input_value(&self) -> Result<SessionInputValue<'_>, InferenceError> {
@@ -2478,22 +2488,17 @@ impl CanaryAedModel {
         let cpu_plan = ResolvedEpPlan::cpu_default(profile_id).with_intra_threads(1);
         let pre_built = build_session(&model_dir.join("nemo128.onnx"), &cpu_plan)?;
         let enc_built = build_session(&model_dir.join("encoder-model.int8.onnx"), plan)?;
-        let dec_built = build_session(&model_dir.join("decoder-model.int8.onnx"), plan)?;
+        let dec_plan = aligned_decoder_plan(profile_id, enc_built.active_ep, plan, false);
+        let dec_built = build_session(&model_dir.join("decoder-model.int8.onnx"), &dec_plan)?;
 
         let vocab_path = model_dir.join("vocab.txt");
         let tokenizer = TextTokenizer::from_tokens_txt(&vocab_path)?;
         let cfg = read_json_optional(&model_dir.join("config.json"));
-        let max_sequence_length = json_i64(cfg.as_ref(), "max_sequence_length")
-            .and_then(|v| usize::try_from(v).ok())
-            .filter(|&n| n > 0)
+        let max_sequence_length = json_positive_usize(cfg.as_ref(), "max_sequence_length")
             .unwrap_or(CANARY_DEFAULT_MAX_SEQ_LEN);
-        let decoder_layers = json_i64(cfg.as_ref(), "decoder_layers")
-            .and_then(|v| usize::try_from(v).ok())
-            .filter(|&n| n > 0)
+        let decoder_layers = json_positive_usize(cfg.as_ref(), "decoder_layers")
             .unwrap_or(CANARY_DEFAULT_DECODER_LAYERS);
-        let decoder_hidden_size = json_i64(cfg.as_ref(), "decoder_hidden_size")
-            .and_then(|v| usize::try_from(v).ok())
-            .filter(|&n| n > 0)
+        let decoder_hidden_size = json_positive_usize(cfg.as_ref(), "decoder_hidden_size")
             .unwrap_or(CANARY_DEFAULT_DECODER_HIDDEN_SIZE);
 
         let (prompt_tokens, eos_token_id) = build_canary_english_prompt_tokens(&tokenizer)
@@ -2648,32 +2653,16 @@ impl CanaryAedModel {
             } else {
                 &prev_token
             };
-            let dec_inputs: Vec<(Cow<'_, str>, SessionInputValue<'_>)> = vec![
-                (
-                    Cow::Borrowed(self.dec_input_ids_name.as_str()),
-                    TensorRef::from_array_view(([1_usize, step_tokens.len()], step_tokens))
-                        .map_err(session_run_err("canary_dec_input_ids"))?
-                        .into(),
-                ),
-                (
-                    Cow::Borrowed(self.dec_enc_emb_name.as_str()),
-                    TensorRef::from_array_view((emb_dims.as_slice(), emb_vec.as_slice()))
-                        .map_err(session_run_err("canary_dec_enc_emb"))?
-                        .into(),
-                ),
-                (
-                    Cow::Borrowed(self.dec_enc_mask_name.as_str()),
-                    enc_mask.as_input_value()?,
-                ),
-                (
-                    Cow::Borrowed(self.dec_mems_name.as_str()),
-                    mems.as_input_value()?,
-                ),
-            ];
-
             let outputs = self
                 .decoder
-                .run(dec_inputs)
+                .run(ort::inputs![
+                    self.dec_input_ids_name.as_str() => TensorRef::from_array_view(([1_usize, step_tokens.len()], step_tokens))
+                        .map_err(session_run_err("canary_dec_input_ids"))?,
+                    self.dec_enc_emb_name.as_str() => TensorRef::from_array_view((emb_dims.as_slice(), emb_vec.as_slice()))
+                        .map_err(session_run_err("canary_dec_enc_emb"))?,
+                    self.dec_enc_mask_name.as_str() => enc_mask.as_input_value()?,
+                    self.dec_mems_name.as_str() => mems.as_input_value()?,
+                ])
                 .map_err(session_run_err("canary_decoder"))?;
 
             let (logits_shape, logits) = outputs[self.dec_logits_out_idx]
@@ -3168,38 +3157,18 @@ impl ProfileAsrEngine {
             "moonshine-base-en" => {
                 AsrModel::Moonshine(Box::new(Seq2SeqModel::load_moonshine(model_dir, &plan)?))
             }
-            "whisper-base-int8" => AsrModel::Whisper(Box::new(Seq2SeqModel::load_whisper(
-                profile_id,
-                model_dir,
-                true,
-                None,
-                &plan,
-                requested_ep,
-            )?)),
-            WHISPER_FP32_PROFILE_ID => AsrModel::Whisper(Box::new(Seq2SeqModel::load_whisper(
-                profile_id,
-                model_dir,
-                false,
-                None,
-                &plan,
-                requested_ep,
-            )?)),
-            DISTIL_WHISPER_LARGE_V3_5_FP32_PROFILE_ID => {
+            "whisper-base-int8"
+            | WHISPER_FP32_PROFILE_ID
+            | DISTIL_WHISPER_LARGE_V3_5_FP32_PROFILE_ID
+            | WHISPER_LARGE_V3_FP32_PROFILE_ID => {
+                let int8 = profile_id == "whisper-base-int8";
+                let forced_lang =
+                    (profile_id == DISTIL_WHISPER_LARGE_V3_5_FP32_PROFILE_ID).then_some("<|en|>");
                 AsrModel::Whisper(Box::new(Seq2SeqModel::load_whisper(
                     profile_id,
                     model_dir,
-                    false,
-                    Some("<|en|>"),
-                    &plan,
-                    requested_ep,
-                )?))
-            }
-            WHISPER_LARGE_V3_FP32_PROFILE_ID => {
-                AsrModel::Whisper(Box::new(Seq2SeqModel::load_whisper(
-                    profile_id,
-                    model_dir,
-                    false,
-                    None,
+                    int8,
+                    forced_lang,
                     &plan,
                     requested_ep,
                 )?))
@@ -3544,6 +3513,12 @@ fn read_json_optional(path: &Path) -> Option<Value> {
 
 fn json_i64(root: Option<&Value>, key: &str) -> Option<i64> {
     root?.get(key)?.as_i64()
+}
+
+fn json_positive_usize(root: Option<&Value>, key: &str) -> Option<usize> {
+    json_i64(root, key)
+        .and_then(|v| usize::try_from(v).ok())
+        .filter(|&n| n > 0)
 }
 
 #[cfg(test)]
@@ -5601,5 +5576,49 @@ mod tests {
             Some(convtasnet_dml)
         );
         assert_eq!(combine_engine_fallback_reason(None, None), None);
+    }
+
+    #[test]
+    fn aligned_decoder_plan_forces_cpu_when_encoder_fell_back_to_cpu() {
+        for requested_ep in [ExecutionProvider::Cuda, ExecutionProvider::DirectMl] {
+            let canary_req = resolve_execution_provider(CANARY_1B_V2_PROFILE_ID, requested_ep);
+            let canary_on_cpu = aligned_decoder_plan(
+                CANARY_1B_V2_PROFILE_ID,
+                ExecutionProvider::Cpu,
+                &canary_req,
+                false,
+            );
+            assert_eq!(canary_on_cpu.primary_ep, ExecutionProvider::Cpu);
+            assert!(!canary_on_cpu.fallback_to_cpu);
+            assert!(!canary_on_cpu.disable_mem_pattern);
+            assert!(!canary_on_cpu.sequential_execution);
+
+            let canary_preserved =
+                aligned_decoder_plan(CANARY_1B_V2_PROFILE_ID, requested_ep, &canary_req, false);
+            assert_eq!(canary_preserved, canary_req);
+
+            let parakeet_req = resolve_execution_provider(PARAKEET_TDT_V2_PROFILE_ID, requested_ep);
+            let parakeet_on_cpu = aligned_decoder_plan(
+                PARAKEET_TDT_V2_PROFILE_ID,
+                ExecutionProvider::Cpu,
+                &parakeet_req,
+                true,
+            );
+            assert_eq!(parakeet_on_cpu.primary_ep, ExecutionProvider::Cpu);
+            assert!(!parakeet_on_cpu.fallback_to_cpu);
+            assert!(!parakeet_on_cpu.disable_mem_pattern);
+            assert!(!parakeet_on_cpu.sequential_execution);
+            assert_eq!(parakeet_on_cpu.intra_threads, Some(1));
+
+            let parakeet_preserved = aligned_decoder_plan(
+                PARAKEET_TDT_V2_PROFILE_ID,
+                requested_ep,
+                &parakeet_req,
+                true,
+            );
+            assert_eq!(parakeet_preserved.primary_ep, requested_ep);
+            assert!(parakeet_preserved.fallback_to_cpu);
+            assert_eq!(parakeet_preserved.intra_threads, Some(1));
+        }
     }
 }

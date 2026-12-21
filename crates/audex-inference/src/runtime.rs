@@ -25,6 +25,10 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+pub use audex_core::catalog::{
+    CANARY_1B_V2_PROFILE_ID, DISTIL_WHISPER_LARGE_V3_5_FP32_PROFILE_ID, PARAKEET_TDT_V2_PROFILE_ID,
+    PARAKEET_TDT_V3_PROFILE_ID, WHISPER_FP32_PROFILE_ID, WHISPER_LARGE_V3_FP32_PROFILE_ID,
+};
 use audex_core::catalog::{
     DEFAULT_ASR_PROFILE_ID, ExecutionProvider, OVERLAP_SEPARATION_PROFILE_ID,
     REMOTE_DIARIZATION_PROFILE_ID, SILERO_VAD_PROFILE_ID,
@@ -49,24 +53,6 @@ pub const MAX_WORKER_INTRA_THREADS: usize = 4;
 
 /// Maximum host CPU intra-op threads assigned to GPU (`DirectML` / `CUDA`) sessions.
 pub const MAX_GPU_HOST_INTRA_THREADS: usize = 2;
-
-/// Pinned catalog ID for NVIDIA Parakeet-TDT 0.6B v2 (English, INT8).
-pub const PARAKEET_TDT_V2_PROFILE_ID: &str = "parakeet-tdt-0.6b-v2-int8";
-
-/// Pinned catalog ID for NVIDIA Parakeet-TDT 0.6B v3 (Multilingual EU+EN, INT8).
-pub const PARAKEET_TDT_V3_PROFILE_ID: &str = "parakeet-tdt-0.6b-v3-int8";
-
-/// Pinned catalog ID for NVIDIA Canary 1B v2 (English + EU, INT8).
-pub const CANARY_1B_V2_PROFILE_ID: &str = "canary-1b-v2-int8";
-
-/// Pinned catalog ID for Whisper Base FP32 GPU (99 languages).
-pub const WHISPER_FP32_PROFILE_ID: &str = "whisper-base-fp32-gpu";
-
-/// Pinned catalog ID for Distil-Whisper Large v3.5 FP32 GPU (English).
-pub const DISTIL_WHISPER_LARGE_V3_5_FP32_PROFILE_ID: &str = "distil-whisper-large-v3.5-fp32-gpu";
-
-/// Pinned catalog ID for Whisper Large v3 FP32 GPU (100 languages).
-pub const WHISPER_LARGE_V3_FP32_PROFILE_ID: &str = "whisper-large-v3-fp32-gpu";
 
 const ORT_DLL_NAME: &str = "onnxruntime.dll";
 const DIRECTML_DLL_NAME: &str = "DirectML.dll";
@@ -358,7 +344,7 @@ pub fn resolve_execution_provider(
 /// matrix.
 ///
 /// Invariant: `decoder.primary_ep` is never [`ExecutionProvider::DirectMl`].
-pub fn resolve_whisper_fp32_ep_plan_for_profile(
+pub fn resolve_whisper_fp32_ep_plan(
     profile_id: &str,
     requested: ExecutionProvider,
     cuda_preflight: Result<(), &str>,
@@ -390,21 +376,6 @@ pub fn resolve_whisper_fp32_ep_plan_for_profile(
     }
 }
 
-/// Pure, deterministic execution provider router for `whisper-base-fp32-gpu` implementing the
-/// Spike #21 / `.docs/design/rules.md` Section 4 matrix.
-pub fn resolve_whisper_fp32_ep_plan(
-    requested: ExecutionProvider,
-    cuda_preflight: Result<(), &str>,
-    directml_available: bool,
-) -> WhisperFp32EpPlan {
-    resolve_whisper_fp32_ep_plan_for_profile(
-        WHISPER_FP32_PROFILE_ID,
-        requested,
-        cuda_preflight,
-        directml_available,
-    )
-}
-
 /// Returns whether the `DirectML` execution provider is available in the initialized ONNX Runtime.
 pub(crate) fn is_directml_available() -> Result<bool, InferenceError> {
     let _rt = ensure_ort_runtime(&[])?;
@@ -413,14 +384,14 @@ pub(crate) fn is_directml_available() -> Result<bool, InferenceError> {
 
 /// Resolves the live [`WhisperFp32EpPlan`] for `profile_id` using the cached 5-step CUDA
 /// pre-flight check and `DirectML::is_available()`.
-pub fn resolve_whisper_fp32_ep_plan_live_for_profile(
+pub fn resolve_whisper_fp32_ep_plan_live(
     profile_id: &str,
     requested: ExecutionProvider,
 ) -> Result<WhisperFp32EpPlan, InferenceError> {
     let rt = ensure_ort_runtime(&[])?;
     let cuda_preflight = cuda_preflight_for_runtime(rt);
     let directml_available = DirectML::is_available().unwrap_or(false);
-    Ok(resolve_whisper_fp32_ep_plan_for_profile(
+    Ok(resolve_whisper_fp32_ep_plan(
         profile_id,
         requested,
         cuda_preflight
@@ -429,14 +400,6 @@ pub fn resolve_whisper_fp32_ep_plan_live_for_profile(
             .map_err(String::as_str),
         directml_available,
     ))
-}
-
-/// Resolves the live [`WhisperFp32EpPlan`] for `whisper-base-fp32-gpu` using the cached 5-step
-/// CUDA pre-flight check and `DirectML::is_available()`.
-pub fn resolve_whisper_fp32_ep_plan_live(
-    requested: ExecutionProvider,
-) -> Result<WhisperFp32EpPlan, InferenceError> {
-    resolve_whisper_fp32_ep_plan_live_for_profile(WHISPER_FP32_PROFILE_ID, requested)
 }
 
 struct InitializedOrtRuntime {
@@ -1325,28 +1288,6 @@ mod tests {
     }
 
     #[test]
-    fn parakeet_tdt_uses_cpu_on_auto_and_honors_explicit_gpu_overrides() {
-        let auto = resolve_execution_provider("parakeet-tdt-0.6b-v3-int8", ExecutionProvider::Auto);
-        assert_eq!(auto.primary_ep, ExecutionProvider::Cpu);
-        assert!(!auto.fallback_to_cpu);
-
-        let cpu = resolve_execution_provider("parakeet-tdt-0.6b-v3-int8", ExecutionProvider::Cpu);
-        assert_eq!(cpu.primary_ep, ExecutionProvider::Cpu);
-        assert!(!cpu.fallback_to_cpu);
-
-        let cuda = resolve_execution_provider("parakeet-tdt-0.6b-v3-int8", ExecutionProvider::Cuda);
-        assert_eq!(cuda.primary_ep, ExecutionProvider::Cuda);
-        assert!(cuda.fallback_to_cpu);
-
-        let dml =
-            resolve_execution_provider("parakeet-tdt-0.6b-v3-int8", ExecutionProvider::DirectMl);
-        assert_eq!(dml.primary_ep, ExecutionProvider::DirectMl);
-        assert!(dml.fallback_to_cpu);
-        assert!(dml.disable_mem_pattern);
-        assert!(dml.sequential_execution);
-    }
-
-    #[test]
     fn convtasnet_routes_to_directml_or_opt_in_cuda_with_cpu_fallback() {
         let auto = resolve_execution_provider("overlap-convtasnet", ExecutionProvider::Auto);
         assert_eq!(auto.primary_ep, ExecutionProvider::DirectMl);
@@ -1363,29 +1304,6 @@ mod tests {
         assert!(cuda.fallback_to_cpu);
 
         let cpu = resolve_execution_provider("overlap-convtasnet", ExecutionProvider::Cpu);
-        assert_eq!(cpu.primary_ep, ExecutionProvider::Cpu);
-        assert!(!cpu.fallback_to_cpu);
-    }
-
-    #[test]
-    fn whisper_fp32_routes_encoder_to_directml_on_auto_and_directml_settings() {
-        let auto = resolve_execution_provider("whisper-base-fp32-gpu", ExecutionProvider::Auto);
-        assert_eq!(auto.primary_ep, ExecutionProvider::DirectMl);
-        assert!(auto.fallback_to_cpu);
-        assert!(auto.disable_mem_pattern);
-        assert!(auto.sequential_execution);
-
-        let dml = resolve_execution_provider("whisper-base-fp32-gpu", ExecutionProvider::DirectMl);
-        assert_eq!(dml.primary_ep, ExecutionProvider::DirectMl);
-        assert!(dml.fallback_to_cpu);
-        assert!(dml.disable_mem_pattern);
-        assert!(dml.sequential_execution);
-
-        let cuda = resolve_execution_provider("whisper-base-fp32-gpu", ExecutionProvider::Cuda);
-        assert_eq!(cuda.primary_ep, ExecutionProvider::Cuda);
-        assert!(cuda.fallback_to_cpu);
-
-        let cpu = resolve_execution_provider("whisper-base-fp32-gpu", ExecutionProvider::Cpu);
         assert_eq!(cpu.primary_ep, ExecutionProvider::Cpu);
         assert!(!cpu.fallback_to_cpu);
     }
@@ -1727,89 +1645,6 @@ mod tests {
     }
 
     #[test]
-    fn whisper_fp32_ep_plan_matrix_covers_all_settings_and_invariants() {
-        let cuda_err = "CUDA provider requires missing runtime libraries: cudnn64_9.dll";
-
-        for requested in ALL_EPS {
-            for cuda_ok in [false, true] {
-                for directml_avail in [false, true] {
-                    let cuda_res = if cuda_ok { Ok(()) } else { Err(cuda_err) };
-                    let plan = resolve_whisper_fp32_ep_plan(requested, cuda_res, directml_avail);
-
-                    // Core invariant from Spike #21: NEVER route merged KV-cache decoder to DML.
-                    assert_ne!(
-                        plan.decoder.primary_ep,
-                        ExecutionProvider::DirectMl,
-                        "decoder must NEVER route to DirectML ({requested:?}, cuda_ok={cuda_ok}, dml={directml_avail})"
-                    );
-                    assert_ne!(plan.encoder.primary_ep, ExecutionProvider::Auto);
-                    assert_ne!(plan.decoder.primary_ep, ExecutionProvider::Auto);
-
-                    match (requested, cuda_ok, directml_avail) {
-                        (ExecutionProvider::Auto | ExecutionProvider::Cuda, true, _) => {
-                            assert_eq!(plan.encoder.primary_ep, ExecutionProvider::Cuda);
-                            assert_eq!(plan.decoder.primary_ep, ExecutionProvider::Cuda);
-                            assert_eq!(
-                                plan.encoder_secondary_ep,
-                                directml_avail.then_some(ExecutionProvider::DirectMl)
-                            );
-                            assert!(plan.preflight_notice.is_none());
-                        }
-                        (ExecutionProvider::Auto, false, true) => {
-                            assert_eq!(plan.encoder.primary_ep, ExecutionProvider::DirectMl);
-                            assert!(plan.encoder.disable_mem_pattern);
-                            assert!(plan.encoder.sequential_execution);
-                            assert_eq!(plan.decoder.primary_ep, ExecutionProvider::Cpu);
-                            // Silent best-provider selection on DirectML-only installs.
-                            assert!(plan.preflight_notice.is_none());
-                        }
-                        (ExecutionProvider::Auto, false, false)
-                        | (ExecutionProvider::Cpu, _, _) => {
-                            assert_eq!(plan.encoder.primary_ep, ExecutionProvider::Cpu);
-                            assert_eq!(plan.decoder.primary_ep, ExecutionProvider::Cpu);
-                            assert!(plan.preflight_notice.is_none());
-                        }
-                        (ExecutionProvider::DirectMl, _, _) => {
-                            assert_eq!(plan.encoder.primary_ep, ExecutionProvider::DirectMl);
-                            assert!(plan.encoder.fallback_to_cpu);
-                            assert!(plan.encoder.disable_mem_pattern);
-                            assert!(plan.encoder.sequential_execution);
-                            assert_eq!(plan.decoder.primary_ep, ExecutionProvider::Cpu);
-                            assert!(plan.preflight_notice.is_none());
-                        }
-                        (ExecutionProvider::Cuda, false, true) => {
-                            assert_eq!(plan.encoder.primary_ep, ExecutionProvider::DirectMl);
-                            assert_eq!(plan.decoder.primary_ep, ExecutionProvider::Cpu);
-                            let notice = plan
-                                .preflight_notice
-                                .as_deref()
-                                .expect("explicit CUDA failure must emit preflight notice");
-                            assert!(notice.len() <= 160, "notice too long: {notice}");
-                            assert!(notice.contains("cudnn64_9.dll"));
-                            assert!(notice.contains("DirectML Encoder + CPU Decoder"));
-                            assert!(!notice.contains("provider_bridge_ort"));
-                            assert!(!notice.contains(r"\_work\"));
-                        }
-                        (ExecutionProvider::Cuda, false, false) => {
-                            assert_eq!(plan.encoder.primary_ep, ExecutionProvider::Cpu);
-                            assert_eq!(plan.decoder.primary_ep, ExecutionProvider::Cpu);
-                            let notice = plan
-                                .preflight_notice
-                                .as_deref()
-                                .expect("explicit CUDA failure must emit preflight notice");
-                            assert!(notice.len() <= 160, "notice too long: {notice}");
-                            assert!(notice.contains("cudnn64_9.dll"));
-                            assert!(notice.contains("CPU"));
-                            assert!(!notice.contains("provider_bridge_ort"));
-                            assert!(!notice.contains(r"\_work\"));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
     fn sanitize_ort_error_summary_strips_raw_cpp_paths_and_frames() {
         let raw_bridge = r#"E:\_work\1\s\onnxruntime\core\session\provider_bridge_ort.cc:1548 onnxruntime::ProviderLibrary::Get [ONNXRuntimeError] : 1 : FAIL : LoadLibrary failed with error 126 "" when trying to load "onnxruntime_providers_cuda.dll""#;
         let sanitized = sanitize_ort_error_summary(raw_bridge);
@@ -1918,7 +1753,7 @@ mod tests {
             for ep in ALL_EPS {
                 for cuda_preflight in [Ok(()), Err("missing")] {
                     for directml_available in [true, false] {
-                        let fp32 = resolve_whisper_fp32_ep_plan_for_profile(
+                        let fp32 = resolve_whisper_fp32_ep_plan(
                             profile_id,
                             ep,
                             cuda_preflight,
@@ -2033,7 +1868,7 @@ mod tests {
     }
 
     #[rstest]
-    fn whisper_fp32_ep_plan_for_profile_enforces_routing_matrix_and_decoder_invariant(
+    fn whisper_fp32_ep_plan_enforces_routing_matrix_and_decoder_invariant(
         #[values(
             WHISPER_FP32_PROFILE_ID,
             DISTIL_WHISPER_LARGE_V3_5_FP32_PROFILE_ID,
@@ -2052,12 +1887,7 @@ mod tests {
     ) {
         let raw_cuda_err = r"E:\_work\1\s\onnxruntime\core\session\provider_bridge_ort.cc:1548 onnxruntime::ProviderLibrary::Get [ONNXRuntimeError] : 1 : FAIL : CUDA provider requires missing runtime libraries: cudnn64_9.dll";
         let cuda_res = if cuda_ok { Ok(()) } else { Err(raw_cuda_err) };
-        let plan = resolve_whisper_fp32_ep_plan_for_profile(
-            profile_id,
-            requested,
-            cuda_res,
-            directml_avail,
-        );
+        let plan = resolve_whisper_fp32_ep_plan(profile_id, requested, cuda_res, directml_avail);
 
         assert_eq!(plan.encoder.profile_id, profile_id);
         assert_eq!(plan.decoder.profile_id, profile_id);
