@@ -29,6 +29,23 @@ const SILERO_STATE_SHAPE: [usize; 3] = [2, 1, 128];
 const SILERO_STATE_LEN: usize = 2 * 128;
 const SILERO_SR_ARR: [i64; 1] = [SILERO_SAMPLE_RATE_HZ];
 
+/// Maximum absolute sample amplitude treated as pure digital silence (`< -120 dBFS`, e.g.,
+/// muted mic or zero-padded loopback silence).
+const SILERO_DIGITAL_SILENCE_MAX_ABS: f32 = 1e-6;
+
+/// Number of consecutive pure-digital-silence frames (`8 * 32 ms = 256 ms`) run through ONNX
+/// so the recurrent LSTM settles before bypassing redundant digital-silence runs.
+const SILERO_DIGITAL_SILENCE_SETTLE_FRAMES: usize = 8;
+
+/// Maximum prior speech probability allowed before enabling the digital-silence fast-path.
+const SILERO_DIGITAL_SILENCE_PROB_CEILING: f32 = 0.01;
+
+fn is_pure_digital_silence(samples: &[f32]) -> bool {
+    samples
+        .iter()
+        .all(|&s| !s.is_finite() || s.abs() <= SILERO_DIGITAL_SILENCE_MAX_ABS)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SrInputKind {
     None,
@@ -43,6 +60,7 @@ struct SileroChannelState {
     state: [f32; SILERO_STATE_LEN],
     pending: Vec<f32>,
     last_prob: f32,
+    consecutive_digital_silence_frames: usize,
 }
 
 impl SileroChannelState {
@@ -53,6 +71,7 @@ impl SileroChannelState {
             state: [0.0_f32; SILERO_STATE_LEN],
             pending: Vec::with_capacity(SILERO_FRAME_SAMPLES * 2),
             last_prob: 0.0,
+            consecutive_digital_silence_frames: 0,
         }
     }
 
@@ -62,6 +81,27 @@ impl SileroChannelState {
         self.state.fill(0.0);
         self.pending.clear();
         self.last_prob = 0.0;
+        self.consecutive_digital_silence_frames = 0;
+    }
+
+    /// Fast-paths pure digital silence once the LSTM has already settled on `>= 8` consecutive
+    /// digital-silence frames with `last_prob < 0.01`, skipping redundant ONNX LSTM execution.
+    ///
+    /// Returns `None` during the settle window, whenever `last_prob >= 0.01`, or on the very first
+    /// non-silent frame (zero wakeup latency, no state mutation before inference commits).
+    fn try_bypass_digital_silence(&mut self, frame_512: &[f32]) -> Option<f32> {
+        if is_pure_digital_silence(frame_512)
+            && self.consecutive_digital_silence_frames >= SILERO_DIGITAL_SILENCE_SETTLE_FRAMES
+            && self.last_prob < SILERO_DIGITAL_SILENCE_PROB_CEILING
+        {
+            self.context.fill(0.0);
+            self.last_prob = 0.0;
+            self.consecutive_digital_silence_frames =
+                self.consecutive_digital_silence_frames.saturating_add(1);
+            Some(0.0)
+        } else {
+            None
+        }
     }
 
     /// Prepares the 576-sample `[context | sanitized_frame]` input buffer without mutating
@@ -117,6 +157,12 @@ impl SileroChannelState {
             .copy_from_slice(&self.input_buf[SILERO_INPUT_SAMPLES - SILERO_CONTEXT_SAMPLES..]);
         self.state.copy_from_slice(next_state);
         self.last_prob = prob;
+        if is_pure_digital_silence(&self.input_buf[SILERO_CONTEXT_SAMPLES..]) {
+            self.consecutive_digital_silence_frames =
+                self.consecutive_digital_silence_frames.saturating_add(1);
+        } else {
+            self.consecutive_digital_silence_frames = 0;
+        }
         Ok(prob)
     }
 }
@@ -211,6 +257,10 @@ fn run_silero_frame(
     channel: &mut SileroChannelState,
     frame_512: &[f32],
 ) -> Result<f32, InferenceError> {
+    if let Some(prob) = channel.try_bypass_digital_silence(frame_512) {
+        return Ok(prob);
+    }
+
     channel.stage_input_frame(frame_512);
 
     let input_tensor =
@@ -619,6 +669,74 @@ mod tests {
 
         vad.unload_silero();
         vad.reset();
+    }
+
+    #[test]
+    fn silero_channel_state_bypasses_only_after_settled_digital_silence_and_wakes_immediately() {
+        let mut ch = SileroChannelState::new();
+        let zero_frame = [0.0_f32; SILERO_FRAME_SAMPLES];
+        let valid_state = [0.0_f32; SILERO_STATE_LEN];
+
+        // First 8 digital-silence frames must NOT bypass (settle window).
+        for step in 0..SILERO_DIGITAL_SILENCE_SETTLE_FRAMES {
+            assert_eq!(
+                ch.try_bypass_digital_silence(&zero_frame),
+                None,
+                "frame {step} must run ONNX during settle window"
+            );
+            ch.stage_input_frame(&zero_frame);
+            // A failed commit must NOT advance consecutive_digital_silence_frames.
+            assert!(ch.validate_and_commit(&[f32::NAN], &valid_state).is_err());
+            assert_eq!(ch.consecutive_digital_silence_frames, step);
+
+            ch.validate_and_commit(&[0.002], &valid_state)
+                .expect("settle frame commits");
+            assert_eq!(ch.consecutive_digital_silence_frames, step + 1);
+        }
+
+        // Even after 8 digital-silence frames, last_prob >= 0.01 must NOT bypass.
+        ch.last_prob = SILERO_DIGITAL_SILENCE_PROB_CEILING;
+        assert_eq!(ch.try_bypass_digital_silence(&zero_frame), None);
+
+        // Once settled with last_prob < 0.01, the 9th digital-silence frame bypasses immediately.
+        ch.last_prob = 0.002;
+        assert_eq!(ch.try_bypass_digital_silence(&zero_frame), Some(0.0));
+        assert!(ch.context.iter().all(|&v| v == 0.0));
+        assert!((ch.last_prob - 0.0).abs() < f32::EPSILON);
+
+        // Non-finite samples sanitize to 0.0 (consistent with stage_input_frame) and stay bypassed.
+        let mut non_finite_silence = zero_frame;
+        non_finite_silence[0] = f32::NAN;
+        non_finite_silence[100] = f32::INFINITY;
+        non_finite_silence[511] = f32::NEG_INFINITY;
+        assert_eq!(
+            ch.try_bypass_digital_silence(&non_finite_silence),
+            Some(0.0)
+        );
+
+        // A single sample above 1e-6 immediately wakes up (zero latency) without mutating counter
+        // until validate_and_commit succeeds.
+        let mut wake_frame = zero_frame;
+        wake_frame[255] = 2e-6;
+        let count_before_wake = ch.consecutive_digital_silence_frames;
+        assert_eq!(ch.try_bypass_digital_silence(&wake_frame), None);
+        assert_eq!(ch.consecutive_digital_silence_frames, count_before_wake);
+
+        ch.stage_input_frame(&wake_frame);
+        // Failed commit on wake frame preserves prior counter.
+        assert!(ch.validate_and_commit(&[0.5], &[0.0_f32; 8]).is_err());
+        assert_eq!(ch.consecutive_digital_silence_frames, count_before_wake);
+
+        // Successful commit on wake frame resets the counter to 0.
+        ch.validate_and_commit(&[0.5], &valid_state)
+            .expect("wake frame commits");
+        assert_eq!(ch.consecutive_digital_silence_frames, 0);
+        assert_eq!(ch.try_bypass_digital_silence(&zero_frame), None);
+
+        // reset() also clears the counter.
+        ch.consecutive_digital_silence_frames = 12;
+        ch.reset();
+        assert_eq!(ch.consecutive_digital_silence_frames, 0);
     }
 
     #[test]
