@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-21
+
+### Fixed
+
+- fix(inference): eliminate Auto-listen standby and ONNX worker CPU spikes (#30)
+- fix(pipeline): prevent non-speech triggers and repetitive hallucinations (#29)
+
 ## [0.5.0] - 2026-12-16
 
 ### Added
