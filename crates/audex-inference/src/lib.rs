@@ -51,10 +51,13 @@ pub use ipc::{
     ParentMessage, WorkerInitConfig, WorkerRequest, WorkerResponse, write_audio_samples,
 };
 pub use runtime::{
-    ENV_AUDEX_ORT_DYLIB_PATH, ENV_ORT_DYLIB_PATH, InferenceError, ResolvedEpPlan,
-    SessionBuildResult, WhisperFp32EpPlan, build_session, build_session_with_fallback_chain,
-    cuda_preflight_status, ensure_ort_initialized, resolve_execution_provider,
-    resolve_whisper_fp32_ep_plan, resolve_whisper_fp32_ep_plan_live, sanitize_ort_error_summary,
+    CANARY_1B_V2_PROFILE_ID, DISTIL_WHISPER_LARGE_V3_5_FP32_PROFILE_ID, ENV_AUDEX_ORT_DYLIB_PATH,
+    ENV_ORT_DYLIB_PATH, InferenceError, PARAKEET_TDT_V2_PROFILE_ID, PARAKEET_TDT_V3_PROFILE_ID,
+    ResolvedEpPlan, SessionBuildResult, WHISPER_FP32_PROFILE_ID, WHISPER_LARGE_V3_FP32_PROFILE_ID,
+    WhisperFp32EpPlan, build_session, build_session_with_fallback_chain, cuda_preflight_status,
+    ensure_ort_initialized, resolve_execution_provider, resolve_whisper_fp32_ep_plan,
+    resolve_whisper_fp32_ep_plan_for_profile, resolve_whisper_fp32_ep_plan_live,
+    resolve_whisper_fp32_ep_plan_live_for_profile, sanitize_ort_error_summary,
 };
 pub use vad::{EnergyVad, RuntimeVad, SILERO_CONTEXT_SAMPLES, SILERO_FRAME_SAMPLES, SileroVad};
 pub use worker_client::{ActiveWorkerInfo, ChildWorkerBackend, WorkerLaunchSpec};
