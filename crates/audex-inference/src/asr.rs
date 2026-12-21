@@ -1,4 +1,4 @@
-//! Multi-profile ONNX Runtime ASR engine supporting pinned catalog profiles:
+//! Multi-profile ONNX Runtime ASR engine supporting all 11 pinned catalog profiles:
 //! - Streaming Zipformer transducers (`streaming-bilingual-zh-en`, `streaming-en`)
 //! - `SenseVoice` CTC (`sense-voice-cjk-en`)
 //! - Moonshine Base seq2seq (`moonshine-base-en`)
@@ -6,6 +6,7 @@
 //! - Distil-Whisper Large v3.5 FP32 (`distil-whisper-large-v3.5-fp32-gpu`)
 //! - Whisper Large v3 FP32 (`whisper-large-v3-fp32-gpu`)
 //! - Parakeet-TDT 0.6B v2 & v3 (`parakeet-tdt-0.6b-v2-int8`, `parakeet-tdt-0.6b-v3-int8`)
+//! - NVIDIA Canary 1B v2 `FastConformer` + Transformer AED (`canary-1b-v2-int8`)
 //!
 //! Maintains strictly independent per-source (`Mic` vs `System`) streaming/chunked state
 //! and routes both `Mic` and `System` utterances through [`SpeakerDiarizer`] when enabled.
@@ -32,10 +33,11 @@ use crate::features::{
 };
 use crate::ipc::{IpcAudioChunk, WorkerResponse};
 use crate::runtime::{
-    DISTIL_WHISPER_LARGE_V3_5_FP32_PROFILE_ID, InferenceError, PARAKEET_TDT_V2_PROFILE_ID,
-    PARAKEET_TDT_V3_PROFILE_ID, ResolvedEpPlan, WHISPER_FP32_PROFILE_ID,
-    WHISPER_LARGE_V3_FP32_PROFILE_ID, build_session, build_session_with_fallback_chain,
-    resolve_execution_provider, resolve_whisper_fp32_ep_plan_live_for_profile, session_run_err,
+    CANARY_1B_V2_PROFILE_ID, DISTIL_WHISPER_LARGE_V3_5_FP32_PROFILE_ID, InferenceError,
+    PARAKEET_TDT_V2_PROFILE_ID, PARAKEET_TDT_V3_PROFILE_ID, ResolvedEpPlan,
+    WHISPER_FP32_PROFILE_ID, WHISPER_LARGE_V3_FP32_PROFILE_ID, build_session,
+    build_session_with_fallback_chain, resolve_execution_provider,
+    resolve_whisper_fp32_ep_plan_live_for_profile, session_run_err,
 };
 use crate::vad::compute_rms;
 
@@ -1857,6 +1859,52 @@ fn find_parakeet_state_output_index(
     fallback_idx.min(output_names.len().saturating_sub(1))
 }
 
+struct Nemo128Features {
+    dims: Vec<usize>,
+    data: Vec<f32>,
+    len: [i64; 1],
+}
+
+fn run_nemo128_preprocessor(
+    preprocessor: &mut Session,
+    pre_in0: &str,
+    pre_in1: &str,
+    audio_16k: &[f32],
+) -> Result<Nemo128Features, InferenceError> {
+    let sanitized: Vec<f32> = audio_16k
+        .iter()
+        .map(|&s| if s.is_finite() { s } else { 0.0 })
+        .collect();
+    let wav_len = [i64::try_from(sanitized.len()).unwrap_or(0)];
+    let pre_out = preprocessor
+        .run(ort::inputs![
+            pre_in0 => TensorRef::from_array_view(([1_usize, sanitized.len()], &sanitized[..]))
+                .map_err(session_run_err("nemo128_wav"))?,
+            pre_in1 => TensorRef::from_array_view(([1_usize], &wav_len[..]))
+                .map_err(session_run_err("nemo128_wav_len"))?,
+        ])
+        .map_err(session_run_err("nemo128_preprocessor"))?;
+
+    let (feat_shape, feat_data) = pre_out[0]
+        .try_extract_tensor::<f32>()
+        .map_err(session_run_err("nemo128_features"))?;
+    let dims: Vec<usize> = feat_shape
+        .iter()
+        .map(|&d| usize::try_from(d).unwrap_or(1))
+        .collect();
+    let data = feat_data.to_vec();
+    let len = [pre_out
+        .iter()
+        .nth(1)
+        .and_then(|(_, val)| {
+            val.try_extract_tensor::<i64>()
+                .ok()
+                .and_then(|(_, s)| s.first().copied())
+        })
+        .unwrap_or_else(|| i64::try_from(*dims.last().unwrap_or(&0)).unwrap_or(0))];
+    Ok(Nemo128Features { dims, data, len })
+}
+
 struct ParakeetTdtModel {
     preprocessor: Session,
     encoder: Session,
@@ -1979,42 +2027,19 @@ impl ParakeetTdtModel {
             return Ok(String::new());
         }
 
-        let sanitized: Vec<f32> = audio_16k
-            .iter()
-            .map(|&s| if s.is_finite() { s } else { 0.0 })
-            .collect();
-        let wav_len = [i64::try_from(sanitized.len()).unwrap_or(0)];
-        let pre_out = self
-            .preprocessor
-            .run(ort::inputs![
-                self.pre_in0.as_str() => TensorRef::from_array_view(([1_usize, sanitized.len()], &sanitized[..]))
-                    .map_err(session_run_err("parakeet_wav"))?,
-                self.pre_in1.as_str() => TensorRef::from_array_view(([1_usize], &wav_len[..]))
-                    .map_err(session_run_err("parakeet_wav_len"))?,
-            ])
-            .map_err(session_run_err("parakeet_preprocessor"))?;
-
-        let (feat_shape, feat_data) = pre_out[0]
-            .try_extract_tensor::<f32>()
-            .map_err(session_run_err("parakeet_features"))?;
-        let feat_dims: Vec<usize> = feat_shape
-            .iter()
-            .map(|&d| usize::try_from(d).unwrap_or(1))
-            .collect();
-        let feat_vec = feat_data.to_vec();
-        let feat_len = [pre_out[1]
-            .try_extract_tensor::<i64>()
-            .ok()
-            .and_then(|(_, s)| s.first().copied())
-            .unwrap_or_else(|| i64::try_from(*feat_dims.last().unwrap_or(&0)).unwrap_or(0))];
-        drop(pre_out);
+        let features = run_nemo128_preprocessor(
+            &mut self.preprocessor,
+            &self.pre_in0,
+            &self.pre_in1,
+            audio_16k,
+        )?;
 
         let enc_out = self
             .encoder
             .run(ort::inputs![
-                self.enc_in0.as_str() => TensorRef::from_array_view((feat_dims.as_slice(), &feat_vec[..]))
+                self.enc_in0.as_str() => TensorRef::from_array_view((features.dims.as_slice(), &features.data[..]))
                     .map_err(session_run_err("parakeet_enc_in"))?,
-                self.enc_in1.as_str() => TensorRef::from_array_view(([1_usize], &feat_len[..]))
+                self.enc_in1.as_str() => TensorRef::from_array_view(([1_usize], &features.len[..]))
                     .map_err(session_run_err("parakeet_enc_len"))?,
             ])
             .map_err(session_run_err("parakeet_encoder"))?;
@@ -2152,12 +2177,560 @@ impl ParakeetTdtModel {
     }
 }
 
+const CANARY_ENGLISH_PROMPT_PIECES: [&str; 9] = [
+    "<|startofcontext|>",
+    "<|startoftranscript|>",
+    "<|emo:undefined|>",
+    "<|en|>",
+    "<|en|>",
+    "<|pnc|>",
+    "<|noitn|>",
+    "<|notimestamp|>",
+    "<|nodiarize|>",
+];
+
+const CANARY_EOS_TOKEN: &str = "<|endoftext|>";
+const CANARY_DEFAULT_MAX_SEQ_LEN: usize = 1024;
+const CANARY_DEFAULT_DECODER_LAYERS: usize = 8;
+const CANARY_DEFAULT_DECODER_HIDDEN_SIZE: usize = 1024;
+const CANARY_MAX_DECODE_CAP: usize = 256;
+
+/// Builds the English ASR prompt token sequence (with punctuation & capitalization) and EOS token
+/// ID for NVIDIA Canary 1B v2 (`NemoConformerAED`).
+///
+/// Prepends the `SentencePiece` space token (`▁`, fallback `" "`) when present in `vocab.txt`,
+/// followed by `<|startofcontext|>`, `<|startoftranscript|>`, `<|emo:undefined|>`, `<|en|>`,
+/// `<|en|>`, `<|pnc|>`, `<|noitn|>`, `<|notimestamp|>`, and `<|nodiarize|>`.
+pub fn build_canary_english_prompt_tokens(
+    tokenizer: &TextTokenizer,
+) -> Result<(Vec<i64>, i64), String> {
+    let mut prompt = Vec::with_capacity(CANARY_ENGLISH_PROMPT_PIECES.len() + 1);
+    if let Some(space_id) = tokenizer
+        .token_id("\u{2581}")
+        .or_else(|| tokenizer.token_id(" "))
+    {
+        prompt.push(space_id);
+    }
+    for piece in CANARY_ENGLISH_PROMPT_PIECES {
+        let Some(id) = tokenizer.token_id(piece) else {
+            return Err(format!("missing required Canary prompt token '{piece}'"));
+        };
+        prompt.push(id);
+    }
+    let Some(eos_id) = tokenizer.token_id(CANARY_EOS_TOKEN) else {
+        return Err(format!(
+            "missing required Canary EOS token '{CANARY_EOS_TOKEN}'"
+        ));
+    };
+    Ok((prompt, eos_id))
+}
+
+/// Resolves the initial `decoder_mems` KV-cache shape `[slots, 1, 0, kv_size]` for Canary 1B v2
+/// from the ONNX `decoder_mems` input outlet shape and `config.json` decoder dimensions.
+///
+/// Axis 0 (`slots`) falls back to `2 * decoder_layers` (default `16`), axis 1 (`batch`) is `1`,
+/// axis 2 (`history`) is `0`, and axis 3 (`kv_size`) falls back to `decoder_hidden_size`
+/// (default `1024`).
+pub fn resolve_canary_mems_shape(
+    outlet_shape: &[i64],
+    decoder_layers: usize,
+    decoder_hidden_size: usize,
+) -> Vec<usize> {
+    let fallback_slots = if decoder_layers > 0 {
+        decoder_layers.saturating_mul(2)
+    } else {
+        CANARY_DEFAULT_DECODER_LAYERS * 2
+    };
+    let fallback_kv_size = if decoder_hidden_size > 0 {
+        decoder_hidden_size
+    } else {
+        CANARY_DEFAULT_DECODER_HIDDEN_SIZE
+    };
+    let slots = outlet_shape
+        .first()
+        .copied()
+        .and_then(|d| usize::try_from(d).ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(fallback_slots);
+    let kv_size = outlet_shape
+        .get(3)
+        .copied()
+        .and_then(|d| usize::try_from(d).ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(fallback_kv_size);
+    vec![slots, 1, 0, kv_size]
+}
+
+/// Filters Canary control tokens (`tokenizer.is_special_id(id)` or pieces starting with `"<|"`)
+/// from generated decoder token IDs while preserving normal `SentencePiece` tokens.
+pub fn filter_canary_output_tokens(tokenizer: &TextTokenizer, tokens: &[i64]) -> Vec<i64> {
+    tokens
+        .iter()
+        .copied()
+        .filter(|&id| {
+            if tokenizer.is_special_id(id) {
+                return false;
+            }
+            !tokenizer
+                .token_piece(id)
+                .is_some_and(|piece| piece.trim_start().starts_with("<|"))
+        })
+        .collect()
+}
+
+enum CanaryMaskTensor {
+    I64 { shape: Vec<usize>, data: Vec<i64> },
+    F32 { shape: Vec<usize>, data: Vec<f32> },
+    Bool { shape: Vec<usize>, data: Vec<bool> },
+}
+
+impl CanaryMaskTensor {
+    fn extract_for_dtype(
+        output: &ort::value::DynValue,
+        target_dtype: TensorElementType,
+    ) -> Result<Self, InferenceError> {
+        let to_dims = |shape: &[i64]| -> Vec<usize> {
+            shape
+                .iter()
+                .map(|&d| usize::try_from(d).unwrap_or(0))
+                .collect()
+        };
+        if let Ok((shape, data)) = output.try_extract_tensor::<i64>() {
+            let dims = to_dims(shape);
+            return Ok(match target_dtype {
+                TensorElementType::Float32 => Self::F32 {
+                    shape: dims,
+                    data: data
+                        .iter()
+                        .map(|&v| if v != 0 { 1.0 } else { 0.0 })
+                        .collect(),
+                },
+                TensorElementType::Bool => Self::Bool {
+                    shape: dims,
+                    data: data.iter().map(|&v| v != 0).collect(),
+                },
+                _ => Self::I64 {
+                    shape: dims,
+                    data: data.to_vec(),
+                },
+            });
+        }
+        if let Ok((shape, data)) = output.try_extract_tensor::<f32>() {
+            let dims = to_dims(shape);
+            return Ok(match target_dtype {
+                TensorElementType::Float32 => Self::F32 {
+                    shape: dims,
+                    data: data.to_vec(),
+                },
+                TensorElementType::Bool => Self::Bool {
+                    shape: dims,
+                    data: data.iter().map(|&v| v != 0.0).collect(),
+                },
+                _ => Self::I64 {
+                    shape: dims,
+                    data: data.iter().map(|&v| i64::from(v != 0.0)).collect(),
+                },
+            });
+        }
+        if let Ok((shape, data)) = output.try_extract_tensor::<bool>() {
+            let dims = to_dims(shape);
+            return Ok(match target_dtype {
+                TensorElementType::Float32 => Self::F32 {
+                    shape: dims,
+                    data: data.iter().map(|&v| if v { 1.0 } else { 0.0 }).collect(),
+                },
+                TensorElementType::Bool => Self::Bool {
+                    shape: dims,
+                    data: data.to_vec(),
+                },
+                _ => Self::I64 {
+                    shape: dims,
+                    data: data.iter().map(|&v| i64::from(v)).collect(),
+                },
+            });
+        }
+        Err(InferenceError::SessionRun {
+            stage: "canary_enc_mask",
+            reason:
+                "unsupported Canary encoder_mask tensor element type (expected i64, f32, or bool)"
+                    .to_owned(),
+        })
+    }
+
+    fn ones_for_frames(frames: usize, target_dtype: TensorElementType) -> Self {
+        let shape = vec![1, frames];
+        match target_dtype {
+            TensorElementType::Float32 => Self::F32 {
+                shape,
+                data: vec![1.0_f32; frames],
+            },
+            TensorElementType::Bool => Self::Bool {
+                shape,
+                data: vec![true; frames],
+            },
+            _ => Self::I64 {
+                shape,
+                data: vec![1_i64; frames],
+            },
+        }
+    }
+
+    fn as_input_value(&self) -> Result<SessionInputValue<'_>, InferenceError> {
+        match self {
+            Self::I64 { shape, data } => {
+                TensorRef::from_array_view((shape.as_slice(), data.as_slice()))
+                    .map(Into::into)
+                    .map_err(session_run_err("canary_dec_enc_mask"))
+            }
+            Self::F32 { shape, data } => {
+                TensorRef::from_array_view((shape.as_slice(), data.as_slice()))
+                    .map(Into::into)
+                    .map_err(session_run_err("canary_dec_enc_mask"))
+            }
+            Self::Bool { shape, data } => {
+                TensorRef::from_array_view((shape.as_slice(), data.as_slice()))
+                    .map(Into::into)
+                    .map_err(session_run_err("canary_dec_enc_mask"))
+            }
+        }
+    }
+}
+
+fn resolve_outlet_name(
+    outlets: &[Outlet],
+    exact: &str,
+    substring: &str,
+    fallback_idx: usize,
+    default_name: &str,
+) -> String {
+    outlets
+        .iter()
+        .find(|o| o.name() == exact)
+        .or_else(|| outlets.iter().find(|o| o.name().contains(substring)))
+        .or_else(|| outlets.get(fallback_idx))
+        .map_or(default_name, Outlet::name)
+        .to_owned()
+}
+
+fn resolve_outlet_index(
+    outlets: &[Outlet],
+    exact: &str,
+    substrings: &[&str],
+    fallback_idx: usize,
+) -> usize {
+    outlets
+        .iter()
+        .position(|o| o.name() == exact)
+        .or_else(|| {
+            substrings
+                .iter()
+                .find_map(|sub| outlets.iter().position(|o| o.name().contains(sub)))
+        })
+        .unwrap_or_else(|| fallback_idx.min(outlets.len().saturating_sub(1)))
+}
+
+struct CanaryAedModel {
+    preprocessor: Session,
+    encoder: Session,
+    decoder: Session,
+    tokenizer: TextTokenizer,
+    prompt_tokens: Vec<i64>,
+    eos_token_id: i64,
+    max_decode_tokens: usize,
+    mems_initial: TensorState,
+    pre_in0: String,
+    pre_in1: String,
+    enc_in0: String,
+    enc_in1: String,
+    enc_emb_out_idx: usize,
+    enc_mask_out_idx: usize,
+    dec_input_ids_name: String,
+    dec_enc_emb_name: String,
+    dec_enc_mask_name: String,
+    dec_mems_name: String,
+    dec_logits_out_idx: usize,
+    dec_mems_out_idx: usize,
+    dec_mask_dtype: TensorElementType,
+    active_ep: ExecutionProvider,
+    fallback_reason: Option<String>,
+}
+
+impl CanaryAedModel {
+    fn load(
+        profile_id: &str,
+        model_dir: &Path,
+        plan: &ResolvedEpPlan,
+    ) -> Result<Self, InferenceError> {
+        const REQUIRED_FILES: [&str; 5] = [
+            "nemo128.onnx",
+            "encoder-model.int8.onnx",
+            "decoder-model.int8.onnx",
+            "vocab.txt",
+            "config.json",
+        ];
+        for file in REQUIRED_FILES {
+            let path = model_dir.join(file);
+            if !path.is_file() {
+                return Err(InferenceError::ModelFileMissing { path });
+            }
+        }
+
+        let cpu_plan = ResolvedEpPlan::cpu_default(profile_id).with_intra_threads(1);
+        let pre_built = build_session(&model_dir.join("nemo128.onnx"), &cpu_plan)?;
+        let enc_built = build_session(&model_dir.join("encoder-model.int8.onnx"), plan)?;
+        let dec_built = build_session(&model_dir.join("decoder-model.int8.onnx"), plan)?;
+
+        let vocab_path = model_dir.join("vocab.txt");
+        let tokenizer = TextTokenizer::from_tokens_txt(&vocab_path)?;
+        let cfg = read_json_optional(&model_dir.join("config.json"));
+        let max_sequence_length = json_i64(cfg.as_ref(), "max_sequence_length")
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(CANARY_DEFAULT_MAX_SEQ_LEN);
+        let decoder_layers = json_i64(cfg.as_ref(), "decoder_layers")
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(CANARY_DEFAULT_DECODER_LAYERS);
+        let decoder_hidden_size = json_i64(cfg.as_ref(), "decoder_hidden_size")
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(CANARY_DEFAULT_DECODER_HIDDEN_SIZE);
+
+        let (prompt_tokens, eos_token_id) = build_canary_english_prompt_tokens(&tokenizer)
+            .map_err(|reason| InferenceError::Tokenizer {
+                path: vocab_path,
+                reason,
+            })?;
+        let max_decode_tokens = max_sequence_length
+            .saturating_sub(prompt_tokens.len())
+            .clamp(1, CANARY_MAX_DECODE_CAP);
+
+        let pre_inputs = pre_built.session.inputs();
+        let pre_in0 = resolve_outlet_name(pre_inputs, "waveforms", "wave", 0, "waveforms");
+        let pre_in1 = resolve_outlet_name(pre_inputs, "waveforms_lens", "len", 1, "waveforms_lens");
+
+        let enc_inputs = enc_built.session.inputs();
+        let enc_in0 = resolve_outlet_name(enc_inputs, "audio_signal", "audio", 0, "audio_signal");
+        let enc_in1 = resolve_outlet_name(enc_inputs, "length", "len", 1, "length");
+        let enc_outputs = enc_built.session.outputs();
+        let enc_emb_out_idx = resolve_outlet_index(enc_outputs, "encoder_embeddings", &["emb"], 0);
+        let enc_mask_out_idx = resolve_outlet_index(enc_outputs, "encoder_mask", &["mask"], 1);
+
+        let dec_inputs = dec_built.session.inputs();
+        let dec_input_ids_name =
+            resolve_outlet_name(dec_inputs, "input_ids", "input_id", 0, "input_ids");
+        let dec_enc_emb_name = resolve_outlet_name(
+            dec_inputs,
+            "encoder_embeddings",
+            "emb",
+            1,
+            "encoder_embeddings",
+        );
+        let dec_enc_mask_name =
+            resolve_outlet_name(dec_inputs, "encoder_mask", "mask", 2, "encoder_mask");
+        let dec_mems_name =
+            resolve_outlet_name(dec_inputs, "decoder_mems", "mem", 3, "decoder_mems");
+
+        let dec_mask_dtype = dec_inputs
+            .iter()
+            .find(|o| o.name() == dec_enc_mask_name)
+            .and_then(|o| match o.dtype() {
+                ValueType::Tensor { ty, .. } => Some(*ty),
+                _ => None,
+            })
+            .unwrap_or(TensorElementType::Int64);
+
+        let mems_outlet_shape: Vec<i64> = dec_inputs
+            .iter()
+            .find(|o| o.name() == dec_mems_name)
+            .and_then(|o| match o.dtype() {
+                ValueType::Tensor { shape, .. } => Some(shape.iter().copied().collect()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let mems_shape =
+            resolve_canary_mems_shape(&mems_outlet_shape, decoder_layers, decoder_hidden_size);
+        let mems_initial = TensorState::F32 {
+            shape: mems_shape,
+            data: Vec::new(),
+        };
+
+        let dec_outputs = dec_built.session.outputs();
+        let dec_logits_out_idx = resolve_outlet_index(dec_outputs, "logits", &["logit"], 0);
+        let dec_mems_out_idx =
+            resolve_outlet_index(dec_outputs, "decoder_hidden_states", &["hidden", "mem"], 1);
+
+        let active_ep = enc_built.active_ep;
+        let fallback_reason = enc_built.fallback_reason.or(dec_built.fallback_reason);
+
+        Ok(Self {
+            preprocessor: pre_built.session,
+            encoder: enc_built.session,
+            decoder: dec_built.session,
+            tokenizer,
+            prompt_tokens,
+            eos_token_id,
+            max_decode_tokens,
+            mems_initial,
+            pre_in0,
+            pre_in1,
+            enc_in0,
+            enc_in1,
+            enc_emb_out_idx,
+            enc_mask_out_idx,
+            dec_input_ids_name,
+            dec_enc_emb_name,
+            dec_enc_mask_name,
+            dec_mems_name,
+            dec_logits_out_idx,
+            dec_mems_out_idx,
+            dec_mask_dtype,
+            active_ep,
+            fallback_reason,
+        })
+    }
+
+    fn transcribe(&mut self, audio_16k: &[f32]) -> Result<String, InferenceError> {
+        if audio_16k.is_empty() {
+            return Ok(String::new());
+        }
+
+        let features = run_nemo128_preprocessor(
+            &mut self.preprocessor,
+            &self.pre_in0,
+            &self.pre_in1,
+            audio_16k,
+        )?;
+        if features.data.is_empty() || features.len[0] <= 0 {
+            return Ok(String::new());
+        }
+
+        let enc_out = self
+            .encoder
+            .run(ort::inputs![
+                self.enc_in0.as_str() => TensorRef::from_array_view((features.dims.as_slice(), &features.data[..]))
+                    .map_err(session_run_err("canary_enc_in"))?,
+                self.enc_in1.as_str() => TensorRef::from_array_view(([1_usize], &features.len[..]))
+                    .map_err(session_run_err("canary_enc_len"))?,
+            ])
+            .map_err(session_run_err("canary_encoder"))?;
+
+        let (emb_shape, emb_data) = enc_out[self.enc_emb_out_idx]
+            .try_extract_tensor::<f32>()
+            .map_err(session_run_err("canary_enc_emb"))?;
+        let emb_dims: Vec<usize> = emb_shape
+            .iter()
+            .map(|&d| usize::try_from(d).unwrap_or(0))
+            .collect();
+        let emb_vec = emb_data.to_vec();
+        if emb_vec.is_empty() || emb_dims.contains(&0) {
+            return Ok(String::new());
+        }
+
+        let enc_mask = if self.enc_mask_out_idx != self.enc_emb_out_idx
+            && let Some((_, mask_val)) = enc_out.iter().nth(self.enc_mask_out_idx)
+        {
+            CanaryMaskTensor::extract_for_dtype(&mask_val, self.dec_mask_dtype)?
+        } else {
+            let enc_frames = emb_dims.get(1).copied().unwrap_or(1).max(1);
+            CanaryMaskTensor::ones_for_frames(enc_frames, self.dec_mask_dtype)
+        };
+        drop(enc_out);
+
+        let mut mems = self.mems_initial.clone();
+        let mut generated = Vec::new();
+        let mut non_special = Vec::new();
+        let mut prev_token = [0_i64; 1];
+
+        for step in 0..self.max_decode_tokens {
+            let step_tokens: &[i64] = if step == 0 {
+                &self.prompt_tokens
+            } else {
+                &prev_token
+            };
+            let dec_inputs: Vec<(Cow<'_, str>, SessionInputValue<'_>)> = vec![
+                (
+                    Cow::Borrowed(self.dec_input_ids_name.as_str()),
+                    TensorRef::from_array_view(([1_usize, step_tokens.len()], step_tokens))
+                        .map_err(session_run_err("canary_dec_input_ids"))?
+                        .into(),
+                ),
+                (
+                    Cow::Borrowed(self.dec_enc_emb_name.as_str()),
+                    TensorRef::from_array_view((emb_dims.as_slice(), emb_vec.as_slice()))
+                        .map_err(session_run_err("canary_dec_enc_emb"))?
+                        .into(),
+                ),
+                (
+                    Cow::Borrowed(self.dec_enc_mask_name.as_str()),
+                    enc_mask.as_input_value()?,
+                ),
+                (
+                    Cow::Borrowed(self.dec_mems_name.as_str()),
+                    mems.as_input_value()?,
+                ),
+            ];
+
+            let outputs = self
+                .decoder
+                .run(dec_inputs)
+                .map_err(session_run_err("canary_decoder"))?;
+
+            let (logits_shape, logits) = outputs[self.dec_logits_out_idx]
+                .try_extract_tensor::<f32>()
+                .map_err(session_run_err("canary_dec_logits"))?;
+            let vocab = usize::try_from(*logits_shape.last().unwrap_or(&0)).unwrap_or(0);
+            if vocab == 0 || logits.len() < vocab {
+                break;
+            }
+            let next_tok = argmax_finite_token(&logits[logits.len() - vocab..]);
+            if self.dec_mems_out_idx != self.dec_logits_out_idx
+                && let Some((_, mems_val)) = outputs.iter().nth(self.dec_mems_out_idx)
+            {
+                mems.update_from_output(&mems_val)?;
+            }
+            drop(outputs);
+
+            let Some(tok) = next_tok else {
+                break;
+            };
+            if tok == self.eos_token_id {
+                break;
+            }
+            if record_token_and_check_loop(
+                &mut generated,
+                &mut non_special,
+                &self.tokenizer,
+                tok,
+                "Canary",
+            ) {
+                return Ok(String::new());
+            }
+            prev_token[0] = tok;
+        }
+
+        if generated.is_empty() {
+            return Ok(String::new());
+        }
+        let filtered = filter_canary_output_tokens(&self.tokenizer, &generated);
+        if filtered.is_empty() {
+            return Ok(String::new());
+        }
+        let text = self.tokenizer.decode_ids(&filtered);
+        if is_non_speech_or_degenerate_repetition(&text) {
+            return Ok(String::new());
+        }
+        Ok(text)
+    }
+}
+
 enum AsrModel {
     Zipformer(Box<ZipformerModel>),
     SenseVoice(Box<SenseVoiceModel>),
     Moonshine(Box<Seq2SeqModel>),
     Whisper(Box<Seq2SeqModel>),
     Parakeet(Box<ParakeetTdtModel>),
+    Canary(Box<CanaryAedModel>),
     #[cfg(test)]
     TestStub {
         streaming: bool,
@@ -2177,6 +2750,7 @@ impl AsrModel {
             Self::SenseVoice(m) => m.active_ep,
             Self::Moonshine(m) | Self::Whisper(m) => m.active_ep,
             Self::Parakeet(m) => m.active_ep,
+            Self::Canary(m) => m.active_ep,
             #[cfg(test)]
             Self::TestStub { .. } => ExecutionProvider::Cpu,
         }
@@ -2188,6 +2762,7 @@ impl AsrModel {
             Self::SenseVoice(m) => m.fallback_reason.as_deref(),
             Self::Moonshine(m) | Self::Whisper(m) => m.fallback_reason.as_deref(),
             Self::Parakeet(m) => m.fallback_reason.as_deref(),
+            Self::Canary(m) => m.fallback_reason.as_deref(),
             #[cfg(test)]
             Self::TestStub { .. } => None,
         }
@@ -2279,6 +2854,7 @@ impl AsrModel {
             Self::SenseVoice(m) => m.transcribe(audio_16k),
             Self::Moonshine(m) | Self::Whisper(m) => m.transcribe(audio_16k),
             Self::Parakeet(m) => m.transcribe(audio_16k),
+            Self::Canary(m) => m.transcribe(audio_16k),
             #[cfg(test)]
             Self::TestStub {
                 empty_chunked,
@@ -2631,6 +3207,9 @@ impl ProfileAsrEngine {
             PARAKEET_TDT_V2_PROFILE_ID | PARAKEET_TDT_V3_PROFILE_ID => AsrModel::Parakeet(
                 Box::new(ParakeetTdtModel::load(profile_id, model_dir, &plan)?),
             ),
+            CANARY_1B_V2_PROFILE_ID => AsrModel::Canary(Box::new(CanaryAedModel::load(
+                profile_id, model_dir, &plan,
+            )?)),
             _ => {
                 return Err(InferenceError::UnknownProfile {
                     profile_id: profile_id.to_owned(),
@@ -3476,10 +4055,12 @@ mod tests {
             "whisper-base-int8",
             PARAKEET_TDT_V2_PROFILE_ID,
             PARAKEET_TDT_V3_PROFILE_ID,
+            CANARY_1B_V2_PROFILE_ID,
             WHISPER_FP32_PROFILE_ID,
             DISTIL_WHISPER_LARGE_V3_5_FP32_PROFILE_ID,
             WHISPER_LARGE_V3_FP32_PROFILE_ID,
         ];
+        assert_eq!(profiles.len(), 11);
         for profile_id in profiles {
             let err = ProfileAsrEngine::load(
                 profile_id,
@@ -3492,6 +4073,199 @@ mod tests {
             assert!(
                 matches!(err, InferenceError::ModelFileMissing { .. }),
                 "profile {profile_id} returned unexpected error: {err}"
+            );
+        }
+    }
+
+    fn canary_sample_vocab(include_sp_space: bool) -> String {
+        let mut vocab = String::from(
+            "\
+<unk> 0
+<|endoftext|> 3
+<|startoftranscript|> 4
+<|pnc|> 5
+<|nopnc|> 6
+<|itn|> 7
+<|noitn|> 8
+<|timestamp|> 9
+<|notimestamp|> 10
+<|diarize|> 11
+<|nodiarize|> 12
+<|startofcontext|> 13
+<|emo:undefined|> 16
+<|en|> 64
+<|de|> 65
+▁Hello 200
+, 201
+▁world 202
+. 203
+",
+        );
+        if include_sp_space {
+            vocab.push_str("\u{2581} 16053\n");
+        }
+        vocab
+    }
+
+    #[test]
+    fn build_canary_english_prompt_tokens_handles_space_prefix_and_missing_required_tokens() {
+        // With SentencePiece ▁ prefix (16053, matching istupakov/canary-1b-v2-onnx/vocab.txt).
+        let tok_with_space =
+            TextTokenizer::from_tokens_str(&canary_sample_vocab(true)).expect("parse canary vocab");
+        let (prompt, eos) =
+            build_canary_english_prompt_tokens(&tok_with_space).expect("canary prompt with space");
+        assert_eq!(prompt, vec![16_053, 13, 4, 16, 64, 64, 5, 8, 10, 12]);
+        assert_eq!(eos, 3);
+
+        // Without space prefix: 9 required prompt tokens in exact order.
+        let tok_no_space = TextTokenizer::from_tokens_str(&canary_sample_vocab(false))
+            .expect("parse canary vocab without space");
+        let (prompt_no_space, eos_no_space) =
+            build_canary_english_prompt_tokens(&tok_no_space).expect("canary prompt without space");
+        assert_eq!(prompt_no_space, vec![13, 4, 16, 64, 64, 5, 8, 10, 12]);
+        assert_eq!(eos_no_space, 3);
+
+        // Missing required prompt token (<|en|>) fails cleanly naming the token.
+        let missing_en = canary_sample_vocab(true).replace("<|en|> 64\n", "");
+        let tok_missing_en =
+            TextTokenizer::from_tokens_str(&missing_en).expect("parse vocab missing <|en|>");
+        let err_en = build_canary_english_prompt_tokens(&tok_missing_en)
+            .expect_err("missing <|en|> must error");
+        assert!(
+            err_en.contains("<|en|>"),
+            "error must name missing <|en|> token: {err_en}"
+        );
+
+        // Missing EOS token (<|endoftext|>) fails cleanly naming the token.
+        let missing_eos = canary_sample_vocab(true).replace("<|endoftext|> 3\n", "");
+        let tok_missing_eos =
+            TextTokenizer::from_tokens_str(&missing_eos).expect("parse vocab missing EOS");
+        let err_eos = build_canary_english_prompt_tokens(&tok_missing_eos)
+            .expect_err("missing <|endoftext|> must error");
+        assert!(
+            err_eos.contains("<|endoftext|>"),
+            "error must name missing <|endoftext|> token: {err_eos}"
+        );
+    }
+
+    #[test]
+    fn resolve_canary_mems_shape_handles_dynamic_and_explicit_dimensions() {
+        // Static slots/kv_size with dynamic batch & history axes.
+        assert_eq!(
+            resolve_canary_mems_shape(&[16, -1, -1, 1024], 8, 1024),
+            vec![16, 1, 0, 1024]
+        );
+        // Fully dynamic shape falls back to 2 * decoder_layers and decoder_hidden_size.
+        assert_eq!(
+            resolve_canary_mems_shape(&[-1, -1, -1, -1], 8, 1024),
+            vec![16, 1, 0, 1024]
+        );
+        assert_eq!(
+            resolve_canary_mems_shape(&[-1, -1, -1, -1], 6, 768),
+            vec![12, 1, 0, 768]
+        );
+        // Zero/missing config dims fall back to Canary defaults (16, 1024).
+        assert_eq!(
+            resolve_canary_mems_shape(&[-1, -1, -1, -1], 0, 0),
+            vec![16, 1, 0, 1024]
+        );
+        // Explicit positive slots and kv_size override config fallbacks while keeping [slots, 1, 0, kv_size].
+        assert_eq!(
+            resolve_canary_mems_shape(&[20, 1, 0, 512], 8, 1024),
+            vec![20, 1, 0, 512]
+        );
+    }
+
+    #[test]
+    fn filter_canary_output_tokens_strips_control_tokens_and_preserves_sentencepiece_text() {
+        let mut vocab = canary_sample_vocab(true);
+        vocab.push_str("<|unclosed_ctrl 999\n");
+        let tok = TextTokenizer::from_tokens_str(&vocab).expect("parse canary vocab");
+
+        let raw = vec![13, 4, 16, 64, 5, 200, 201, 999, 202, 203, 0, 3];
+        let filtered = filter_canary_output_tokens(&tok, &raw);
+        assert_eq!(filtered, vec![200, 201, 202, 203]);
+        assert_eq!(tok.decode_ids(&filtered), "Hello, world.");
+    }
+
+    #[test]
+    fn canary_token_loop_early_stop_triggers_on_single_token_and_ngram_repetition() {
+        let tok =
+            TextTokenizer::from_tokens_str(&canary_sample_vocab(true)).expect("parse canary vocab");
+
+        // 6 consecutive identical non-special tokens trigger early-stop (even with special token mixed in).
+        let mut generated = Vec::new();
+        let mut non_special = Vec::new();
+        for step in 0..5 {
+            assert!(
+                !record_token_and_check_loop(&mut generated, &mut non_special, &tok, 200, "Canary"),
+                "must not trigger at step {step}"
+            );
+        }
+        assert!(!record_token_and_check_loop(
+            &mut generated,
+            &mut non_special,
+            &tok,
+            4,
+            "Canary"
+        ));
+        assert!(record_token_and_check_loop(
+            &mut generated,
+            &mut non_special,
+            &tok,
+            200,
+            "Canary"
+        ));
+
+        // 4 consecutive copies of a 2-token pattern trigger early-stop.
+        let mut gen_ngram = Vec::new();
+        let mut non_spec_ngram = Vec::new();
+        let seq = [200, 202, 200, 202, 200, 202, 200];
+        for &id in &seq {
+            assert!(!record_token_and_check_loop(
+                &mut gen_ngram,
+                &mut non_spec_ngram,
+                &tok,
+                id,
+                "Canary"
+            ));
+        }
+        assert!(record_token_and_check_loop(
+            &mut gen_ngram,
+            &mut non_spec_ngram,
+            &tok,
+            202,
+            "Canary"
+        ));
+    }
+
+    #[test]
+    fn canary_load_reports_model_file_missing_for_each_required_artifact() {
+        let required = [
+            "nemo128.onnx",
+            "encoder-model.int8.onnx",
+            "decoder-model.int8.onnx",
+            "vocab.txt",
+            "config.json",
+        ];
+        let plan = resolve_execution_provider(CANARY_1B_V2_PROFILE_ID, ExecutionProvider::Auto);
+        for missing in required {
+            let dir = tempfile::tempdir().expect("tempdir for canary missing file test");
+            for file in required {
+                if file != missing {
+                    fs::write(dir.path().join(file), b"{}").expect("write dummy canary artifact");
+                }
+            }
+            let err = CanaryAedModel::load(CANARY_1B_V2_PROFILE_ID, dir.path(), &plan)
+                .err()
+                .unwrap_or_else(|| panic!("missing {missing} must fail"));
+            assert!(
+                matches!(
+                    &err,
+                    InferenceError::ModelFileMissing { path }
+                        if path.file_name().and_then(|n| n.to_str()) == Some(missing)
+                ),
+                "expected ModelFileMissing for {missing}, got: {err}"
             );
         }
     }
