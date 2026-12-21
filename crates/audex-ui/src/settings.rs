@@ -83,10 +83,10 @@ pub const SETTINGS_LOGICAL_CLIENT_WIDTH: i32 = 744;
 /// inside `1920x1080 @ 150%` (`144 DPI`) and `2560x1440 @ 200%` (`192 DPI`) Windows taskbar
 /// work areas while preserving an `18` logical px bottom margin below `Save` and `Close`.
 pub const SETTINGS_LOGICAL_CLIENT_HEIGHT: i32 = 600;
-const INSTALLED_LIST_LOGICAL_HEIGHT: i32 = 96;
-const AVAILABLE_LIST_LOGICAL_HEIGHT: i32 = 118;
+const INSTALLED_LIST_LOGICAL_HEIGHT: i32 = 90;
+const AVAILABLE_LIST_LOGICAL_HEIGHT: i32 = 112;
 const MIN_MODEL_LIST_LOGICAL_HEIGHT: i32 = 32;
-const ATTRIBUTIONS_LOGICAL_HEIGHT: i32 = 62;
+const ATTRIBUTIONS_LOGICAL_HEIGHT: i32 = 80;
 const MIN_ATTRIBUTIONS_LOGICAL_HEIGHT: i32 = 20;
 const DEFAULT_DPI: u32 = 96;
 const MIN_SETTINGS_DPI: u32 = 48;
@@ -313,6 +313,18 @@ impl SettingsValidation {
     }
 }
 
+/// Formats a catalog disk footprint in binary MiB (`< 1023.95 MiB` as `MB`, `>= 1023.95 MiB` as `GB`).
+pub fn format_disk_size_mb(disk_size_mb: f32) -> String {
+    if !disk_size_mb.is_finite() || disk_size_mb <= 0.0 {
+        return "0.0 MB".to_owned();
+    }
+    if disk_size_mb >= 1023.95 {
+        format!("{:.2} GB", disk_size_mb / 1024.0)
+    } else {
+        format!("{disk_size_mb:.1} MB")
+    }
+}
+
 /// Pure-Rust view row for one entry in the pinned model catalog.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CatalogRowView {
@@ -346,12 +358,12 @@ impl CatalogRowView {
     /// Formats a compact single-line summary for the Win32 Models list box.
     pub fn format_list_line(&self) -> String {
         format!(
-            "{} | {} | {} | {} | {:.1} MB | {} | [{}]",
+            "{} | {} | {} | {} | {} | {} | [{}]",
             self.display_name,
             self.vram_label,
             self.speed_label,
             self.languages,
-            self.disk_size_mb,
+            format_disk_size_mb(self.disk_size_mb),
             self.license,
             self.status_tag()
         )
@@ -584,7 +596,7 @@ impl SettingsFormState {
         Ok(cfg)
     }
 
-    /// Builds view rows for all 10 pinned catalog entries (`Silero VAD`, 7 ASR profiles, 2 add-ons).
+    /// Builds view rows for all 14 pinned catalog entries (`Silero VAD`, 11 ASR profiles, 2 add-ons).
     pub fn catalog_rows(&self) -> Vec<CatalogRowView> {
         default_catalog()
             .iter()
@@ -2588,63 +2600,63 @@ fn build_models_tab(
 
     let set_active_btn = f.push_button(
         "Set Active",
-        [36, 225, 96, 26],
+        [36, 219, 96, 26],
         IDC_MODEL_SET_ACTIVE,
         BetweenLists,
     )?;
-    let delete_btn = f.push_button("Delete", [140, 225, 84, 26], IDC_MODEL_DELETE, BetweenLists)?;
+    let delete_btn = f.push_button("Delete", [140, 219, 84, 26], IDC_MODEL_DELETE, BetweenLists)?;
     let import_btn = f.push_button(
         "Import Offline Folder...",
-        [416, 225, 174, 26],
+        [416, 219, 174, 26],
         IDC_IMPORT_OFFLINE,
         BetweenLists,
     )?;
     let rebuild_btn = f.push_button(
         "Rebuild Cache",
-        [598, 225, 106, 26],
+        [598, 219, 106, 26],
         IDC_REBUILD_CACHE,
         BetweenLists,
     )?;
 
     let lbl_available = f.label_with_role(
         "Available Models Catalog (Explicit User Download Only):",
-        [36, 259, 668, 18],
+        [36, 253, 668, 18],
         0,
         BetweenLists,
     )?;
     let available_model_list = create_model_listbox(
         f,
-        [36, 279, 668, AVAILABLE_LIST_LOGICAL_HEIGHT],
+        [36, 273, 668, AVAILABLE_LIST_LOGICAL_HEIGHT],
         IDC_AVAILABLE_MODEL_LIST,
         AvailableList,
     )?;
 
     let download_btn = f.push_button(
         "Download",
-        [36, 403, 96, 26],
+        [36, 391, 96, 26],
         IDC_MODEL_DOWNLOAD,
         BelowAvailableList,
     )?;
     let cancel_btn = f.push_button(
         "Cancel",
-        [140, 403, 84, 26],
+        [140, 391, 84, 26],
         IDC_MODEL_CANCEL,
         BelowAvailableList,
     )?;
     let download_progress = f.progress_with_role(
-        [236, 407, 468, 18],
+        [236, 395, 468, 18],
         IDC_DOWNLOAD_PROGRESS,
         BelowAvailableList,
     )?;
     let download_status = f.label_with_role(
         IDLE_DOWNLOAD_STATUS,
-        [36, 435, 668, 30],
+        [36, 423, 668, 28],
         IDC_DOWNLOAD_STATUS,
         BelowAvailableList,
     )?;
     let attributions_label = f.label_with_role(
         &format!("License Attributions: {}", state.attributions_summary()),
-        [36, 469, 668, ATTRIBUTIONS_LOGICAL_HEIGHT],
+        [36, 455, 668, ATTRIBUTIONS_LOGICAL_HEIGHT],
         IDC_ATTRIBUTIONS_LABEL,
         ModelsAttributions,
     )?;
@@ -3946,13 +3958,13 @@ mod tests {
     }
 
     #[test]
-    fn catalog_rows_cover_all_ten_entries_with_required_attributions() {
+    fn catalog_rows_cover_all_fourteen_entries_with_required_attributions() {
         let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
         assert!(form.set_download_progress("sense-voice-cjk-en", 96, 229));
         // Same integer percentage (41%) must report unchanged to avoid redundant listbox rebuilds.
         assert!(!form.set_download_progress("sense-voice-cjk-en", 96, 229));
         let rows = form.catalog_rows();
-        assert_eq!(rows.len(), 10);
+        assert_eq!(rows.len(), 14);
         assert!(
             rows.iter()
                 .any(|r| r.id == "streaming-bilingual-zh-en" && r.is_active)
@@ -4302,7 +4314,7 @@ mod tests {
             assert_eq!(
                 installed.len() + available.len(),
                 default_catalog().len() - 1,
-                "both lists together must partition all 9 non-VAD catalog entries"
+                "both lists together must partition all non-VAD catalog entries"
             );
         }
     }
@@ -4427,7 +4439,7 @@ mod tests {
         for (status, expected_tag) in active_cases {
             form.model_statuses.insert(active_asr_id.clone(), status);
             let available = form.available_model_rows();
-            assert_eq!(available.len(), 6);
+            assert_eq!(available.len(), default_catalog().len() - 1 - 3);
             let active_row = available
                 .iter()
                 .find(|r| r.id == active_asr_id)
@@ -5595,6 +5607,210 @@ mod tests {
                 !text.contains("(Me)") && !text.contains("Remote"),
                 "stale Me/Remote speaker copy found in Settings UI text: '{text}'"
             );
+        }
+    }
+
+    #[test]
+    fn format_disk_size_mb_formats_mb_gb_and_invalid_edge_cases() {
+        assert_eq!(format_disk_size_mb(0.0), "0.0 MB");
+        assert_eq!(format_disk_size_mb(-0.0_f32), "0.0 MB");
+        assert_eq!(format_disk_size_mb(1.2), "1.2 MB");
+        assert_eq!(format_disk_size_mb(616.3), "616.3 MB");
+        assert_eq!(format_disk_size_mb(1001.6), "1001.6 MB");
+        assert_eq!(format_disk_size_mb(1023.9), "1023.9 MB");
+        assert_eq!(format_disk_size_mb(1023.96_f32), "1.00 GB");
+        assert_eq!(format_disk_size_mb(1024.0), "1.00 GB");
+        assert_eq!(format_disk_size_mb(2889.8), "2.82 GB");
+        assert_eq!(format_disk_size_mb(5894.3), "5.76 GB");
+        assert_eq!(format_disk_size_mb(f32::NAN), "0.0 MB");
+        assert_eq!(format_disk_size_mb(f32::INFINITY), "0.0 MB");
+        assert_eq!(format_disk_size_mb(f32::NEG_INFINITY), "0.0 MB");
+        assert_eq!(format_disk_size_mb(-12.5), "0.0 MB");
+    }
+
+    #[test]
+    fn new_asr_profiles_expose_exact_catalog_metadata_disk_sizes_and_all_five_attributions() {
+        let expected = [
+            (
+                "parakeet-tdt-0.6b-v2-int8",
+                "NVIDIA Parakeet-TDT 0.6B v2",
+                "Balanced (<= 600 MB)",
+                "Chunked",
+                "English",
+                "616.3 MB",
+                "CC-BY-4.0",
+            ),
+            (
+                "canary-1b-v2-int8",
+                "NVIDIA Canary 1B v2",
+                "High-accuracy (<= 2 GB)",
+                "Chunked",
+                "English",
+                "1001.6 MB",
+                "CC-BY-4.0",
+            ),
+            (
+                "distil-whisper-large-v3.5-fp32-gpu",
+                "Distil-Whisper Large v3.5",
+                "Large GPU (<= 4 GB)",
+                "Chunked",
+                "English",
+                "2.82 GB",
+                "MIT",
+            ),
+            (
+                "whisper-large-v3-fp32-gpu",
+                "Whisper Large v3",
+                "Large GPU (<= 8 GB)",
+                "Chunked",
+                "99 languages",
+                "5.76 GB",
+                "MIT",
+            ),
+        ];
+
+        let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
+        let available = form.available_model_rows();
+        assert_eq!(available.len(), 13);
+
+        for (id, display_name, vram, speed, languages, size_str, license) in expected {
+            let row = available
+                .iter()
+                .find(|r| r.id == id)
+                .unwrap_or_else(|| panic!("expected {id} in available_model_rows"));
+            assert_eq!(row.display_name, display_name);
+            assert_eq!(row.vram_label, vram);
+            assert_eq!(row.speed_label, speed);
+            assert_eq!(row.languages, languages);
+            assert_eq!(row.license, license);
+            let line = row.format_list_line();
+            assert_eq!(
+                line,
+                format!(
+                    "{display_name} | {vram} | {speed} | {languages} | {size_str} | {license} | [Not installed]"
+                )
+            );
+            form.model_statuses
+                .insert(id.to_owned(), ModelInstallStatus::Installed);
+        }
+
+        let installed = form.installed_model_rows();
+        assert_eq!(installed.len(), expected.len());
+        for (id, display_name, vram, speed, languages, size_str, license) in expected {
+            let row = installed
+                .iter()
+                .find(|r| r.id == id)
+                .unwrap_or_else(|| panic!("expected {id} in installed_model_rows"));
+            assert_eq!(
+                row.format_list_line(),
+                format!(
+                    "{display_name} | {vram} | {speed} | {languages} | {size_str} | {license} | [Installed]"
+                )
+            );
+        }
+
+        let attributions = form.attributions_summary();
+        for required_note in [
+            "FunAudioLLM",
+            "NVIDIA Parakeet-TDT 0.6B v2",
+            "NVIDIA Parakeet-TDT 0.6B v3",
+            "NVIDIA Canary 1B v2",
+            "Conv-TasNet",
+        ] {
+            assert!(
+                attributions.contains(required_note),
+                "attributions_summary must include '{required_note}', got: {attributions}"
+            );
+        }
+
+        let (event_tx, _event_rx) = crossbeam_channel::bounded::<UiEvent>(8);
+        let window = Win32SettingsWindow::create(&AppConfig::default(), default_docs(), event_tx)
+            .expect("create hidden Win32SettingsWindow");
+        let label_text = get_window_text(window.context.borrow().controls.attributions_label);
+        for required_note in [
+            "FunAudioLLM",
+            "NVIDIA Parakeet-TDT 0.6B v2",
+            "NVIDIA Parakeet-TDT 0.6B v3",
+            "NVIDIA Canary 1B v2",
+            "Conv-TasNet",
+        ] {
+            assert!(
+                label_text.contains(required_note),
+                "IDC_ATTRIBUTIONS_LABEL must include '{required_note}', got: {label_text}"
+            );
+        }
+    }
+
+    #[test]
+    fn large_gpu_profiles_transition_through_download_cancel_retry_set_active_delete_and_save() {
+        for profile_id in [
+            "distil-whisper-large-v3.5-fp32-gpu",
+            "whisper-large-v3-fp32-gpu",
+        ] {
+            let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
+            form.selected_available_profile_id = Some(profile_id.to_owned());
+
+            // 1. Not installed -> Download enabled, Cancel disabled.
+            let initial_view = form.models_selection_view();
+            assert_eq!(initial_view.download_button, DownloadButtonState::Download);
+            assert!(!initial_view.can_cancel);
+            assert!(!initial_view.can_set_active);
+            assert!(!initial_view.can_delete);
+
+            // 2. Downloading -> Download disabled, Cancel enabled, progress shown.
+            assert!(form.set_download_progress(profile_id, 512, 1024));
+            let dl_view = form.models_selection_view();
+            assert_eq!(dl_view.download_button, DownloadButtonState::Disabled);
+            assert!(dl_view.can_cancel);
+            assert_eq!(dl_view.progress_pct, 50);
+
+            // 3. Error -> Retry enabled, Cancel disabled, reason surfaced.
+            form.model_statuses.insert(
+                profile_id.to_owned(),
+                ModelInstallStatus::Error(
+                    "checksum mismatch on encoder_model.onnx_data".to_owned(),
+                ),
+            );
+            let err_view = form.models_selection_view();
+            assert_eq!(err_view.download_button, DownloadButtonState::Retry);
+            assert_eq!(err_view.download_button.label(), "Retry");
+            assert!(!err_view.can_cancel);
+            assert!(err_view.status_text.contains("encoder_model.onnx_data"));
+
+            // 4. Installed (non-active) -> Set Active & Delete enabled.
+            form.model_statuses
+                .insert(profile_id.to_owned(), ModelInstallStatus::Installed);
+            form.selected_installed_profile_id = Some(profile_id.to_owned());
+            let installed_view = form.models_selection_view();
+            assert!(installed_view.can_set_active);
+            assert!(installed_view.can_delete);
+            assert_eq!(form.selected_activatable_asr_profile(), Some(profile_id));
+
+            // 5. Set Active -> active badge, Set Active disabled, Delete still enabled, save maps to LargeGpu.
+            form.apply_active_model_profile(profile_id);
+            let active_view = form.models_selection_view();
+            assert!(!active_view.can_set_active);
+            assert!(active_view.can_delete);
+            let active_row = form
+                .selected_installed_row()
+                .expect("active large-GPU row installed");
+            assert_eq!(active_row.status_tag(), "Active \u{00b7} Installed");
+
+            let saved = form
+                .to_app_config()
+                .expect("saving form with large-GPU profile succeeds");
+            assert_eq!(saved.active_model_profile, profile_id);
+            assert_eq!(saved.model_tier, audex_core::config::ModelTier::LargeGpu);
+
+            // 6. Delete active profile -> moves back to Available Models Catalog with Active · Not installed.
+            form.model_statuses.remove(profile_id);
+            form.reconcile_model_selections();
+            form.selected_available_profile_id = Some(profile_id.to_owned());
+            let deleted_row = form
+                .selected_available_row()
+                .expect("deleted active large-GPU row in Available catalog");
+            assert_eq!(deleted_row.id, profile_id);
+            assert_eq!(deleted_row.status_tag(), "Active \u{00b7} Not installed");
         }
     }
 }

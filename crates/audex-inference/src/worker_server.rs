@@ -925,4 +925,85 @@ mod tests {
         );
         assert_eq!(session.flush().expect("flush"), Vec::new());
     }
+
+    #[test]
+    fn synthetic_worker_initializes_and_processes_audio_for_all_four_new_asr_profiles() {
+        let cases = [
+            ("parakeet-tdt-0.6b-v2-int8", ExecutionProvider::Cpu),
+            ("canary-1b-v2-int8", ExecutionProvider::Cpu),
+            (
+                "distil-whisper-large-v3.5-fp32-gpu",
+                ExecutionProvider::DirectMl,
+            ),
+            ("whisper-large-v3-fp32-gpu", ExecutionProvider::DirectMl),
+        ];
+
+        for (profile_id, expected_ep) in cases {
+            let mut stdin_wire = Vec::new();
+            write_request(
+                &mut stdin_wire,
+                &WorkerRequest::Init(WorkerInitConfig {
+                    profile_id: profile_id.to_owned(),
+                    model_dir: PathBuf::from(format!("C:/Models/{profile_id}")),
+                    execution_provider: ExecutionProvider::Auto,
+                    enable_remote_diarization: false,
+                    enable_overlap_separation: false,
+                    diarization_dir: None,
+                    separation_dir: None,
+                }),
+            )
+            .expect("write init");
+            write_audio_chunk(&mut stdin_wire, &tone_chunk(AudioSource::Mic, 100))
+                .expect("write mic chunk");
+            write_audio_chunk(&mut stdin_wire, &tone_chunk(AudioSource::System, 200))
+                .expect("write system chunk");
+            write_request(&mut stdin_wire, &WorkerRequest::FlushSession).expect("write flush");
+            write_request(&mut stdin_wire, &WorkerRequest::Shutdown).expect("write shutdown");
+
+            let mut stdout_wire = Vec::new();
+            let mut factory = SyntheticWorkerFactory;
+            run_worker_stdio_loop(&mut Cursor::new(stdin_wire), &mut stdout_wire, &mut factory)
+                .expect("stdio loop succeeds");
+
+            let responses = drain_responses(&stdout_wire);
+            assert!(
+                matches!(
+                    &responses[0],
+                    WorkerResponse::Ready {
+                        profile_id: ready_id,
+                        active_ep,
+                        diarization_active: false,
+                        separation_active: false,
+                        fallback_reason: None,
+                    } if ready_id == profile_id && *active_ep == expected_ep
+                ),
+                "unexpected Ready response for {profile_id}: {:?}",
+                responses[0]
+            );
+            assert!(
+                responses.iter().any(|r| matches!(
+                    r,
+                    WorkerResponse::Final {
+                        source: AudioSource::Mic,
+                        speaker_label: SpeakerLabel::Mic,
+                        ..
+                    }
+                )),
+                "expected finalized Mic utterance for {profile_id}: {responses:?}"
+            );
+            assert!(
+                responses.iter().any(|r| matches!(
+                    r,
+                    WorkerResponse::Final {
+                        source: AudioSource::System,
+                        speaker_label: SpeakerLabel::System,
+                        ..
+                    }
+                )),
+                "expected finalized System utterance for {profile_id}: {responses:?}"
+            );
+            assert!(responses.contains(&WorkerResponse::FlushAck));
+            assert_eq!(responses.last(), Some(&WorkerResponse::ShutdownAck));
+        }
+    }
 }

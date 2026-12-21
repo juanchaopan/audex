@@ -1321,4 +1321,172 @@ mod tests {
             Vec::<i64>::new()
         );
     }
+
+    #[test]
+    fn whisper_log_mel_128_bins_has_exact_shape_dynamic_range_frequency_selectivity_and_sanitization()
+     {
+        let silence = vec![0.0_f32; 16_000];
+        let tone_440 = sine_wave(440.0, 0.35, 16_000);
+        let tone_4000 = sine_wave(4_000.0, 0.35, 16_000);
+
+        let mel_silence = extract_whisper_log_mel(&silence, 128);
+        let mel_440 = extract_whisper_log_mel(&tone_440, 128);
+        let mel_4000 = extract_whisper_log_mel(&tone_4000, 128);
+
+        assert_eq!(mel_silence.len(), 128 * WHISPER_N_FRAMES);
+        assert_eq!(mel_440.len(), 128 * WHISPER_N_FRAMES);
+        assert_eq!(mel_4000.len(), 128 * WHISPER_N_FRAMES);
+        assert!(mel_silence.iter().all(|v| v.is_finite()));
+        assert!(mel_440.iter().all(|v| v.is_finite()));
+        assert!(mel_4000.iter().all(|v| v.is_finite()));
+
+        // Cached 128-bin WhisperPlan produces deterministic identical output on repeated calls.
+        assert_eq!(mel_440, extract_whisper_log_mel(&tone_440, 128));
+
+        // Silence has flat normalized energy across all bins; tones span <= 2.0 (8 dB / 4).
+        let silence_min = mel_silence.iter().copied().fold(f32::INFINITY, f32::min);
+        let silence_max = mel_silence
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            (silence_max - silence_min) < 1e-4,
+            "expected flat silence spectrogram, got min={silence_min}, max={silence_max}"
+        );
+
+        for (label, mel) in [("440 Hz", &mel_440), ("4000 Hz", &mel_4000)] {
+            let max_v = mel.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let min_v = mel.iter().copied().fold(f32::INFINITY, f32::min);
+            assert!(
+                (max_v - min_v) <= 2.001,
+                "{label}: expected normalized spread <= 2.0, got min={min_v}, max={max_v}"
+            );
+            assert!(
+                max_v > min_v + 0.5,
+                "{label}: expected distinct energy above floor, got min={min_v}, max={max_v}"
+            );
+        }
+
+        // Row-major [128, 3000] layout: average active frames (frames 10..90 of the 1 s tone)
+        // per Mel bin and verify 440 Hz peaks in a low Mel band while 4000 Hz peaks much higher.
+        let peak_mel_band = |mel: &[f32]| -> usize {
+            (0..128)
+                .map(|band| {
+                    let row_start = band * WHISPER_N_FRAMES;
+                    let mean: f32 = mel[row_start + 10..row_start + 90]
+                        .iter()
+                        .copied()
+                        .sum::<f32>()
+                        / 80.0;
+                    (band, mean)
+                })
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map_or(0, |(band, _)| band)
+        };
+        let band_440 = peak_mel_band(&mel_440);
+        let band_4000 = peak_mel_band(&mel_4000);
+        assert!(
+            band_440 < 40,
+            "expected 440 Hz peak in lower Mel bands (< 40), got band {band_440}"
+        );
+        assert!(
+            band_4000 > 80,
+            "expected 4000 Hz peak in upper Mel bands (> 80), got band {band_4000}"
+        );
+        assert!(
+            band_4000 > band_440 + 50,
+            "expected wide separation between 440 Hz (band {band_440}) and 4000 Hz (band {band_4000})"
+        );
+
+        // NaN and Inf inputs are sanitized cleanly to finite 128-bin features.
+        let mut dirty = tone_440;
+        dirty[0] = f32::NAN;
+        dirty[512] = f32::INFINITY;
+        dirty[12_345] = f32::NEG_INFINITY;
+        let mel_dirty = extract_whisper_log_mel(&dirty, 128);
+        assert_eq!(mel_dirty.len(), 128 * WHISPER_N_FRAMES);
+        assert!(mel_dirty.iter().all(|v| v.is_finite()));
+        let dirty_max = mel_dirty.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let dirty_min = mel_dirty.iter().copied().fold(f32::INFINITY, f32::min);
+        assert!((dirty_max - dirty_min) <= 2.001);
+    }
+
+    #[test]
+    fn whisper_language_token_ids_discovers_all_100_whisper_large_v3_languages_including_yue() {
+        // Whisper Large v3 (51,866-token vocabulary) layout:
+        // <|startoftranscript|> = 50258, 100 languages 50259..=50358 (<|en|>..=<|yue|>),
+        // <|translate|> = 50359, <|transcribe|> = 50360, <|startoflm|> = 50361,
+        // <|startofprev|> = 50362, <|nospeech|> = 50363, <|notimestamps|> = 50364.
+        let mut vocab = serde_json::Map::new();
+        let mut added = Vec::new();
+        let mut push_special = |content: String, id: i64| {
+            vocab.insert(content.clone(), serde_json::json!(id));
+            added.push(serde_json::json!({
+                "id": id,
+                "content": content,
+                "special": true
+            }));
+        };
+
+        push_special("<|endoftext|>".to_owned(), 50_257);
+        push_special("<|startoftranscript|>".to_owned(), 50_258);
+        for offset in 0_i64..100 {
+            let id = 50_259 + offset;
+            let piece = match offset {
+                0 => "<|en|>".to_owned(),
+                1 => "<|zh|>".to_owned(),
+                98 => "<|su|>".to_owned(),
+                99 => "<|yue|>".to_owned(),
+                _ => {
+                    let a = char::from(b'a' + u8::try_from(offset / 26).unwrap());
+                    let b = char::from(b'a' + u8::try_from(offset % 26).unwrap());
+                    format!("<|{a}{b}|>")
+                }
+            };
+            push_special(piece, id);
+        }
+        push_special("<|translate|>".to_owned(), 50_359);
+        push_special("<|transcribe|>".to_owned(), 50_360);
+        push_special("<|startoflm|>".to_owned(), 50_361);
+        push_special("<|startofprev|>".to_owned(), 50_362);
+        push_special("<|nospeech|>".to_owned(), 50_363);
+        push_special("<|notimestamps|>".to_owned(), 50_364);
+        push_special("<|0.00|>".to_owned(), 50_365);
+
+        let json = serde_json::json!({
+            "model": { "vocab": vocab },
+            "added_tokens": added
+        })
+        .to_string();
+
+        let tok = TextTokenizer::from_hf_json_str(&json).expect("parse whisper large v3 tokenizer");
+        let sot_id = tok
+            .token_id("<|startoftranscript|>")
+            .expect("sot token present");
+        let translate_id = tok
+            .token_id("<|translate|>")
+            .expect("translate token present");
+        let transcribe_id = tok
+            .token_id("<|transcribe|>")
+            .expect("transcribe token present");
+        assert_eq!(sot_id, 50_258);
+        assert_eq!(tok.token_id("<|en|>"), Some(50_259));
+        assert_eq!(tok.token_id("<|yue|>"), Some(50_358));
+        assert_eq!(translate_id, 50_359);
+        assert_eq!(transcribe_id, 50_360);
+        assert_eq!(tok.token_id("<|nospeech|>"), Some(50_363));
+        assert_eq!(tok.token_id("<|notimestamps|>"), Some(50_364));
+
+        let lang_stop_id = translate_id.min(transcribe_id);
+        let lang_ids = tok.whisper_language_token_ids(sot_id, lang_stop_id);
+        let expected: Vec<i64> = (50_259..=50_358).collect();
+        assert_eq!(lang_ids.len(), 100);
+        assert_eq!(lang_ids, expected);
+        assert!(lang_ids.contains(&50_259));
+        assert!(lang_ids.contains(&50_358));
+        assert!(!lang_ids.contains(&50_359));
+        assert!(!lang_ids.contains(&50_360));
+        assert!(!lang_ids.contains(&50_363));
+        assert!(!lang_ids.contains(&50_364));
+    }
 }

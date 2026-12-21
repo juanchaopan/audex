@@ -30,6 +30,7 @@ windows = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+rstest.workspace = true
 tempfile.workspace = true
 
 [lints]

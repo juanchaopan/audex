@@ -23,9 +23,9 @@ use audex_audio::{
 use audex_core::catalog::{
     ExecutionProvider, InstalledModelManifest, MANIFEST_FILE_NAME, ModelArtifactSpec,
     ModelFileSpec, ModelProfileSpec, REMOTE_DIARIZATION_PROFILE_ID, SILERO_VAD_PROFILE_ID,
-    find_profile, required_profiles_for_mode,
+    WHISPER_FP32_PROFILE_ID, find_profile, required_profiles_for_mode,
 };
-use audex_core::config::{AppConfig, CONFIG_FILE_NAME, ListeningMode};
+use audex_core::config::{AppConfig, CONFIG_FILE_NAME, ListeningMode, ModelTier};
 use audex_core::migrations::MigrationRunner;
 use audex_core::pipeline::{
     AUTO_START_LISTENING_NOTE, AutoStartPolicy, ListeningState, MAX_GPU_FALLBACK_BODY_CHARS,
@@ -1724,6 +1724,7 @@ fn explicit_cuda_whisper_fp32_fallback_notice_is_concise_and_deduplicated_across
 
     // 1. Auto mode with missing CUDA and DirectML available must select Hybrid DirectML+CPU silently.
     let auto_plan = resolve_whisper_fp32_ep_plan(
+        WHISPER_FP32_PROFILE_ID,
         ExecutionProvider::Auto,
         Err("CUDA provider requires missing runtime libraries: cudnn64_9.dll"),
         true,
@@ -1737,6 +1738,7 @@ fn explicit_cuda_whisper_fp32_fallback_notice_is_concise_and_deduplicated_across
 
     // 2. Explicit CUDA mode with missing cudnn64_9.dll falls back to Hybrid DirectML+CPU with a notice.
     let cuda_plan = resolve_whisper_fp32_ep_plan(
+        WHISPER_FP32_PROFILE_ID,
         ExecutionProvider::Cuda,
         Err("CUDA provider requires missing runtime libraries: cudnn64_9.dll"),
         true,
@@ -2770,4 +2772,226 @@ fn auto_listen_standby_quiet_and_stationary_fan_noise_stays_low_cpu_without_work
     assert_eq!(backend.seen_frames, Vec::new());
     assert_eq!(count_transcript_saved_toasts(&tray), 0);
     assert!(!contains_raw_audio_files(temp.path()));
+}
+
+#[test]
+fn synthetic_pipeline_with_large_gpu_and_canary_writes_display_name_header_and_releases_worker() {
+    let cases = [
+        (
+            "distil-whisper-large-v3.5-fp32-gpu",
+            ModelTier::LargeGpu,
+            "Distil-Whisper Large v3.5",
+            ExecutionProvider::DirectMl,
+        ),
+        (
+            "canary-1b-v2-int8",
+            ModelTier::HighAccuracy,
+            "NVIDIA Canary 1B v2",
+            ExecutionProvider::Cpu,
+        ),
+    ];
+
+    for (profile_id, expected_tier, expected_display_name, expected_ep) in cases {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config_dir = temp.path().join("config");
+        let cache_dir = temp.path().join("models");
+        let output_dir = temp.path().join("transcripts");
+        fs::create_dir_all(&cache_dir).expect("create cache dir");
+
+        let mut config = AppConfig {
+            listening_mode: ListeningMode::VoiceActivated,
+            output_dir: Some(output_dir.clone()),
+            session_silence_timeout_secs: 30,
+            worker_idle_timeout_secs: 60,
+            ..AppConfig::default()
+        };
+        config
+            .set_active_model_profile(profile_id)
+            .expect("select catalog profile");
+        assert_eq!(config.model_tier, expected_tier);
+
+        let audex_bin = env!("CARGO_BIN_EXE_audex");
+        let spec =
+            WorkerLaunchSpec::custom(audex_bin, vec!["--inference-worker".to_owned()], &cache_dir)
+                .with_env(ENV_SYNTHETIC_WORKER, "1")
+                .with_startup_timeout(Duration::from_secs(10))
+                .with_shutdown_timeout(Duration::from_secs(5))
+                .with_flush_timeout(Duration::from_millis(500));
+        let backend = ChildWorkerBackend::new(spec);
+        let paths = SessionPaths::from_app_dirs(temp.path().join("Documents"), &config_dir);
+
+        let mut coordinator = SessionCoordinator::new(
+            config,
+            paths,
+            EnergyVad::default(),
+            backend,
+            WarpOverlayPresenter::new(720, 220, 96.0),
+            RecordingTrayNotifier::default(),
+        )
+        .with_clock(fixed_clock);
+        coordinator
+            .start_listening(true)
+            .expect("start Auto-listen coordinator");
+
+        let capture = DualStubAudioCapture::with_defaults();
+        capture.push_silence(AudioSource::Mic, 2, 100);
+        capture.push_tone(AudioSource::Mic, 440.0, 0.45, 5, 1_000);
+        capture.push_tone(AudioSource::System, 520.0, 0.45, 3, 1_200);
+        capture.push_silence(AudioSource::Mic, 3, 1_400);
+        capture.push_silence(AudioSource::System, 3, 1_500);
+        while let Ok(frame) = capture.frames_receiver().try_recv() {
+            coordinator.on_audio_frame(frame).expect("process frame");
+        }
+        assert_eq!(coordinator.state(), &ListeningState::Transcribing);
+
+        let worker_info = coordinator
+            .inference_mut()
+            .active_info()
+            .expect("worker active info populated");
+        assert_eq!(worker_info.profile_id, profile_id);
+        assert_eq!(worker_info.active_ep, expected_ep);
+
+        let close_actions = coordinator
+            .on_tick(1_500 + 30_000)
+            .expect("30 s silence tick closes session");
+        assert!(close_actions.close_session);
+        assert!(close_actions.hide_overlay);
+        assert!(!close_actions.shutdown_worker);
+
+        let txt_files = list_txt_files(&output_dir);
+        assert_eq!(
+            txt_files.len(),
+            1,
+            "expected one UTF-8 transcript file for {profile_id}, got {txt_files:?}"
+        );
+        let body = fs::read_to_string(&txt_files[0]).expect("read UTF-8 transcript");
+        assert!(body.contains("# Audex Transcript"));
+        assert!(
+            body.contains(&format!("Model: {expected_display_name}\n")),
+            "expected 'Model: {expected_display_name}' header for {profile_id}, got:\n{body}"
+        );
+        assert!(body.contains("Synthetic mic utterance"));
+        assert!(body.contains("Synthetic system utterance"));
+
+        let idle_actions = coordinator
+            .on_tick(1_500 + 60_000)
+            .expect("60 s idle tick releases worker");
+        assert!(idle_actions.shutdown_worker);
+
+        let (_vad, backend, _overlay, tray) = coordinator.into_parts();
+        assert!(!backend.is_worker_running());
+        assert_eq!(count_transcript_saved_toasts(&tray), 1);
+        assert!(!contains_raw_audio_files(temp.path()));
+    }
+}
+
+#[test]
+fn offline_import_external_onnx_data_weights_verifies_flat_layout_and_fails_closed_on_corruption() {
+    const SYNTHETIC_DISTIL_EXTERNAL_FILES: &[ModelFileSpec] = &[
+        ModelFileSpec {
+            relative_path: "encoder_model.onnx",
+            download_path: "onnx/encoder_model.onnx",
+            sha256: SYNTHETIC_MODEL_SHA256,
+            size_bytes: SYNTHETIC_MODEL_BYTES.len() as u64,
+        },
+        ModelFileSpec {
+            relative_path: "encoder_model.onnx_data",
+            download_path: "onnx/encoder_model.onnx_data",
+            sha256: SYNTHETIC_MODEL_SHA256,
+            size_bytes: SYNTHETIC_MODEL_BYTES.len() as u64,
+        },
+        ModelFileSpec {
+            relative_path: "decoder_model_merged.onnx",
+            download_path: "onnx/decoder_model_merged.onnx",
+            sha256: SYNTHETIC_MODEL_SHA256,
+            size_bytes: SYNTHETIC_MODEL_BYTES.len() as u64,
+        },
+        ModelFileSpec {
+            relative_path: "tokenizer.json",
+            download_path: "tokenizer.json",
+            sha256: SYNTHETIC_TOKENS_SHA256,
+            size_bytes: SYNTHETIC_TOKENS_BYTES.len() as u64,
+        },
+        ModelFileSpec {
+            relative_path: "config.json",
+            download_path: "config.json",
+            sha256: SYNTHETIC_TOKENS_SHA256,
+            size_bytes: SYNTHETIC_TOKENS_BYTES.len() as u64,
+        },
+    ];
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let source_dir = temp.path().join("offline-large-gpu");
+    let cache_dir = temp.path().join("models");
+    fs::create_dir_all(&source_dir).expect("create offline source dir");
+
+    let pinned = find_profile("distil-whisper-large-v3.5-fp32-gpu")
+        .expect("distil-whisper-large-v3.5-fp32-gpu in catalog");
+    assert_eq!(pinned.files.len(), SYNTHETIC_DISTIL_EXTERNAL_FILES.len());
+    for (pinned_file, synth_file) in pinned
+        .files
+        .iter()
+        .zip(SYNTHETIC_DISTIL_EXTERNAL_FILES.iter())
+    {
+        assert_eq!(pinned_file.relative_path, synth_file.relative_path);
+        let bytes = if synth_file.sha256 == SYNTHETIC_TOKENS_SHA256 {
+            SYNTHETIC_TOKENS_BYTES
+        } else {
+            SYNTHETIC_MODEL_BYTES
+        };
+        fs::write(source_dir.join(synth_file.relative_path), bytes)
+            .expect("write synthetic artifact");
+    }
+
+    let synthetic_profile = ModelProfileSpec {
+        files: SYNTHETIC_DISTIL_EXTERNAL_FILES,
+        ..*pinned
+    };
+
+    // 1. Valid multi-file .onnx + .onnx_data offline import succeeds in flat profile directory.
+    let manifest = import_offline_profile(&synthetic_profile, &source_dir, &cache_dir)
+        .expect("valid external-weights offline import succeeds");
+    assert_eq!(manifest.profile_id, pinned.id);
+    assert_eq!(manifest.files.len(), 5);
+    assert!(is_profile_spec_installed(&cache_dir, &synthetic_profile));
+    verify_installed_profile(&cache_dir, &synthetic_profile)
+        .expect("SHA-256 verification of flat .onnx + .onnx_data layout passes");
+
+    let profile_dir = cache_dir.join(pinned.id);
+    for entry in fs::read_dir(&profile_dir).expect("read installed profile dir") {
+        let entry = entry.expect("dir entry");
+        assert!(
+            entry.path().is_file(),
+            "external-weights profile directory must stay flat without subdirectories: {:?}",
+            entry.path()
+        );
+    }
+    assert!(profile_dir.join("encoder_model.onnx").is_file());
+    assert!(profile_dir.join("encoder_model.onnx_data").is_file());
+
+    delete_installed_profile(&cache_dir, pinned.id).expect("delete installed profile");
+    assert!(!profile_dir.exists());
+
+    // 2. Corrupted .onnx_data external weights file (same byte length, wrong SHA-256) fails closed
+    //    leaving zero partial files.
+    let mut corrupted = SYNTHETIC_MODEL_BYTES.to_vec();
+    corrupted[0] ^= 0xff;
+    fs::write(source_dir.join("encoder_model.onnx_data"), &corrupted)
+        .expect("corrupt external weights");
+    let err = import_offline_profile(&synthetic_profile, &source_dir, &cache_dir)
+        .expect_err("corrupted .onnx_data must fail SHA-256 verification");
+    assert!(
+        matches!(err, DownloadError::ChecksumMismatch { .. }),
+        "expected ChecksumMismatch on corrupted .onnx_data, got: {err:?}"
+    );
+    assert!(!is_profile_spec_installed(&cache_dir, &synthetic_profile));
+    assert!(
+        !profile_dir.exists()
+            || fs::read_dir(&profile_dir)
+                .expect("read profile dir after failure")
+                .next()
+                .is_none(),
+        "failed offline import must leave zero partial or stale files in {}",
+        profile_dir.display()
+    );
 }

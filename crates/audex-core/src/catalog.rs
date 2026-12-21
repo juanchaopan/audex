@@ -22,6 +22,24 @@ pub const SILERO_VAD_PROFILE_ID: &str = "silero-vad-v6.3";
 /// Default active ASR profile ID for new V2 configurations.
 pub const DEFAULT_ASR_PROFILE_ID: &str = "streaming-bilingual-zh-en";
 
+/// Pinned catalog ID for NVIDIA Parakeet-TDT 0.6B v2 (English, INT8).
+pub const PARAKEET_TDT_V2_PROFILE_ID: &str = "parakeet-tdt-0.6b-v2-int8";
+
+/// Pinned catalog ID for NVIDIA Parakeet-TDT 0.6B v3 (Multilingual EU+EN, INT8).
+pub const PARAKEET_TDT_V3_PROFILE_ID: &str = "parakeet-tdt-0.6b-v3-int8";
+
+/// Pinned catalog ID for Whisper Base FP32 GPU (99 languages).
+pub const WHISPER_FP32_PROFILE_ID: &str = "whisper-base-fp32-gpu";
+
+/// Pinned catalog ID for NVIDIA Canary 1B v2 (English + EU, INT8).
+pub const CANARY_1B_V2_PROFILE_ID: &str = "canary-1b-v2-int8";
+
+/// Pinned catalog ID for Distil-Whisper Large v3.5 FP32 GPU (English).
+pub const DISTIL_WHISPER_LARGE_V3_5_FP32_PROFILE_ID: &str = "distil-whisper-large-v3.5-fp32-gpu";
+
+/// Pinned catalog ID for Whisper Large v3 FP32 GPU (100 languages).
+pub const WHISPER_LARGE_V3_FP32_PROFILE_ID: &str = "whisper-large-v3-fp32-gpu";
+
 /// Pinned catalog ID for the optional dual-channel multi-speaker diarization pack.
 /// Retained as `"remote-diarization-pack"` so existing local model caches remain valid.
 pub const REMOTE_DIARIZATION_PROFILE_ID: &str = "remote-diarization-pack";
@@ -535,6 +553,33 @@ const WHISPER_BASE_INT8_FILES: &[ModelFileSpec] = &[
     },
 ];
 
+const PARAKEET_TDT_V2_FILES: &[ModelFileSpec] = &[
+    ModelFileSpec {
+        relative_path: "encoder-model.int8.onnx",
+        download_path: "encoder-model.int8.onnx",
+        sha256: "cae99be49f7c3534ca5325aa268a824cea7892041683d52e2827d6797b1da93f",
+        size_bytes: 636_386_400,
+    },
+    ModelFileSpec {
+        relative_path: "decoder_joint-model.int8.onnx",
+        download_path: "decoder_joint-model.int8.onnx",
+        sha256: "6f7419a468f5d001f29d80ff0fbaf11974232e92de5de69e98ac3b1598a527f4",
+        size_bytes: 9_716_793,
+    },
+    ModelFileSpec {
+        relative_path: "nemo128.onnx",
+        download_path: "nemo128.onnx",
+        sha256: "52a876971ab68a567d3654ae5790234601146ca2808381204e00fdc5b99a3c07",
+        size_bytes: 138_778,
+    },
+    ModelFileSpec {
+        relative_path: "vocab.txt",
+        download_path: "vocab.txt",
+        sha256: "ec182b70dd42113aff6c5372c75cac58c952443eb22322f57bbd7f53977d497d",
+        size_bytes: 9_384,
+    },
+];
+
 const PARAKEET_TDT_V3_FILES: &[ModelFileSpec] = &[
     ModelFileSpec {
         relative_path: "encoder-model.int8.onnx",
@@ -586,6 +631,111 @@ const WHISPER_BASE_FP32_FILES: &[ModelFileSpec] = &[
         download_path: "config.json",
         sha256: "f4d0608f7d918166da7edb3e188de5ef1bfe70d9802e785d271fd88111e9cf4b",
         size_bytes: 2_243,
+    },
+];
+
+const CANARY_1B_V2_FILES: &[ModelFileSpec] = &[
+    ModelFileSpec {
+        relative_path: "encoder-model.int8.onnx",
+        download_path: "encoder-model.int8.onnx",
+        sha256: "4d3fe1b34237036de8d59f22376a2f769b17db968eb5852b189987fe9e02f436",
+        size_bytes: 859_612_949,
+    },
+    ModelFileSpec {
+        relative_path: "decoder-model.int8.onnx",
+        download_path: "decoder-model.int8.onnx",
+        sha256: "feb2cf414fd7f791cc54d5921adea8121aa1cf07f1114de604b0ce186891d427",
+        size_bytes: 190_306_760,
+    },
+    ModelFileSpec {
+        relative_path: "nemo128.onnx",
+        download_path: "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/5493f90c6c3e427f793f61f4529a9d4038c54ca6/nemo128.onnx",
+        sha256: "52a876971ab68a567d3654ae5790234601146ca2808381204e00fdc5b99a3c07",
+        size_bytes: 138_778,
+    },
+    ModelFileSpec {
+        relative_path: "vocab.txt",
+        download_path: "vocab.txt",
+        sha256: "2c9efe6104fd29522ea27ce0e3aef5d37c690af4e5a4232e643e23ca403ffea3",
+        size_bytes: 208_022,
+    },
+    ModelFileSpec {
+        relative_path: "config.json",
+        download_path: "config.json",
+        sha256: "38664aad1ec1a5784f559d67399db364bbebd7987b100bd57abd1f3bae060a5f",
+        size_bytes: 193,
+    },
+];
+
+const DISTIL_WHISPER_LARGE_V3_5_FP32_FILES: &[ModelFileSpec] = &[
+    ModelFileSpec {
+        relative_path: "encoder_model.onnx",
+        download_path: "onnx/encoder_model.onnx",
+        sha256: "484baaed2f03c4e521650eba3f5228bd59728cbc18edb5aa1c5223a6b94ca491",
+        size_bytes: 412_412,
+    },
+    ModelFileSpec {
+        relative_path: "encoder_model.onnx_data",
+        download_path: "onnx/encoder_model.onnx_data",
+        sha256: "8983477ea590e9a4f5f755b5117a8d7f952da3dc28e993dea0594d7693d411da",
+        size_bytes: 2_547_875_840,
+    },
+    ModelFileSpec {
+        relative_path: "decoder_model_merged.onnx",
+        download_path: "onnx/decoder_model_merged.onnx",
+        sha256: "07fc7314b1023e589544e3790dcc763fe61d52b9aa886265185a1392f75eb657",
+        size_bytes: 477_906_544,
+    },
+    ModelFileSpec {
+        relative_path: "tokenizer.json",
+        download_path: "tokenizer.json",
+        sha256: "5c1bf30c9e716e1477bedef846b01be0013daecb89e9e3ef7ab89b23c178df1b",
+        size_bytes: 3_930_645,
+    },
+    ModelFileSpec {
+        relative_path: "config.json",
+        download_path: "config.json",
+        sha256: "8c67ee5e5f6adac44af862b22b028f492ba56c2690b1568cf5ebd02b1415000f",
+        size_bytes: 1_405,
+    },
+];
+
+const WHISPER_LARGE_V3_FP32_FILES: &[ModelFileSpec] = &[
+    ModelFileSpec {
+        relative_path: "encoder_model.onnx",
+        download_path: "onnx/encoder_model.onnx",
+        sha256: "484baaed2f03c4e521650eba3f5228bd59728cbc18edb5aa1c5223a6b94ca491",
+        size_bytes: 412_412,
+    },
+    ModelFileSpec {
+        relative_path: "encoder_model.onnx_data",
+        download_path: "onnx/encoder_model.onnx_data",
+        sha256: "8983477ea590e9a4f5f755b5117a8d7f952da3dc28e993dea0594d7693d411da",
+        size_bytes: 2_547_875_840,
+    },
+    ModelFileSpec {
+        relative_path: "decoder_model_merged.onnx",
+        download_path: "onnx/decoder_model_merged.onnx",
+        sha256: "31c3d7df27dad36be97dc6f5396ae96fdc9eafa51f7a6de816beb2ce71757bad",
+        size_bytes: 2_305_652,
+    },
+    ModelFileSpec {
+        relative_path: "decoder_model_merged.onnx_data",
+        download_path: "onnx/decoder_model_merged.onnx_data",
+        sha256: "69700fe5f05cae25e834e9f226e678aebbc18af13c5526ad81829489c357515d",
+        size_bytes: 3_626_086_400,
+    },
+    ModelFileSpec {
+        relative_path: "tokenizer.json",
+        download_path: "tokenizer.json",
+        sha256: "5c1bf30c9e716e1477bedef846b01be0013daecb89e9e3ef7ab89b23c178df1b",
+        size_bytes: 3_930_645,
+    },
+    ModelFileSpec {
+        relative_path: "config.json",
+        download_path: "config.json",
+        sha256: "a306bdf86d5f79595082755649214d8ba2b4e2cb2a7c124c6325c3acb7abf303",
+        size_bytes: 1_288,
     },
 ];
 
@@ -717,7 +867,26 @@ const CATALOG: &[ModelProfileSpec] = &[
         files: WHISPER_BASE_INT8_FILES,
     },
     ModelProfileSpec {
-        id: "parakeet-tdt-0.6b-v3-int8",
+        id: PARAKEET_TDT_V2_PROFILE_ID,
+        display_name: "NVIDIA Parakeet-TDT 0.6B v2",
+        kind: ModelKind::Asr,
+        tier: Some(ModelTier::Balanced),
+        vram_label: "Balanced (<= 600 MB)",
+        speed_mode: SpeedMode::Chunked,
+        speed_label: "Chunked",
+        languages: "English",
+        disk_size_mb: 616.3,
+        hf_repo: "istupakov/parakeet-tdt-0.6b-v2-onnx",
+        hf_revision: "5493f90c6c3e427f793f61f4529a9d4038c54ca6",
+        license: "CC-BY-4.0",
+        attribution_note: Some(
+            "NVIDIA Parakeet-TDT 0.6B v2 is licensed under CC-BY-4.0 (attribution required).",
+        ),
+        default_ep: ExecutionProvider::Cpu,
+        files: PARAKEET_TDT_V2_FILES,
+    },
+    ModelProfileSpec {
+        id: PARAKEET_TDT_V3_PROFILE_ID,
         display_name: "EU + EN High-Precision",
         kind: ModelKind::Asr,
         tier: Some(ModelTier::Balanced),
@@ -736,7 +905,7 @@ const CATALOG: &[ModelProfileSpec] = &[
         files: PARAKEET_TDT_V3_FILES,
     },
     ModelProfileSpec {
-        id: "whisper-base-fp32-gpu",
+        id: WHISPER_FP32_PROFILE_ID,
         display_name: "Multilingual 99-Lang GPU",
         kind: ModelKind::Asr,
         tier: Some(ModelTier::HighAccuracy),
@@ -751,6 +920,59 @@ const CATALOG: &[ModelProfileSpec] = &[
         attribution_note: None,
         default_ep: ExecutionProvider::DirectMl,
         files: WHISPER_BASE_FP32_FILES,
+    },
+    ModelProfileSpec {
+        id: CANARY_1B_V2_PROFILE_ID,
+        display_name: "NVIDIA Canary 1B v2",
+        kind: ModelKind::Asr,
+        tier: Some(ModelTier::HighAccuracy),
+        vram_label: "High-accuracy (<= 2 GB)",
+        speed_mode: SpeedMode::Chunked,
+        speed_label: "Chunked",
+        languages: "English",
+        disk_size_mb: 1001.6,
+        hf_repo: "istupakov/canary-1b-v2-onnx",
+        hf_revision: "dde2d9c2f15edb274b8751790c1437e361594838",
+        license: "CC-BY-4.0",
+        attribution_note: Some(
+            "NVIDIA Canary 1B v2 is licensed under CC-BY-4.0 (attribution required).",
+        ),
+        default_ep: ExecutionProvider::Cpu,
+        files: CANARY_1B_V2_FILES,
+    },
+    ModelProfileSpec {
+        id: DISTIL_WHISPER_LARGE_V3_5_FP32_PROFILE_ID,
+        display_name: "Distil-Whisper Large v3.5",
+        kind: ModelKind::Asr,
+        tier: Some(ModelTier::LargeGpu),
+        vram_label: "Large GPU (<= 4 GB)",
+        speed_mode: SpeedMode::Chunked,
+        speed_label: "Chunked",
+        languages: "English",
+        disk_size_mb: 2889.8,
+        hf_repo: "distil-whisper/distil-large-v3.5-ONNX",
+        hf_revision: "c1f7de035d785f54bc80f47a9d1d8f9d58da68b1",
+        license: "MIT",
+        attribution_note: None,
+        default_ep: ExecutionProvider::DirectMl,
+        files: DISTIL_WHISPER_LARGE_V3_5_FP32_FILES,
+    },
+    ModelProfileSpec {
+        id: WHISPER_LARGE_V3_FP32_PROFILE_ID,
+        display_name: "Whisper Large v3",
+        kind: ModelKind::Asr,
+        tier: Some(ModelTier::LargeGpu),
+        vram_label: "Large GPU (<= 8 GB)",
+        speed_mode: SpeedMode::Chunked,
+        speed_label: "Chunked",
+        languages: "99 languages",
+        disk_size_mb: 5894.3,
+        hf_repo: "onnx-community/whisper-large-v3-ONNX",
+        hf_revision: "3b6257ad5e67aa523c7c07f4fea04d445eecc4a6",
+        license: "MIT",
+        attribution_note: None,
+        default_ep: ExecutionProvider::DirectMl,
+        files: WHISPER_LARGE_V3_FP32_FILES,
     },
     ModelProfileSpec {
         id: REMOTE_DIARIZATION_PROFILE_ID,
@@ -790,7 +1012,7 @@ const CATALOG: &[ModelProfileSpec] = &[
     },
 ];
 
-/// Returns the full pinned Audex model catalog (VAD, 7 ASR profiles, and 2 optional add-on packs).
+/// Returns the full pinned Audex model catalog (VAD, 11 ASR profiles, and 2 optional add-on packs; 14 total entries).
 pub const fn default_catalog() -> &'static [ModelProfileSpec] {
     CATALOG
 }
@@ -817,8 +1039,9 @@ pub fn is_valid_asr_profile(id: &str) -> bool {
 pub const fn default_profile_for_tier(tier: ModelTier) -> &'static str {
     match tier {
         ModelTier::UltraLight => DEFAULT_ASR_PROFILE_ID,
-        ModelTier::Balanced => "parakeet-tdt-0.6b-v3-int8",
-        ModelTier::HighAccuracy => "whisper-base-fp32-gpu",
+        ModelTier::Balanced => PARAKEET_TDT_V3_PROFILE_ID,
+        ModelTier::HighAccuracy => WHISPER_FP32_PROFILE_ID,
+        ModelTier::LargeGpu => DISTIL_WHISPER_LARGE_V3_5_FP32_PROFILE_ID,
     }
 }
 
@@ -894,12 +1117,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_contains_all_ten_pinned_profiles_with_unique_ids() {
+    fn catalog_contains_all_fourteen_pinned_profiles_in_display_order_with_unique_ids() {
         let catalog = default_catalog();
-        assert_eq!(catalog.len(), 10);
+        assert_eq!(catalog.len(), 14);
 
         let ids: HashSet<&str> = catalog.iter().map(|p| p.id).collect();
-        assert_eq!(ids.len(), 10);
+        assert_eq!(ids.len(), 14);
 
         let expected = [
             "silero-vad-v6.3",
@@ -908,11 +1131,18 @@ mod tests {
             "sense-voice-cjk-en",
             "moonshine-base-en",
             "whisper-base-int8",
+            "parakeet-tdt-0.6b-v2-int8",
             "parakeet-tdt-0.6b-v3-int8",
             "whisper-base-fp32-gpu",
+            "canary-1b-v2-int8",
+            "distil-whisper-large-v3.5-fp32-gpu",
+            "whisper-large-v3-fp32-gpu",
             "remote-diarization-pack",
             "overlap-convtasnet",
         ];
+        let actual_order: Vec<&str> = catalog.iter().map(|p| p.id).collect();
+        assert_eq!(actual_order, expected);
+
         for id in expected {
             let profile = find_profile(id).unwrap_or_else(|| panic!("missing profile {id}"));
             assert!(!profile.files.is_empty(), "profile {id} must list files");
@@ -936,7 +1166,7 @@ mod tests {
     #[test]
     fn asr_profile_helpers_filter_non_asr_entries() {
         let asr = asr_profiles();
-        assert_eq!(asr.len(), 7);
+        assert_eq!(asr.len(), 11);
         for profile in &asr {
             assert_eq!(profile.kind, ModelKind::Asr);
             assert!(profile.tier.is_some());
@@ -947,6 +1177,87 @@ mod tests {
         assert!(!is_valid_asr_profile(REMOTE_DIARIZATION_PROFILE_ID));
         assert!(!is_valid_asr_profile(OVERLAP_SEPARATION_PROFILE_ID));
         assert!(!is_valid_asr_profile("non-existent-profile"));
+    }
+
+    #[test]
+    fn default_profile_for_tier_maps_every_tier() {
+        assert_eq!(
+            default_profile_for_tier(ModelTier::UltraLight),
+            DEFAULT_ASR_PROFILE_ID
+        );
+        assert_eq!(
+            default_profile_for_tier(ModelTier::Balanced),
+            "parakeet-tdt-0.6b-v3-int8"
+        );
+        assert_eq!(
+            default_profile_for_tier(ModelTier::HighAccuracy),
+            "whisper-base-fp32-gpu"
+        );
+        assert_eq!(
+            default_profile_for_tier(ModelTier::LargeGpu),
+            "distil-whisper-large-v3.5-fp32-gpu"
+        );
+    }
+
+    #[test]
+    fn new_high_accuracy_and_large_gpu_profiles_have_expected_metadata_and_artifacts() {
+        let parakeet_v2 =
+            find_profile("parakeet-tdt-0.6b-v2-int8").expect("parakeet-tdt-0.6b-v2-int8");
+        assert_eq!(parakeet_v2.display_name, "NVIDIA Parakeet-TDT 0.6B v2");
+        assert_eq!(parakeet_v2.tier, Some(ModelTier::Balanced));
+        assert_eq!(parakeet_v2.default_ep, ExecutionProvider::Cpu);
+        assert_eq!(parakeet_v2.license, "CC-BY-4.0");
+        assert!(parakeet_v2.attribution_note.is_some());
+        assert_eq!(parakeet_v2.files.len(), 4);
+
+        let canary = find_profile("canary-1b-v2-int8").expect("canary-1b-v2-int8");
+        assert_eq!(canary.display_name, "NVIDIA Canary 1B v2");
+        assert_eq!(canary.tier, Some(ModelTier::HighAccuracy));
+        assert_eq!(canary.default_ep, ExecutionProvider::Cpu);
+        assert_eq!(canary.license, "CC-BY-4.0");
+        assert!(canary.attribution_note.is_some());
+        assert_eq!(canary.files.len(), 5);
+        let canary_nemo = canary
+            .files
+            .iter()
+            .find(|f| f.relative_path == "nemo128.onnx")
+            .expect("canary nemo128.onnx");
+        assert_eq!(
+            canary_nemo.download_url(canary),
+            "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v2-onnx/resolve/5493f90c6c3e427f793f61f4529a9d4038c54ca6/nemo128.onnx"
+        );
+
+        let distil = find_profile("distil-whisper-large-v3.5-fp32-gpu")
+            .expect("distil-whisper-large-v3.5-fp32-gpu");
+        assert_eq!(distil.display_name, "Distil-Whisper Large v3.5");
+        assert_eq!(distil.tier, Some(ModelTier::LargeGpu));
+        assert_eq!(distil.default_ep, ExecutionProvider::DirectMl);
+        assert_eq!(distil.license, "MIT");
+        assert!(distil.attribution_note.is_none());
+        assert_eq!(distil.files.len(), 5);
+        assert!(distil.total_size_bytes() > 3_000_000_000);
+        assert!(
+            distil
+                .files
+                .iter()
+                .any(|f| f.relative_path == "encoder_model.onnx_data")
+        );
+
+        let large_v3 =
+            find_profile("whisper-large-v3-fp32-gpu").expect("whisper-large-v3-fp32-gpu");
+        assert_eq!(large_v3.display_name, "Whisper Large v3");
+        assert_eq!(large_v3.tier, Some(ModelTier::LargeGpu));
+        assert_eq!(large_v3.default_ep, ExecutionProvider::DirectMl);
+        assert_eq!(large_v3.license, "MIT");
+        assert!(large_v3.attribution_note.is_none());
+        assert_eq!(large_v3.files.len(), 6);
+        assert!(large_v3.total_size_bytes() > 6_000_000_000);
+        assert!(
+            large_v3
+                .files
+                .iter()
+                .any(|f| f.relative_path == "decoder_model_merged.onnx_data")
+        );
     }
 
     #[rstest]
