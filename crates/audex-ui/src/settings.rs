@@ -3946,13 +3946,13 @@ mod tests {
     }
 
     #[test]
-    fn catalog_rows_cover_all_ten_entries_with_required_attributions() {
+    fn catalog_rows_cover_all_fourteen_entries_with_required_attributions() {
         let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
         assert!(form.set_download_progress("sense-voice-cjk-en", 96, 229));
         // Same integer percentage (41%) must report unchanged to avoid redundant listbox rebuilds.
         assert!(!form.set_download_progress("sense-voice-cjk-en", 96, 229));
         let rows = form.catalog_rows();
-        assert_eq!(rows.len(), 10);
+        assert_eq!(rows.len(), 14);
         assert!(
             rows.iter()
                 .any(|r| r.id == "streaming-bilingual-zh-en" && r.is_active)
@@ -4302,7 +4302,7 @@ mod tests {
             assert_eq!(
                 installed.len() + available.len(),
                 default_catalog().len() - 1,
-                "both lists together must partition all 9 non-VAD catalog entries"
+                "both lists together must partition all non-VAD catalog entries"
             );
         }
     }
@@ -4427,7 +4427,7 @@ mod tests {
         for (status, expected_tag) in active_cases {
             form.model_statuses.insert(active_asr_id.clone(), status);
             let available = form.available_model_rows();
-            assert_eq!(available.len(), 6);
+            assert_eq!(available.len(), default_catalog().len() - 1 - 3);
             let active_row = available
                 .iter()
                 .find(|r| r.id == active_asr_id)

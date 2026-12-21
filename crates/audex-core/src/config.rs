@@ -77,6 +77,8 @@ pub enum ModelTier {
     Balanced,
     /// Highest accuracy (`<= 2 GB` VRAM).
     HighAccuracy,
+    /// Optional large discrete GPU tier (`> 2 GB` VRAM, e.g., `<= 4 GB` / `<= 8 GB`).
+    LargeGpu,
 }
 
 /// Legacy `V1` configuration schema preserved for immutable `V1` initialization and
@@ -611,6 +613,81 @@ mod tests {
         assert!(serialized.contains("execution_provider = \"directml\""));
         let parsed = AppConfig::parse_toml(&serialized).expect("parse");
         assert_eq!(parsed, cfg);
+    }
+
+    #[rstest]
+    #[case("distil-whisper-large-v3.5-fp32-gpu")]
+    #[case("whisper-large-v3-fp32-gpu")]
+    fn round_trips_large_gpu_tier_v2_toml(#[case] profile_id: &str) {
+        let cfg = AppConfig {
+            version: 2,
+            model_tier: ModelTier::LargeGpu,
+            active_model_profile: profile_id.to_owned(),
+            execution_provider: ExecutionProvider::DirectMl,
+            ..AppConfig::default()
+        };
+        let serialized = cfg.to_toml_string().expect("serialize large_gpu config");
+        assert!(serialized.contains("model_tier = \"large_gpu\""));
+        let parsed = AppConfig::parse_toml(&serialized).expect("parse large_gpu config");
+        assert_eq!(parsed, cfg);
+    }
+
+    #[rstest]
+    #[case("parakeet-tdt-0.6b-v2-int8", ModelTier::Balanced)]
+    #[case("canary-1b-v2-int8", ModelTier::HighAccuracy)]
+    #[case("distil-whisper-large-v3.5-fp32-gpu", ModelTier::LargeGpu)]
+    #[case("whisper-large-v3-fp32-gpu", ModelTier::LargeGpu)]
+    fn set_active_model_profile_synchronizes_tier_for_new_asr_profiles(
+        #[case] profile_id: &str,
+        #[case] expected_tier: ModelTier,
+    ) {
+        let mut cfg = AppConfig::default();
+        cfg.set_active_model_profile(profile_id)
+            .expect("set valid new ASR profile");
+        assert_eq!(cfg.active_model_profile, profile_id);
+        assert_eq!(cfg.model_tier, expected_tier);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[rstest]
+    #[case(
+        "parakeet-tdt-0.6b-v2-int8",
+        ModelTier::UltraLight,
+        ModelTier::Balanced
+    )]
+    #[case("canary-1b-v2-int8", ModelTier::Balanced, ModelTier::HighAccuracy)]
+    #[case(
+        "distil-whisper-large-v3.5-fp32-gpu",
+        ModelTier::HighAccuracy,
+        ModelTier::LargeGpu
+    )]
+    #[case(
+        "whisper-large-v3-fp32-gpu",
+        ModelTier::HighAccuracy,
+        ModelTier::LargeGpu
+    )]
+    #[case(
+        "streaming-bilingual-zh-en",
+        ModelTier::LargeGpu,
+        ModelTier::UltraLight
+    )]
+    fn rejects_mismatched_tier_for_new_and_large_gpu_profiles(
+        #[case] profile_id: &str,
+        #[case] wrong_tier: ModelTier,
+        #[case] expected_tier: ModelTier,
+    ) {
+        let cfg = AppConfig {
+            model_tier: wrong_tier,
+            active_model_profile: profile_id.to_owned(),
+            ..AppConfig::default()
+        };
+        let err = cfg.validate().expect_err("expected model tier mismatch");
+        assert!(matches!(
+            err,
+            ConfigError::InvalidModelTier { found, expected }
+                if found == wrong_tier && expected == expected_tier
+        ));
+        assert_eq!(err.to_string(), "Invalid model tier.");
     }
 
     #[test]

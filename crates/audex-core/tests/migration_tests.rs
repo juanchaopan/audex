@@ -112,6 +112,7 @@ fn default_v1_to_v2_migration_creates_valid_config_and_is_idempotent() {
 #[case("ultra_light", ModelTier::UltraLight, "streaming-bilingual-zh-en")]
 #[case("balanced", ModelTier::Balanced, "parakeet-tdt-0.6b-v3-int8")]
 #[case("high_accuracy", ModelTier::HighAccuracy, "whisper-base-fp32-gpu")]
+#[case("large_gpu", ModelTier::LargeGpu, "distil-whisper-large-v3.5-fp32-gpu")]
 fn upgrades_preexisting_raw_v1_config_preserving_user_preferences(
     #[case] raw_tier: &str,
     #[case] expected_tier: ModelTier,
@@ -190,6 +191,44 @@ fn persisted_v2_config_with_18pt_font_migrates_idempotently_and_preserves_font_s
     let loaded = AppConfig::load_from_file(&config_path).expect("load persisted v2 config");
     assert_eq!(loaded.subtitle_font_size, 18);
     assert_eq!(loaded, existing_v2);
+}
+
+#[rstest]
+#[case("distil-whisper-large-v3.5-fp32-gpu", ModelTier::LargeGpu)]
+#[case("whisper-large-v3-fp32-gpu", ModelTier::LargeGpu)]
+#[case("parakeet-tdt-0.6b-v2-int8", ModelTier::Balanced)]
+#[case("canary-1b-v2-int8", ModelTier::HighAccuracy)]
+fn persisted_v2_config_with_new_profiles_and_large_gpu_migrates_idempotently(
+    #[case] profile_id: &str,
+    #[case] expected_tier: ModelTier,
+) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let runner = MigrationRunner::default();
+
+    let initial = runner.migrate_up(dir.path()).expect("initial migrate_up");
+    assert_eq!(initial.current_version, 2);
+    assert_eq!(initial.newly_applied, vec![1, 2]);
+
+    let mut cfg = AppConfig::default();
+    cfg.set_active_model_profile(profile_id)
+        .expect("set new profile");
+    assert_eq!(cfg.model_tier, expected_tier);
+
+    let config_path = dir.path().join(CONFIG_FILE_NAME);
+    cfg.save_to_file(&config_path)
+        .expect("save v2 config with new profile");
+
+    // Re-running migrations stays at V2 (no V2 -> V3 bump) and preserves the profile/tier.
+    let rerun = runner
+        .migrate_up(dir.path())
+        .expect("idempotent v2 migrate_up");
+    assert_eq!(rerun.current_version, 2);
+    assert_eq!(rerun.newly_applied, Vec::<u32>::new());
+
+    let loaded = AppConfig::load_from_file(&config_path).expect("reload persisted v2 config");
+    assert_eq!(loaded, cfg);
+    assert_eq!(loaded.active_model_profile, profile_id);
+    assert_eq!(loaded.model_tier, expected_tier);
 }
 
 #[test]

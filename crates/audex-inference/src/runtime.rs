@@ -1335,7 +1335,7 @@ mod tests {
     #[test]
     fn every_catalog_profile_resolves_to_concrete_non_auto_ep() {
         let catalog = default_catalog();
-        assert_eq!(catalog.len(), 10);
+        assert_eq!(catalog.len(), 14);
 
         for profile in catalog {
             for ep in ALL_EPS {

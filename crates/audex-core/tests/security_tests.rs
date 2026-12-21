@@ -163,6 +163,12 @@ fn summarizer_neutralizes_reserved_names_and_traversal_payloads(#[case] maliciou
 #[case(
     "version = 2\nlistening_mode = \"voice_activated\"\nmodel_tier = \"high_accuracy\"\nactive_model_profile = \"streaming-bilingual-zh-en\"\nexecution_provider = \"auto\"\nsubtitle_font_size = 18\nlaunch_at_signin = false\nsession_silence_timeout_secs = 30\nworker_idle_timeout_secs = 60\nenable_remote_diarization = true\nenable_overlap_separation = true\n"
 )]
+#[case(
+    "version = 2\nlistening_mode = \"voice_activated\"\nmodel_tier = \"high_accuracy\"\nactive_model_profile = \"distil-whisper-large-v3.5-fp32-gpu\"\nexecution_provider = \"auto\"\nsubtitle_font_size = 18\nlaunch_at_signin = false\nsession_silence_timeout_secs = 30\nworker_idle_timeout_secs = 60\nenable_remote_diarization = true\nenable_overlap_separation = true\n"
+)]
+#[case(
+    "version = 2\nlistening_mode = \"voice_activated\"\nmodel_tier = \"large_gpu\"\nactive_model_profile = \"canary-1b-v2-int8\"\nexecution_provider = \"auto\"\nsubtitle_font_size = 18\nlaunch_at_signin = false\nsession_silence_timeout_secs = 30\nworker_idle_timeout_secs = 60\nenable_remote_diarization = true\nenable_overlap_separation = true\n"
+)]
 fn malformed_v2_config_returns_typed_error_without_panicking(#[case] raw_toml: &str) {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("config.toml");
@@ -286,6 +292,52 @@ fn scoped_auto_download_permits_only_pinned_verified_silero_vad() {
 }
 
 #[rstest]
+#[case("parakeet-tdt-0.6b-v2-int8")]
+#[case("canary-1b-v2-int8")]
+#[case("distil-whisper-large-v3.5-fp32-gpu")]
+#[case("whisper-large-v3-fp32-gpu")]
+fn new_asr_profiles_pin_immutable_https_artifacts_with_flat_safe_filenames(
+    #[case] profile_id: &str,
+) {
+    let profile = find_profile(profile_id).expect("pinned ASR profile must exist");
+    assert_eq!(profile.kind, ModelKind::Asr);
+    assert!(
+        !is_auto_download_allowed(profile.id),
+        "ASR profile '{}' must never auto-download",
+        profile.id
+    );
+    assert!(
+        is_valid_commit_sha(profile.hf_revision),
+        "profile '{}' must pin an immutable 40-char commit SHA",
+        profile.id
+    );
+    assert_ne!(profile.files, []);
+
+    for file in profile.files {
+        assert!(!file.relative_path.contains('/'));
+        assert!(!file.relative_path.contains('\\'));
+        assert!(!file.relative_path.contains(".."));
+        assert!(!is_windows_reserved_name(file.relative_path));
+        assert!(
+            is_valid_sha256_hex(file.sha256),
+            "artifact '{}' in '{}' must have a valid 64-char SHA-256 hex digest",
+            file.relative_path,
+            profile.id
+        );
+        assert!(file.size_bytes > 0);
+        let url = file.download_url(profile);
+        assert!(
+            url.starts_with("https://huggingface.co/"),
+            "artifact URL must use pinned HTTPS Hugging Face host: {url}"
+        );
+        assert!(
+            !url.contains("/resolve/main/"),
+            "artifact URL must never reference mutable 'main': {url}"
+        );
+    }
+}
+
+#[rstest]
 #[case("")]
 #[case(" ")]
 #[case("silero-vad-v6.3 ")]
@@ -295,6 +347,10 @@ fn scoped_auto_download_permits_only_pinned_verified_silero_vad() {
 #[case("..\\silero-vad-v6.3")]
 #[case("silero-vad-v6.3\0")]
 #[case("streaming-bilingual-zh-en")]
+#[case("parakeet-tdt-0.6b-v2-int8")]
+#[case("canary-1b-v2-int8")]
+#[case("distil-whisper-large-v3.5-fp32-gpu")]
+#[case("whisper-large-v3-fp32-gpu")]
 #[case("remote-diarization-pack")]
 #[case("overlap-convtasnet")]
 #[case("all")]
