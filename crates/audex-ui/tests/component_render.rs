@@ -49,6 +49,11 @@ const OVERLAY_24PT_HIDPI_HEIGHT: u32 = 520;
 const SETTINGS_MODELS_PANEL_WIDTH: u32 = 760;
 const SETTINGS_MODELS_PANEL_HEIGHT: u32 = 580;
 
+// Cross-Windows-build DirectWrite grayscale-AA tolerance for dense text panels
+// (e.g. Windows 11 26200 vs. Windows Server 2025 26100 edge coverage deltas ~21/255).
+const SETTINGS_MODELS_AA_MAX_CHANNEL_DELTA: u8 = 48;
+const SETTINGS_MODELS_AA_MAX_DIFF_RATIO: f64 = 0.015;
+
 fn baseline_path(file_name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
@@ -156,6 +161,136 @@ fn assert_png_matches_baseline(
         );
         panic!(
             "screenshot pixel baseline mismatch for {} ({details}). \
+             If the visual change is intentional, re-run with UPDATE_SCREENSHOTS=1.",
+            path.display()
+        );
+    }
+
+    (actual_w, actual_h, actual_rgba)
+}
+
+fn compare_rgba_with_aa_tolerance(
+    width: u32,
+    height: u32,
+    actual_rgba: &[u8],
+    expected_rgba: &[u8],
+    max_channel_delta: u8,
+    max_diff_ratio: f64,
+) -> Result<(), String> {
+    let total_pixels = (width as usize) * (height as usize);
+    let expected_len = total_pixels * 4;
+    if actual_rgba.len() != expected_rgba.len() || actual_rgba.len() != expected_len {
+        return Err(format!(
+            "buffer length mismatch (expected {expected_len}, actual {}, baseline {})",
+            actual_rgba.len(),
+            expected_rgba.len()
+        ));
+    }
+    if total_pixels == 0 {
+        return Err("image has zero pixels".to_owned());
+    }
+
+    let mut diff_pixels = 0_usize;
+    let mut worst_delta = 0_u8;
+    let mut worst_pixel: Option<(usize, [u8; 4], [u8; 4])> = None;
+
+    for (idx, (actual_px, expected_px)) in actual_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(expected_rgba.as_chunks::<4>().0.iter())
+        .enumerate()
+    {
+        let px_delta = actual_px
+            .iter()
+            .zip(expected_px.iter())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        if px_delta > 0 {
+            diff_pixels += 1;
+            if px_delta > worst_delta {
+                worst_delta = px_delta;
+                worst_pixel = Some((idx, *expected_px, *actual_px));
+            }
+        }
+    }
+
+    let diff_ratio = f64::from(u32::try_from(diff_pixels).expect("diff_pixels fits u32"))
+        / f64::from(u32::try_from(total_pixels).expect("total_pixels fits u32"));
+    if !max_diff_ratio.is_finite()
+        || max_diff_ratio < 0.0
+        || worst_delta > max_channel_delta
+        || diff_ratio > max_diff_ratio
+    {
+        let (x, y, exp_px, act_px) = worst_pixel.map_or((0, 0, [0; 4], [0; 4]), |(idx, e, a)| {
+            (idx % (width as usize), idx / (width as usize), e, a)
+        });
+        return Err(format!(
+            "diff_pixels={diff_pixels}/{total_pixels} ({:.3}%, max {:.3}%), \
+             worst_channel_delta={worst_delta} (max {max_channel_delta}) \
+             at ({x}, {y}): expected {exp_px:?}, got {act_px:?}",
+            diff_ratio * 100.0,
+            max_diff_ratio * 100.0,
+        ));
+    }
+
+    Ok(())
+}
+
+fn assert_png_matches_baseline_with_aa_tolerance(
+    actual_png: &[u8],
+    baseline_file: &str,
+    expected_dims: Option<(u32, u32)>,
+    max_channel_delta: u8,
+    max_diff_ratio: f64,
+) -> (u32, u32, Vec<u8>) {
+    assert!(
+        actual_png.starts_with(&PNG_MAGIC),
+        "rendered output for {baseline_file} must be a valid PNG"
+    );
+
+    let (actual_w, actual_h, actual_rgba) =
+        decode_png_rgba(actual_png).expect("decode rendered PNG");
+    if let Some((exp_w, exp_h)) = expected_dims {
+        assert_eq!((actual_w, actual_h), (exp_w, exp_h));
+    }
+
+    let path = baseline_path(baseline_file);
+    if std::env::var("UPDATE_SCREENSHOTS").ok().as_deref() == Some("1") {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create __screenshots__ directory");
+        }
+        fs::write(&path, actual_png).expect("write updated screenshot baseline");
+        return (actual_w, actual_h, actual_rgba);
+    }
+
+    let expected_png = fs::read(&path).unwrap_or_else(|err| {
+        panic!(
+            "missing screenshot baseline at {}: {err}. Run with UPDATE_SCREENSHOTS=1 to generate it.",
+            path.display()
+        )
+    });
+    let (expected_w, expected_h, expected_rgba) =
+        decode_png_rgba(&expected_png).expect("decode baseline PNG");
+
+    assert_eq!(
+        (actual_w, actual_h),
+        (expected_w, expected_h),
+        "screenshot dimensions mismatch for {} (expected {expected_w}x{expected_h}, got {actual_w}x{actual_h})",
+        path.display()
+    );
+
+    if let Err(details) = compare_rgba_with_aa_tolerance(
+        actual_w,
+        actual_h,
+        &actual_rgba,
+        &expected_rgba,
+        max_channel_delta,
+        max_diff_ratio,
+    ) {
+        panic!(
+            "screenshot AA-tolerant pixel baseline mismatch for {} ({details}). \
              If the visual change is intentional, re-run with UPDATE_SCREENSHOTS=1.",
             path.display()
         );
@@ -768,8 +903,7 @@ fn sample_rtx_4080_adapter() -> GpuAdapterInfo {
     }
 }
 
-#[test]
-fn settings_models_nvidia_cuda_ready_matches_baseline() {
+fn sample_settings_form_nvidia_cuda_ready() -> SettingsFormState {
     let hardware = HardwareProbeResult::from_probe(
         vec![sample_rtx_4080_adapter()],
         true,
@@ -779,7 +913,7 @@ fn settings_models_nvidia_cuda_ready_matches_baseline() {
             installed_bytes: CUDA_RUNTIME_TOTAL_EXTRACTED_BYTES,
         },
     );
-    let form = sample_settings_form_for_gpu_baseline(
+    sample_settings_form_for_gpu_baseline(
         hardware,
         "whisper-large-v3-fp32-gpu",
         &[
@@ -787,48 +921,24 @@ fn settings_models_nvidia_cuda_ready_matches_baseline() {
             "streaming-bilingual-zh-en",
             "remote-diarization-pack",
         ],
-    );
-    let png = render_settings_models_gpu_panel_png(
-        &form,
-        SETTINGS_MODELS_PANEL_WIDTH,
-        SETTINGS_MODELS_PANEL_HEIGHT,
     )
-    .expect("render NVIDIA CUDA Ready panel");
-    assert_png_matches_baseline(
-        &png,
-        "settings_models_nvidia_cuda_ready.png",
-        Some((SETTINGS_MODELS_PANEL_WIDTH, SETTINGS_MODELS_PANEL_HEIGHT)),
-    );
 }
 
-#[test]
-fn settings_models_nvidia_cuda_not_installed_matches_baseline() {
+fn sample_settings_form_nvidia_cuda_not_installed() -> SettingsFormState {
     let hardware = HardwareProbeResult::from_probe(
         vec![sample_rtx_4080_adapter()],
         true,
         true,
         CudaRuntimeState::NotInstalled,
     );
-    let form = sample_settings_form_for_gpu_baseline(
+    sample_settings_form_for_gpu_baseline(
         hardware,
         "streaming-bilingual-zh-en",
         &["streaming-bilingual-zh-en", "whisper-base-fp32-gpu"],
-    );
-    let png = render_settings_models_gpu_panel_png(
-        &form,
-        SETTINGS_MODELS_PANEL_WIDTH,
-        SETTINGS_MODELS_PANEL_HEIGHT,
     )
-    .expect("render NVIDIA CUDA Not Installed panel");
-    assert_png_matches_baseline(
-        &png,
-        "settings_models_nvidia_cuda_not_installed.png",
-        Some((SETTINGS_MODELS_PANEL_WIDTH, SETTINGS_MODELS_PANEL_HEIGHT)),
-    );
 }
 
-#[test]
-fn settings_models_nvidia_cuda_installing_matches_baseline() {
+fn sample_settings_form_nvidia_cuda_installing() -> SettingsFormState {
     let hardware = HardwareProbeResult::from_probe(
         vec![sample_rtx_4080_adapter()],
         true,
@@ -841,26 +951,14 @@ fn settings_models_nvidia_cuda_installing_matches_baseline() {
             total_bytes: Some(CUDA_RUNTIME_TOTAL_ARCHIVE_BYTES),
         },
     );
-    let form = sample_settings_form_for_gpu_baseline(
+    sample_settings_form_for_gpu_baseline(
         hardware,
         "streaming-bilingual-zh-en",
         &["streaming-bilingual-zh-en", "whisper-large-v3-fp32-gpu"],
-    );
-    let png = render_settings_models_gpu_panel_png(
-        &form,
-        SETTINGS_MODELS_PANEL_WIDTH,
-        SETTINGS_MODELS_PANEL_HEIGHT,
     )
-    .expect("render NVIDIA CUDA Installing panel");
-    assert_png_matches_baseline(
-        &png,
-        "settings_models_nvidia_cuda_installing.png",
-        Some((SETTINGS_MODELS_PANEL_WIDTH, SETTINGS_MODELS_PANEL_HEIGHT)),
-    );
 }
 
-#[test]
-fn settings_models_non_nvidia_matches_baseline() {
+fn sample_settings_form_non_nvidia() -> SettingsFormState {
     let hardware = HardwareProbeResult::from_probe(
         vec![GpuAdapterInfo {
             name: "AMD Radeon RX 7800 XT".to_owned(),
@@ -871,20 +969,187 @@ fn settings_models_non_nvidia_matches_baseline() {
         true,
         CudaRuntimeState::NotInstalled,
     );
-    let form = sample_settings_form_for_gpu_baseline(
+    sample_settings_form_for_gpu_baseline(
         hardware,
         "streaming-bilingual-zh-en",
         &["streaming-bilingual-zh-en", "whisper-base-fp32-gpu"],
+    )
+}
+
+#[test]
+fn settings_models_nvidia_cuda_ready_matches_baseline() {
+    let form = sample_settings_form_nvidia_cuda_ready();
+    let png = render_settings_models_gpu_panel_png(
+        &form,
+        SETTINGS_MODELS_PANEL_WIDTH,
+        SETTINGS_MODELS_PANEL_HEIGHT,
+    )
+    .expect("render NVIDIA CUDA Ready panel");
+    assert_png_matches_baseline_with_aa_tolerance(
+        &png,
+        "settings_models_nvidia_cuda_ready.png",
+        Some((SETTINGS_MODELS_PANEL_WIDTH, SETTINGS_MODELS_PANEL_HEIGHT)),
+        SETTINGS_MODELS_AA_MAX_CHANNEL_DELTA,
+        SETTINGS_MODELS_AA_MAX_DIFF_RATIO,
     );
+}
+
+#[test]
+fn settings_models_nvidia_cuda_not_installed_matches_baseline() {
+    let form = sample_settings_form_nvidia_cuda_not_installed();
+    let png = render_settings_models_gpu_panel_png(
+        &form,
+        SETTINGS_MODELS_PANEL_WIDTH,
+        SETTINGS_MODELS_PANEL_HEIGHT,
+    )
+    .expect("render NVIDIA CUDA Not Installed panel");
+    assert_png_matches_baseline_with_aa_tolerance(
+        &png,
+        "settings_models_nvidia_cuda_not_installed.png",
+        Some((SETTINGS_MODELS_PANEL_WIDTH, SETTINGS_MODELS_PANEL_HEIGHT)),
+        SETTINGS_MODELS_AA_MAX_CHANNEL_DELTA,
+        SETTINGS_MODELS_AA_MAX_DIFF_RATIO,
+    );
+}
+
+#[test]
+fn settings_models_nvidia_cuda_installing_matches_baseline() {
+    let form = sample_settings_form_nvidia_cuda_installing();
+    let png = render_settings_models_gpu_panel_png(
+        &form,
+        SETTINGS_MODELS_PANEL_WIDTH,
+        SETTINGS_MODELS_PANEL_HEIGHT,
+    )
+    .expect("render NVIDIA CUDA Installing panel");
+    assert_png_matches_baseline_with_aa_tolerance(
+        &png,
+        "settings_models_nvidia_cuda_installing.png",
+        Some((SETTINGS_MODELS_PANEL_WIDTH, SETTINGS_MODELS_PANEL_HEIGHT)),
+        SETTINGS_MODELS_AA_MAX_CHANNEL_DELTA,
+        SETTINGS_MODELS_AA_MAX_DIFF_RATIO,
+    );
+}
+
+#[test]
+fn settings_models_non_nvidia_matches_baseline() {
+    let form = sample_settings_form_non_nvidia();
     let png = render_settings_models_gpu_panel_png(
         &form,
         SETTINGS_MODELS_PANEL_WIDTH,
         SETTINGS_MODELS_PANEL_HEIGHT,
     )
     .expect("render Non-NVIDIA GPU panel");
-    assert_png_matches_baseline(
+    assert_png_matches_baseline_with_aa_tolerance(
         &png,
         "settings_models_non_nvidia.png",
         Some((SETTINGS_MODELS_PANEL_WIDTH, SETTINGS_MODELS_PANEL_HEIGHT)),
+        SETTINGS_MODELS_AA_MAX_CHANNEL_DELTA,
+        SETTINGS_MODELS_AA_MAX_DIFF_RATIO,
     );
+}
+
+#[test]
+fn settings_models_panel_rendering_is_bit_exact_and_distinguishes_states() {
+    let cases = [
+        (
+            "nvidia_cuda_ready",
+            "settings_models_nvidia_cuda_ready.png",
+            sample_settings_form_nvidia_cuda_ready(),
+        ),
+        (
+            "nvidia_cuda_not_installed",
+            "settings_models_nvidia_cuda_not_installed.png",
+            sample_settings_form_nvidia_cuda_not_installed(),
+        ),
+        (
+            "nvidia_cuda_installing",
+            "settings_models_nvidia_cuda_installing.png",
+            sample_settings_form_nvidia_cuda_installing(),
+        ),
+        (
+            "non_nvidia",
+            "settings_models_non_nvidia.png",
+            sample_settings_form_non_nvidia(),
+        ),
+    ];
+
+    let mut rendered: Vec<(&str, &str, Vec<u8>, Vec<u8>)> = Vec::with_capacity(cases.len());
+    for (name, baseline_file, form) in &cases {
+        let first_png = render_settings_models_gpu_panel_png(
+            form,
+            SETTINGS_MODELS_PANEL_WIDTH,
+            SETTINGS_MODELS_PANEL_HEIGHT,
+        )
+        .expect("first render must succeed");
+        let second_png = render_settings_models_gpu_panel_png(
+            form,
+            SETTINGS_MODELS_PANEL_WIDTH,
+            SETTINGS_MODELS_PANEL_HEIGHT,
+        )
+        .expect("second render must succeed");
+
+        let (w1, h1, rgba1) = decode_png_rgba(&first_png).expect("decode first render");
+        let (w2, h2, rgba2) = decode_png_rgba(&second_png).expect("decode second render");
+        assert_eq!(
+            (w1, h1),
+            (SETTINGS_MODELS_PANEL_WIDTH, SETTINGS_MODELS_PANEL_HEIGHT)
+        );
+        assert_eq!(
+            (w2, h2),
+            (SETTINGS_MODELS_PANEL_WIDTH, SETTINGS_MODELS_PANEL_HEIGHT)
+        );
+        let differing_pixels = rgba1
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(rgba2.as_chunks::<4>().0.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(
+            differing_pixels, 0,
+            "rendering {name} twice must produce 100% bit-for-bit identical RGBA pixels"
+        );
+
+        rendered.push((name, baseline_file, first_png, rgba1));
+    }
+
+    let updating_screenshots = std::env::var("UPDATE_SCREENSHOTS").ok().as_deref() == Some("1");
+    for (i, (name_i, _, png_i, rgba_i)) in rendered.iter().enumerate() {
+        for (j, (name_j, baseline_j, _, rgba_j)) in rendered.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            assert_ne!(
+                rgba_i, rgba_j,
+                "rendered states {name_i} and {name_j} must be visually distinct"
+            );
+            assert!(
+                compare_rgba_with_aa_tolerance(
+                    SETTINGS_MODELS_PANEL_WIDTH,
+                    SETTINGS_MODELS_PANEL_HEIGHT,
+                    rgba_i,
+                    rgba_j,
+                    SETTINGS_MODELS_AA_MAX_CHANNEL_DELTA,
+                    SETTINGS_MODELS_AA_MAX_DIFF_RATIO,
+                )
+                .is_err(),
+                "AA tolerance must reject state {name_i} compared against {name_j}"
+            );
+            if !updating_screenshots {
+                let cross_result = std::panic::catch_unwind(|| {
+                    assert_png_matches_baseline_with_aa_tolerance(
+                        png_i,
+                        baseline_j,
+                        Some((SETTINGS_MODELS_PANEL_WIDTH, SETTINGS_MODELS_PANEL_HEIGHT)),
+                        SETTINGS_MODELS_AA_MAX_CHANNEL_DELTA,
+                        SETTINGS_MODELS_AA_MAX_DIFF_RATIO,
+                    );
+                });
+                assert!(
+                    cross_result.is_err(),
+                    "assert_png_matches_baseline_with_aa_tolerance must reject state {name_i} against baseline {baseline_j}"
+                );
+            }
+        }
+    }
 }
