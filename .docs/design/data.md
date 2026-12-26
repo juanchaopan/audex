@@ -47,7 +47,7 @@
 
 - Active downloads write to `<file>.part` and verify SHA-256 before atomic rename to the final filename. Large multi-gigabyte external-weight artifacts (`encoder_model.onnx_data`, `decoder_model_merged.onnx_data`) are streamed and verified against their exact pinned `size_bytes` (`u64`) and `sha256` directly in the flat profile directory so ONNX Runtime resolves external weights cleanly without subdirectories.
 - Canceled or failed downloads delete `.part` files immediately without touching existing installed models.
-- `Rebuild Cache` removes all subdirectories under a marked cache directory and recreates `.audex-cache-marker`.
+- `Rebuild Cache` removes all subdirectories under a marked model cache directory (`%LOCALAPPDATA%\Audex\models\`) and recreates `.audex-cache-marker`. It intentionally leaves `%LOCALAPPDATA%\Audex\runtimes\cuda\` untouched so clearing model caches does not accidentally delete a `1.54 GiB` CUDA runtime pack.
 - The speaker diarization add-on retains its catalog directory ID `remote-diarization-pack` so existing user caches remain valid without re-downloading.
 
 ## 3. Pinned Model Catalog (from Spikes `#3`, `#21`, & `#31`)
@@ -100,4 +100,68 @@ Model: Streaming Bilingual EN/ZH
 - Every finalized utterance line is flushed to disk immediately upon finalization.
 - Zero raw audio samples are ever written to disk.
 
-Last changed: #31 (2026-12-21)
+## 5. Isolated On-Demand CUDA Runtime Pack (`%LOCALAPPDATA%\Audex\runtimes\cuda\`)
+
+The default `.msi` and `.zip` installers bundle only `onnxruntime-directml 1.24.4` (`onnxruntime.dll` + `DirectML.dll`, ~24 MB) and never bundle NVIDIA CUDA or cuDNN binaries. On NVIDIA GPU machines, users may explicitly install or offline-import an isolated, SHA-256-verified CUDA runtime pack into `%LOCALAPPDATA%\Audex\runtimes\cuda\` without UAC elevation, `PATH` edits, or writes to `C:\Program Files\Audex\`.
+
+```text
+%LOCALAPPDATA%\Audex\runtimes\
+  cuda\                          # Atomic promoted install directory (deleted by CUDA Delete action)
+    manifest.json                # Pack version, installed DLL count, verified SHA-256 & byte size per DLL
+    onnxruntime.dll
+    onnxruntime_providers_shared.dll
+    onnxruntime_providers_cuda.dll
+    cudart64_12.dll
+    cublas64_12.dll
+    cublasLt64_12.dll
+    cufft64_11.dll
+    cudnn64_9.dll
+    cudnn_graph64_9.dll
+    cudnn_ops64_9.dll
+    cudnn_heuristic64_9.dll
+    cudnn_engines_precompiled64_9.dll
+    cudnn_engines_runtime_compiled64_9.dll
+    cudnn_cnn64_9.dll
+```
+
+### Pinned Official Upstream Archives (`1,538.30 MiB` / `1,613,020,677 B` total download)
+
+| Archive | Version | Official Login-Free URL | Archive Size | Archive SHA-256 |
+|---|---|---|---:|---|
+| `Microsoft.ML.OnnxRuntime.Gpu.Windows` (NuGet) | `1.24.4` | `https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.gpu.windows/1.24.4/microsoft.ml.onnxruntime.gpu.windows.1.24.4.nupkg` | `172,417,405 B` (`164.43 MiB`) | `e897a13d318483e71e1eef91005634846201ab50bc6a582ae913dc5a6ccc0240` |
+| NVIDIA `cuda_cudart` | `12.8.90` | `https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.8.90-archive.zip` | `3,040,121 B` (`2.90 MiB`) | `4a39058fd8519444a81cfc7ae055d136f48d1a31ffa41ae255b35b2edd61e13b` |
+| NVIDIA `libcublas` | `12.8.4.1` | `https://developer.download.nvidia.com/compute/cuda/redist/libcublas/windows-x86_64/libcublas-windows-x86_64-12.8.4.1-archive.zip` | `563,661,440 B` (`537.55 MiB`) | `57a470112cec7e112c95253dde8b3c7184d795dbd92b0bde77a4cb7f8c94c8aa` |
+| NVIDIA `libcufft` | `11.3.3.83` | `https://developer.download.nvidia.com/compute/cuda/redist/libcufft/windows-x86_64/libcufft-windows-x86_64-11.3.3.83-archive.zip` | `190,567,679 B` (`181.74 MiB`) | `cc6e0ba958cf23387b462017a24464c72bd901549046133f3d1ebcc3d7444c90` |
+| NVIDIA `cudnn` (CUDA 12) | `9.10.2.21` | `https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/windows-x86_64/cudnn-windows-x86_64-9.10.2.21_cuda12-archive.zip` | `683,334,032 B` (`651.68 MiB`) | `c1a4567d822ebda7373fa1f19255dff4942302de741f830160b6c7d1fb31af23` |
+
+### Pinned Extracted DLLs (`14` DLLs, `1,983.55 MiB` / `2,079,901,176 B`; omits `269.36 MiB` `cudnn_adv64_9.dll`)
+
+| DLL Filename | Source Archive | Extracted Size | Extracted SHA-256 |
+|---|---|---:|---|
+| `onnxruntime.dll` | ORT GPU `1.24.4` | `14,430,752 B` | `3b46571d12a9567791a42a2b2967a79c4e2e957aacdba09a2ddb4fb391707baa` |
+| `onnxruntime_providers_shared.dll` | ORT GPU `1.24.4` | `22,040 B` | `1bcbad19d14bc8395c1422c752e9e4cdd79e316e2582cdcd767bb8f500cdae99` |
+| `onnxruntime_providers_cuda.dll` | ORT GPU `1.24.4` | `275,606,552 B` | `ce1c698cae708fd4ed9ab36eddf256213df40779d0806d20f32132c5d422da72` |
+| `cudart64_12.dll` | `cuda_cudart 12.8.90` | `573,952 B` | `c2c9a9c22a9bcba90e261825968836787b331038047a26770cffb7a583c28344` |
+| `cublas64_12.dll` | `libcublas 12.8.4.1` | `113,716,224 B` | `9513540e4ec4c51ee9e7304138c2cc255c29a8c181f9e80c38efa25738becd99` |
+| `cublasLt64_12.dll` | `libcublas 12.8.4.1` | `674,667,520 B` | `b199d1ff892a81b7fd3d57ba1781549609b41500b36008fef326038393ad46c7` |
+| `cufft64_11.dll` | `libcufft 11.3.3.83` | `276,121,600 B` | `f4fea9227b14843894ad5436725f9638b172171142c95291fc6ae7a493248221` |
+| `cudnn64_9.dll` | `cudnn 9.10.2.21` | `266,288 B` | `9edbcdff73b0af070eb160b2ce66e59feca04aa017351d8eedcc5e8e149967d2` |
+| `cudnn_graph64_9.dll` | `cudnn 9.10.2.21` | `2,420,256 B` | `a933efeb280a3252297f92d79f7e83003bcbc6f665872d11645d1dbbab9cb598` |
+| `cudnn_ops64_9.dll` | `cudnn 9.10.2.21` | `126,508,576 B` | `851d8f4191a24b322b0be738d191a3159455f0da4db47a19f5cc7ad6e55edf61` |
+| `cudnn_heuristic64_9.dll` | `cudnn 9.10.2.21` | `56,823,328 B` | `458175f12771a35de0ea39c04250d727c2424d42a7ffe0bc987ae81204748fba` |
+| `cudnn_engines_precompiled64_9.dll` | `cudnn 9.10.2.21` | `513,926,688 B` | `ebc2c1f74366b029a4350f7f9a3b109ccd5aa9b4ae02527950793dd29f7b74fb` |
+| `cudnn_engines_runtime_compiled64_9.dll` | `cudnn 9.10.2.21` | `20,201,008 B` | `93ab6351ca0f2b6ca842f83d284e56c427525778c14657229801a13cf8121bd8` |
+| `cudnn_cnn64_9.dll` | `cudnn 9.10.2.21` | `4,618,272 B` | `3f03dec3b81f137f049e1d1c06ff469248eef54ff9424b3b9045fc0f69559d1a` |
+
+- Active installs stream each archive to a staging directory (`%LOCALAPPDATA%\Audex\runtimes\.staging-<id>\`), verify the archive SHA-256 before opening the ZIP, extract only the allowlisted `.dll` basenames (rejecting any path traversal / zip-slip entry), verify every extracted DLL's pinned SHA-256 and byte size, write `manifest.json`, and atomically promote the staging folder to `%LOCALAPPDATA%\Audex\runtimes\cuda\`.
+- Zero-network offline import accepts **either** a folder containing the 14 extracted `.dll` files directly **or** a folder containing the 5 official `.nupkg`/`.zip` archives, enforcing the exact same pinned SHA-256 checks before atomic promotion.
+- Compatibility floor: Windows NVIDIA driver `>= 528.33` (R525+ CUDA 12 Minor Version Compatibility; verified on `555.97`) and NVIDIA Turing (RTX 20-series / Compute Capability 7.5+) or newer.
+
+### Hardware & Provider Probe Model (`audex-core::hardware`)
+
+- `GpuVendor`: `Nvidia` (`0x10DE`), `Amd` (`0x1002`), `Intel` (`0x8086`), `Other(u32)`.
+- `GpuAdapterInfo`: `{ name: String, vendor: GpuVendor, dedicated_vram_bytes: u64 }` (software/WARP adapters excluded).
+- `CudaRuntimeState`: `NotInstalled`, `Installing { stage: String, archive_index: usize, archive_count: usize, bytes_downloaded: u64, total_bytes: Option<u64> }`, `Ready { version: String, installed_bytes: u64 }`, `Error(String)`.
+- `HardwareProbeResult`: `{ adapters: Vec<GpuAdapterInfo>, has_nvidia_gpu: bool, has_nvidia_driver: bool, directml_available: bool, cuda_runtime: CudaRuntimeState }`.
+
+Last changed: #38 (2026-12-26)
