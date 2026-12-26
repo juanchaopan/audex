@@ -18,10 +18,13 @@ sha2.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 ureq.workspace = true
+zip.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
     "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_System_JobObjects",

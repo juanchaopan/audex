@@ -9,6 +9,7 @@
 //! isolated user-initiated [`downloader`] module.
 
 pub mod asr;
+pub mod cuda_runtime;
 pub mod diarization;
 pub mod downloader;
 pub mod features;

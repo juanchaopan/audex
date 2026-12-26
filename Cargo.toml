@@ -35,6 +35,7 @@ ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "l
 rustfft = "6.4.1"
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "platform-verifier", "socks-proxy", "gzip"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 # Build dependencies
 winresource = { version = "0.1.34", default-features = false }
