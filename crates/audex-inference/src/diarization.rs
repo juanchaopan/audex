@@ -16,9 +16,7 @@
 
 use std::path::Path;
 
-use audex_core::catalog::{
-    ExecutionProvider, OVERLAP_SEPARATION_PROFILE_ID, REMOTE_DIARIZATION_PROFILE_ID,
-};
+use audex_core::catalog::{ExecutionProvider, REMOTE_DIARIZATION_PROFILE_ID};
 use audex_core::ports::{AudioSource, SpeakerLabel};
 use ort::session::Session;
 use ort::value::{Outlet, TensorRef, ValueType};
@@ -26,8 +24,8 @@ use tracing::{debug, info, warn};
 
 use crate::features::{FbankConfig, argmax_f32, extract_kaldi_fbank_flat};
 use crate::runtime::{
-    InferenceError, build_session, build_session_with_fallback_chain, is_directml_available,
-    resolve_execution_provider, session_run_err,
+    InferenceError, build_session, build_session_with_fallback_chain,
+    resolve_convtasnet_ep_plan_live, resolve_execution_provider, session_run_err,
 };
 
 /// Default cosine-similarity threshold for assigning an embedding to an existing speaker cluster.
@@ -462,7 +460,7 @@ impl SpeakerEmbedder for OnnxSpeakerEmbedder {
     }
 }
 
-/// ONNX Runtime `Conv-TasNet` 2-speaker overlap separator (`DirectML` / `CUDA` -> `CPU` fallback).
+/// ONNX Runtime `Conv-TasNet` 2-speaker overlap separator (`CUDA` / `DirectML` -> `CPU` fallback).
 #[derive(Debug)]
 pub struct OnnxConvTasNetSeparator {
     session: Session,
@@ -471,18 +469,12 @@ pub struct OnnxConvTasNetSeparator {
     fallback_reason: Option<String>,
 }
 
-fn convtasnet_secondary_ep(
-    primary_ep: ExecutionProvider,
-    directml_available: bool,
-) -> Option<ExecutionProvider> {
-    (primary_ep == ExecutionProvider::Cuda && directml_available)
-        .then_some(ExecutionProvider::DirectMl)
-}
-
 impl OnnxConvTasNetSeparator {
-    /// Loads `convtasnet_16k.onnx` using the overlap-separation execution provider policy.
+    /// Loads `convtasnet_16k.onnx` using the live overlap-separation execution provider policy
+    /// ([`crate::runtime::resolve_convtasnet_ep_plan_live`]).
     ///
-    /// When `requested_ep` is `CUDA` and `DirectML` is available, attempts `CUDA -> DirectML -> CPU`
+    /// In `Auto` mode selects `CUDA` if CUDA pre-flight passes, else `DirectML` if available, else
+    /// `CPU`. When `CUDA` is primary and `DirectML` is available, attempts `CUDA -> DirectML -> CPU`
     /// per `.docs/design/rules.md`.
     pub fn load(
         model_path: &Path,
@@ -493,12 +485,7 @@ impl OnnxConvTasNetSeparator {
                 path: model_path.to_path_buf(),
             });
         }
-        let plan = resolve_execution_provider(OVERLAP_SEPARATION_PROFILE_ID, requested_ep);
-        let secondary_ep = if plan.primary_ep == ExecutionProvider::Cuda {
-            convtasnet_secondary_ep(plan.primary_ep, is_directml_available()?)
-        } else {
-            None
-        };
+        let (plan, secondary_ep) = resolve_convtasnet_ep_plan_live(requested_ep)?;
         let built = build_session_with_fallback_chain(model_path, &plan, secondary_ep)?;
         let input_name = built
             .session
@@ -1467,19 +1454,34 @@ mod tests {
 
     #[test]
     fn convtasnet_cuda_uses_directml_secondary_fallback_when_available() {
+        use crate::runtime::resolve_convtasnet_ep_plan;
+
         assert_eq!(
-            convtasnet_secondary_ep(ExecutionProvider::Cuda, true),
+            resolve_convtasnet_ep_plan(ExecutionProvider::Cuda, false, true).1,
             Some(ExecutionProvider::DirectMl)
         );
         assert_eq!(
-            convtasnet_secondary_ep(ExecutionProvider::Cuda, false),
+            resolve_convtasnet_ep_plan(ExecutionProvider::Cuda, false, false).1,
             None
         );
         assert_eq!(
-            convtasnet_secondary_ep(ExecutionProvider::DirectMl, true),
-            None
+            resolve_convtasnet_ep_plan(ExecutionProvider::Auto, true, false)
+                .0
+                .primary_ep,
+            ExecutionProvider::Cuda
         );
-        assert_eq!(convtasnet_secondary_ep(ExecutionProvider::Cpu, true), None);
+        assert_eq!(
+            resolve_convtasnet_ep_plan(ExecutionProvider::Auto, false, true)
+                .0
+                .primary_ep,
+            ExecutionProvider::DirectMl
+        );
+        assert_eq!(
+            resolve_convtasnet_ep_plan(ExecutionProvider::Auto, false, false)
+                .0
+                .primary_ep,
+            ExecutionProvider::Cpu
+        );
 
         let err = OnnxConvTasNetSeparator::load(
             Path::new("C:/nonexistent_audex_dir/convtasnet_16k.onnx"),

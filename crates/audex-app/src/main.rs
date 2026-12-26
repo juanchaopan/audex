@@ -13,6 +13,7 @@ use anyhow::{Context, Result, bail};
 use audex_audio::DualStubAudioCapture;
 use audex_core::cache::rebuild_model_cache;
 use audex_core::config::{AppConfig, CONFIG_FILE_NAME};
+use audex_core::hardware::validate_cuda_runtime_dir;
 use audex_core::migrations::MigrationRunner;
 use audex_core::pipeline::{SessionCoordinator, SessionPaths};
 use audex_core::ports::{
@@ -42,6 +43,15 @@ struct CliOptions {
     action: CliAction,
     config_dir: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
+    runtimes_dir: Option<PathBuf>,
+}
+
+#[allow(clippy::struct_field_names)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AppDirs {
+    pub config_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    pub runtimes_dir: PathBuf,
 }
 
 fn set_action(current: &mut Option<CliAction>, next: CliAction, flag: &str) -> Result<()> {
@@ -69,6 +79,7 @@ where
     let mut action: Option<CliAction> = None;
     let mut config_dir: Option<PathBuf> = None;
     let mut cache_dir: Option<PathBuf> = None;
+    let mut runtimes_dir: Option<PathBuf> = None;
     let mut iter = args.into_iter().skip(1);
 
     while let Some(arg) = iter.next() {
@@ -88,6 +99,7 @@ where
             }
             "--config-dir" => config_dir = Some(parse_dir_arg("--config-dir", &mut iter)?),
             "--cache-dir" => cache_dir = Some(parse_dir_arg("--cache-dir", &mut iter)?),
+            "--runtimes-dir" => runtimes_dir = Some(parse_dir_arg("--runtimes-dir", &mut iter)?),
             other => bail!("unknown argument: {other}"),
         }
     }
@@ -96,26 +108,50 @@ where
         action: action.unwrap_or_default(),
         config_dir,
         cache_dir,
+        runtimes_dir,
     })
 }
 
-fn resolve_dirs(opts: &CliOptions) -> Result<(PathBuf, PathBuf)> {
-    if let (Some(config_dir), Some(cache_dir)) = (&opts.config_dir, &opts.cache_dir) {
-        return Ok((config_dir.clone(), cache_dir.clone()));
-    }
+fn resolve_dirs(opts: &CliOptions) -> Result<AppDirs> {
+    let base_dirs =
+        if opts.config_dir.is_none() || opts.cache_dir.is_none() || opts.runtimes_dir.is_none() {
+            Some(BaseDirs::new().context("failed to resolve Windows application directories")?)
+        } else {
+            None
+        };
 
-    let base_dirs = BaseDirs::new().context("failed to resolve Windows application directories")?;
+    let config_dir = opts.config_dir.clone().unwrap_or_else(|| {
+        base_dirs
+            .as_ref()
+            .expect("base_dirs resolved when config_dir omitted")
+            .config_dir()
+            .join("Audex")
+    });
+    let cache_dir = opts.cache_dir.clone().unwrap_or_else(|| {
+        base_dirs
+            .as_ref()
+            .expect("base_dirs resolved when cache_dir omitted")
+            .cache_dir()
+            .join("Audex")
+            .join("models")
+    });
+    let runtimes_dir = opts.runtimes_dir.clone().unwrap_or_else(|| {
+        base_dirs
+            .as_ref()
+            .expect("base_dirs resolved when runtimes_dir omitted")
+            .data_local_dir()
+            .join("Audex")
+            .join("runtimes")
+    });
 
-    let config_dir = opts
-        .config_dir
-        .clone()
-        .unwrap_or_else(|| base_dirs.config_dir().join("Audex"));
-    let cache_dir = opts
-        .cache_dir
-        .clone()
-        .unwrap_or_else(|| base_dirs.cache_dir().join("Audex").join("models"));
+    validate_cuda_runtime_dir(&runtimes_dir)
+        .map_err(|reason| anyhow::anyhow!("invalid --runtimes-dir: {reason}"))?;
 
-    Ok((config_dir, cache_dir))
+    Ok(AppDirs {
+        config_dir,
+        cache_dir,
+        runtimes_dir,
+    })
 }
 
 fn init_tracing(stderr_only: bool) {
@@ -467,7 +503,7 @@ fn main() -> Result<()> {
     }
 
     init_tracing(false);
-    let (config_dir, cache_dir) = resolve_dirs(&opts)?;
+    let dirs = resolve_dirs(&opts)?;
 
     match opts.action {
         CliAction::Version | CliAction::InferenceWorker => {
@@ -475,24 +511,28 @@ fn main() -> Result<()> {
         }
         CliAction::Migrate => {
             let report = MigrationRunner::default()
-                .migrate_up(&config_dir)
+                .migrate_up(&dirs.config_dir)
                 .context("failed to run local config migrations")?;
             info!(
                 schema_version = report.current_version,
                 newly_applied = ?report.newly_applied,
-                config_dir = %config_dir.display(),
+                config_dir = %dirs.config_dir.display(),
                 "migrations complete"
             );
             Ok(())
         }
         CliAction::RebuildCache => {
+            // `--rebuild-cache` clears ONLY `cache_dir` (`%LOCALAPPDATA%\Audex\models\`) and
+            // intentionally never touches `dirs.runtimes_dir` (`%LOCALAPPDATA%\Audex\runtimes\`).
             let marker =
-                rebuild_model_cache(&cache_dir).context("failed to rebuild model cache")?;
+                rebuild_model_cache(&dirs.cache_dir).context("failed to rebuild model cache")?;
             info!(marker = %marker.display(), "model cache rebuilt");
             Ok(())
         }
-        CliAction::Smoke => run_smoke(&config_dir),
-        CliAction::Run => runtime::run_desktop_runtime(&config_dir, &cache_dir),
+        CliAction::Smoke => run_smoke(&dirs.config_dir),
+        CliAction::Run => {
+            runtime::run_desktop_runtime(&dirs.config_dir, &dirs.cache_dir, &dirs.runtimes_dir)
+        }
     }
 }
 
@@ -567,6 +607,11 @@ mod tests {
             vec!["audex", "--cache-dir", "   "],
             vec!["audex", "--cache-dir", " \t "],
             vec!["audex", "--cache-dir", "--migrate"],
+            vec!["audex", "--runtimes-dir"],
+            vec!["audex", "--runtimes-dir", ""],
+            vec!["audex", "--runtimes-dir", "   "],
+            vec!["audex", "--runtimes-dir", " \t "],
+            vec!["audex", "--runtimes-dir", "--smoke"],
         ] {
             assert!(
                 parse_args(to_args(&args)).is_err(),
@@ -576,30 +621,90 @@ mod tests {
     }
 
     #[test]
+    fn parse_args_accepts_runtimes_dir_modifier() {
+        let parsed = parse_args(to_args(&[
+            "audex",
+            "--runtimes-dir",
+            r"D:\Portable\Audex\runtimes",
+            "--smoke",
+        ]))
+        .expect("parse --runtimes-dir");
+        assert_eq!(parsed.action, CliAction::Smoke);
+        assert_eq!(
+            parsed.runtimes_dir,
+            Some(PathBuf::from(r"D:\Portable\Audex\runtimes"))
+        );
+    }
+
+    #[test]
     fn resolve_dirs_uses_architecture_defaults_and_explicit_overrides() {
         let explicit = CliOptions {
             action: CliAction::Run,
             config_dir: Some(PathBuf::from("C:\\Custom\\Config")),
             cache_dir: Some(PathBuf::from("C:\\Custom\\Models")),
+            runtimes_dir: Some(PathBuf::from("C:\\Custom\\Runtimes")),
         };
-        let (cfg, cache) = resolve_dirs(&explicit).expect("explicit dirs");
-        assert_eq!(cfg, PathBuf::from("C:\\Custom\\Config"));
-        assert_eq!(cache, PathBuf::from("C:\\Custom\\Models"));
+        let dirs = resolve_dirs(&explicit).expect("explicit dirs");
+        assert_eq!(dirs.config_dir, PathBuf::from("C:\\Custom\\Config"));
+        assert_eq!(dirs.cache_dir, PathBuf::from("C:\\Custom\\Models"));
+        assert_eq!(dirs.runtimes_dir, PathBuf::from("C:\\Custom\\Runtimes"));
 
         let defaults = CliOptions::default();
-        let (def_cfg, def_cache) = resolve_dirs(&defaults).expect("default dirs");
-        assert_eq!(def_cfg.file_name().and_then(|n| n.to_str()), Some("Audex"));
+        let def_dirs = resolve_dirs(&defaults).expect("default dirs");
         assert_eq!(
-            def_cache.file_name().and_then(|n| n.to_str()),
+            def_dirs.config_dir.file_name().and_then(|n| n.to_str()),
+            Some("Audex")
+        );
+        assert_eq!(
+            def_dirs.cache_dir.file_name().and_then(|n| n.to_str()),
             Some("models")
         );
         assert_eq!(
-            def_cache
+            def_dirs
+                .cache_dir
                 .parent()
                 .and_then(|p| p.file_name())
                 .and_then(|n| n.to_str()),
             Some("Audex")
         );
+        assert_eq!(
+            def_dirs.runtimes_dir.file_name().and_then(|n| n.to_str()),
+            Some("runtimes")
+        );
+        assert_eq!(
+            def_dirs
+                .runtimes_dir
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str()),
+            Some("Audex")
+        );
+        assert_eq!(def_dirs.runtimes_dir.parent(), def_dirs.cache_dir.parent());
+    }
+
+    #[test]
+    fn resolve_dirs_rejects_unsafe_runtimes_dir_paths() {
+        for unsafe_path in [
+            r"relative\runtimes",
+            r"\\server\share\runtimes",
+            r"C:\Audex\..\Other",
+            r"C:\CON\runtimes",
+            r"C:\",
+        ] {
+            let opts = CliOptions {
+                action: CliAction::Run,
+                config_dir: Some(PathBuf::from(r"C:\Custom\Config")),
+                cache_dir: Some(PathBuf::from(r"C:\Custom\Models")),
+                runtimes_dir: Some(PathBuf::from(unsafe_path)),
+            };
+            let err = resolve_dirs(&opts).expect_err(&format!(
+                "must reject unsafe --runtimes-dir '{unsafe_path}'"
+            ));
+            assert!(
+                err.to_string().contains("--runtimes-dir"),
+                "unexpected error for '{unsafe_path}': {err}"
+            );
+        }
     }
 
     fn assert_never_attaches_for_all_stdio_states(action: CliAction) {

@@ -13,6 +13,7 @@
 
 pub mod overlay;
 pub mod settings;
+mod settings_render;
 pub mod tray;
 mod win_util;
 
@@ -23,6 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use audex_core::config::{AppConfig, ListeningMode};
+use audex_core::hardware::HardwareProbeResult;
 use audex_core::ports::{
     OverlayPresenter, PortError, SubtitleSnapshot, TrayNotification, TrayNotifier, TrayState,
 };
@@ -44,8 +46,8 @@ pub use overlay::{
     render_subtitle_snapshot_png, render_subtitle_surface_png,
 };
 pub use settings::{
-    AudioLevelsSnapshot, CatalogRowView, DownloadButtonState, ExplorerRevealTarget,
-    ModelInstallStatus, ModelsSelectionView, SETTINGS_LOGICAL_CLIENT_HEIGHT,
+    AudioLevelsSnapshot, CatalogRowView, CudaPackRowView, DownloadButtonState,
+    ExplorerRevealTarget, ModelInstallStatus, ModelsSelectionView, SETTINGS_LOGICAL_CLIENT_HEIGHT,
     SETTINGS_LOGICAL_CLIENT_WIDTH, SettingsFormState, SettingsTab, SettingsValidation, VadRowView,
     Win32SettingsWindow, build_explorer_select_args, compute_settings_outer_size,
     compute_settings_outer_size_for_work_area, dbfs_to_meter_percent, format_disk_size_mb,
@@ -53,6 +55,7 @@ pub use settings::{
     progress_percent, resolve_explorer_reveal_target, reveal_transcript_in_explorer_maximized,
     scale_logical_px,
 };
+pub use settings_render::render_settings_models_gpu_panel_png;
 pub use tray::{
     ALL_TRAY_STATES, Win32TrayHost, create_tray_hicon, create_tray_hicon_sized,
     format_toggle_listening_label, format_tray_menu_status_header, render_tray_icon_rgba,
@@ -92,6 +95,9 @@ pub enum UiCommand {
     /// Updates only the active ASR profile in `Settings -> Models` without overwriting unsaved
     /// draft edits on other Settings tabs.
     UpdateActiveModelProfile(String),
+    /// Updates detected GPU adapter, execution provider availability, and isolated CUDA runtime
+    /// pack state in `Settings -> Models`.
+    UpdateHardwareStatus(HardwareProbeResult),
     /// Shows and focuses the native 3-tab Settings window.
     ShowSettingsWindow,
     /// Cleanly exits the Win32 UI message loop.
@@ -115,6 +121,14 @@ pub enum UiEvent {
     ImportOfflineFolder(PathBuf),
     /// User clicked `Rebuild Cache` in `Settings -> Models`.
     RebuildCache,
+    /// User clicked `Install` or `Retry` for the isolated CUDA runtime pack in `Settings -> Models`.
+    InstallCudaRuntime,
+    /// User clicked `Cancel` while installing the isolated CUDA runtime pack.
+    CancelCudaRuntimeInstall,
+    /// User selected a local folder via `Import Offline Folder...` for the isolated CUDA runtime pack.
+    ImportCudaRuntimeOffline(PathBuf),
+    /// User clicked `Delete` for the installed isolated CUDA runtime pack.
+    DeleteCudaRuntime,
     /// User clicked `Open Output Folder` in the tray menu (`None`) or `Open Folder` in Settings
     /// (`Some(path)` with the currently valid browsed directory or resolved default).
     OpenOutputFolder(Option<PathBuf>),
@@ -407,6 +421,12 @@ impl UiHandle {
         self.send(UiCommand::UpdateActiveModelProfile(profile_id.into()))
     }
 
+    /// Updates detected GPU, execution provider availability, and isolated CUDA runtime pack state
+    /// in `Settings -> Models`.
+    pub fn update_hardware_status(&self, hardware: HardwareProbeResult) -> Result<(), UiError> {
+        self.send(UiCommand::UpdateHardwareStatus(hardware))
+    }
+
     /// Shows and focuses the Settings window.
     pub fn show_settings(&self) -> Result<(), UiError> {
         self.send(UiCommand::ShowSettingsWindow)
@@ -591,6 +611,9 @@ fn drain_ui_commands(
             }
             Ok(UiCommand::UpdateActiveModelProfile(profile_id)) => {
                 settings.update_active_model_profile(&profile_id);
+            }
+            Ok(UiCommand::UpdateHardwareStatus(hardware)) => {
+                settings.update_hardware_status(hardware);
             }
             Ok(UiCommand::ShowSettingsWindow) => {
                 settings.show_and_focus();
@@ -785,6 +808,32 @@ mod tests {
         assert!(matches!(
             loop_rx.try_recv_command(),
             Ok(UiCommand::UpdateActiveModelProfile(ref id)) if id == "parakeet-tdt-0.6b-v3-int8"
+        ));
+    }
+
+    #[test]
+    fn ui_handle_enqueues_update_hardware_status_command() {
+        use audex_core::hardware::{CudaRuntimeState, GpuAdapterInfo, GpuVendor};
+
+        let (handle, loop_rx, _event_tx, _event_rx) = UiHandle::create_channels(8);
+        let probe = HardwareProbeResult::from_probe(
+            vec![GpuAdapterInfo {
+                name: "NVIDIA GeForce RTX 4080 Laptop GPU".to_owned(),
+                vendor: GpuVendor::Nvidia,
+                dedicated_vram_bytes: 12 * 1024 * 1024 * 1024,
+            }],
+            true,
+            true,
+            CudaRuntimeState::NotInstalled,
+        );
+
+        handle
+            .update_hardware_status(probe.clone())
+            .expect("enqueue hardware status update");
+
+        assert!(matches!(
+            loop_rx.try_recv_command(),
+            Ok(UiCommand::UpdateHardwareStatus(ref received)) if received == &probe
         ));
     }
 }

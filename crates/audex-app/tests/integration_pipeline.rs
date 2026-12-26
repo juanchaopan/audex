@@ -12,20 +12,26 @@
 use std::collections::VecDeque;
 use std::f32::consts::TAU;
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use audex_audio::{
     AEC3_SAMPLE_RATE_HZ, DualAecProcessor, DualStubAudioCapture, MicNoiseFilter, MonoResampler,
     VAD_FRAME_DURATION_MS, VAD_FRAME_SAMPLES, compute_rms_dbfs,
 };
+use audex_core::cache::CACHE_MARKER_FILE;
 use audex_core::catalog::{
     ExecutionProvider, InstalledModelManifest, MANIFEST_FILE_NAME, ModelArtifactSpec,
     ModelFileSpec, ModelProfileSpec, REMOTE_DIARIZATION_PROFILE_ID, SILERO_VAD_PROFILE_ID,
     WHISPER_FP32_PROFILE_ID, find_profile, required_profiles_for_mode,
 };
 use audex_core::config::{AppConfig, CONFIG_FILE_NAME, ListeningMode, ModelTier};
+use audex_core::hardware::{
+    CUDA_RUNTIME_LICENSE_NOTICE, CUDA_RUNTIME_MANIFEST_FILE_NAME, CudaRuntimeArchiveSpec,
+    CudaRuntimeDllSpec, CudaRuntimeState, GpuAdapterInfo, GpuVendor,
+};
 use audex_core::migrations::MigrationRunner;
 use audex_core::pipeline::{
     AUTO_START_LISTENING_NOTE, AutoStartPolicy, ListeningState, MAX_GPU_FALLBACK_BODY_CHARS,
@@ -40,14 +46,20 @@ use audex_core::ports::{
 use audex_core::storage::summarize_for_filename;
 use audex_inference::ipc::read_parent_message;
 use audex_inference::{
-    ChildWorkerBackend, DownloadError, ENV_SYNTHETIC_WORKER, EnergyVad, IpcAudioChunk,
-    ParentMessage, SyntheticWorkerFactory, WorkerEngineFactory, WorkerInitConfig, WorkerLaunchSpec,
-    WorkerSession, delete_installed_profile, import_offline_profile, is_profile_installed,
-    is_profile_spec_installed, resolve_whisper_fp32_ep_plan, sanitize_ort_error_summary,
+    ChildWorkerBackend, CudaRuntimeError, CudaRuntimeInstaller, CudaRuntimePackSpec, DownloadError,
+    ENV_SYNTHETIC_WORKER, EnergyVad, IpcAudioChunk, ParentMessage, SyntheticWorkerFactory,
+    WorkerEngineFactory, WorkerInitConfig, WorkerLaunchSpec, WorkerSession, cuda_runtime_dir,
+    delete_cuda_runtime, delete_installed_profile, import_offline_profile,
+    inspect_cuda_runtime_state_with_spec, is_profile_installed, is_profile_spec_installed,
+    probe_hardware_from_parts, resolve_whisper_fp32_ep_plan, resolve_worker_ort_runtime_path,
+    resolve_worker_ort_runtime_path_with_spec, sanitize_ort_error_summary,
     verify_installed_profile, write_audio_samples,
 };
-use audex_ui::{PNG_MAGIC, WarpOverlayPresenter};
+use audex_ui::{PNG_MAGIC, SettingsFormState, WarpOverlayPresenter};
 use jiff::ZonedDateTime;
+use sha2::{Digest, Sha256};
+use zip::CompressionMethod;
+use zip::write::{SimpleFileOptions, ZipWriter};
 
 const FIXED_UTC: &str = "2026-12-25T20:31:00+00:00[UTC]";
 const SYNTHETIC_TOKENS_BYTES: &[u8] = b"offline-streaming-en-tokens";
@@ -958,6 +970,7 @@ impl InferenceBackend for SyntheticSessionBackend {
                 None
             },
             separation_dir: None,
+            runtimes_dir: None,
         };
         let session = SyntheticWorkerFactory
             .create_session(&init)
@@ -2023,6 +2036,7 @@ impl InferenceBackend for IpcRoundTripBackend {
                 enable_overlap_separation: false,
                 diarization_dir: None,
                 separation_dir: None,
+                runtimes_dir: None,
             };
             let session = SyntheticWorkerFactory
                 .create_session(&init)
@@ -2994,4 +3008,600 @@ fn offline_import_external_onnx_data_weights_verifies_flat_layout_and_fails_clos
         "failed offline import must leave zero partial or stale files in {}",
         profile_dir.display()
     );
+}
+
+fn sha256_hex_str(bytes: &[u8]) -> &'static str {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Box::leak(hex.into_boxed_str())
+}
+
+fn make_zip_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut zip = ZipWriter::new(&mut buf);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for (entry_name, payload) in entries {
+            zip.start_file(*entry_name, opts).expect("start zip entry");
+            zip.write_all(payload).expect("write zip payload");
+        }
+        zip.finish().expect("finish zip archive");
+    }
+    buf.into_inner()
+}
+
+struct IntegrationCudaFixture {
+    ort_dll: Vec<u8>,
+    shared_dll: Vec<u8>,
+    cuda_provider_dll: Vec<u8>,
+    cudnn_dll: Vec<u8>,
+    ort_nupkg: Vec<u8>,
+    cudnn_zip: Vec<u8>,
+    archives: Vec<CudaRuntimeArchiveSpec>,
+    dlls: Vec<CudaRuntimeDllSpec>,
+}
+
+impl IntegrationCudaFixture {
+    fn build(ort_url: &'static str, cudnn_url: &'static str) -> Self {
+        let ort_dll = b"integration-ort-gpu-1.24.4-dll".to_vec();
+        let shared_dll = b"integration-ort-providers-shared-dll".to_vec();
+        let cuda_provider_dll = b"integration-ort-providers-cuda-dll".to_vec();
+        let cudnn_dll = b"integration-cudnn-9.10-ops-dll".to_vec();
+
+        let ort_nupkg = make_zip_archive(&[
+            ("runtimes/win-x64/native/onnxruntime.dll", &ort_dll),
+            (
+                "runtimes/win-x64/native/onnxruntime_providers_shared.dll",
+                &shared_dll,
+            ),
+            (
+                "runtimes/win-x64/native/onnxruntime_providers_cuda.dll",
+                &cuda_provider_dll,
+            ),
+        ]);
+        let cudnn_zip = make_zip_archive(&[
+            ("cudnn-archive/bin/12.8/cudnn_ops64_9.dll", &cudnn_dll),
+            (
+                "cudnn-archive/bin/12.8/cudnn_adv64_9.dll",
+                b"unused-269mib-adv-dll",
+            ),
+        ]);
+
+        let archives = vec![
+            CudaRuntimeArchiveSpec {
+                id: "ort-gpu",
+                display_name: "ONNX Runtime GPU",
+                version: "1.24.4",
+                file_name: "ort-gpu-1.24.4.nupkg",
+                url: ort_url,
+                size_bytes: ort_nupkg.len() as u64,
+                sha256: sha256_hex_str(&ort_nupkg),
+            },
+            CudaRuntimeArchiveSpec {
+                id: "cudnn",
+                display_name: "NVIDIA cuDNN",
+                version: "9.10.2.21",
+                file_name: "cudnn-9.10.zip",
+                url: cudnn_url,
+                size_bytes: cudnn_zip.len() as u64,
+                sha256: sha256_hex_str(&cudnn_zip),
+            },
+        ];
+        let dlls = vec![
+            CudaRuntimeDllSpec {
+                file_name: "onnxruntime.dll",
+                archive_id: "ort-gpu",
+                size_bytes: ort_dll.len() as u64,
+                sha256: sha256_hex_str(&ort_dll),
+            },
+            CudaRuntimeDllSpec {
+                file_name: "onnxruntime_providers_shared.dll",
+                archive_id: "ort-gpu",
+                size_bytes: shared_dll.len() as u64,
+                sha256: sha256_hex_str(&shared_dll),
+            },
+            CudaRuntimeDllSpec {
+                file_name: "onnxruntime_providers_cuda.dll",
+                archive_id: "ort-gpu",
+                size_bytes: cuda_provider_dll.len() as u64,
+                sha256: sha256_hex_str(&cuda_provider_dll),
+            },
+            CudaRuntimeDllSpec {
+                file_name: "cudnn_ops64_9.dll",
+                archive_id: "cudnn",
+                size_bytes: cudnn_dll.len() as u64,
+                sha256: sha256_hex_str(&cudnn_dll),
+            },
+        ];
+
+        Self {
+            ort_dll,
+            shared_dll,
+            cuda_provider_dll,
+            cudnn_dll,
+            ort_nupkg,
+            cudnn_zip,
+            archives,
+            dlls,
+        }
+    }
+
+    fn spec(&self) -> CudaRuntimePackSpec<'_> {
+        CudaRuntimePackSpec {
+            version: "integration-cuda-pack-1.24.4",
+            archives: &self.archives,
+            dlls: &self.dlls,
+        }
+    }
+
+    fn write_layout_a(&self, dir: &Path) {
+        fs::create_dir_all(dir).expect("create layout A dir");
+        fs::write(dir.join("onnxruntime.dll"), &self.ort_dll).expect("write ort dll");
+        fs::write(
+            dir.join("onnxruntime_providers_shared.dll"),
+            &self.shared_dll,
+        )
+        .expect("write shared dll");
+        fs::write(
+            dir.join("onnxruntime_providers_cuda.dll"),
+            &self.cuda_provider_dll,
+        )
+        .expect("write cuda provider dll");
+        fs::write(dir.join("cudnn_ops64_9.dll"), &self.cudnn_dll).expect("write cudnn dll");
+    }
+
+    fn write_layout_b(&self, dir: &Path) {
+        fs::create_dir_all(dir).expect("create layout B dir");
+        fs::write(dir.join("ort-gpu-1.24.4.nupkg"), &self.ort_nupkg).expect("write ort nupkg");
+        fs::write(dir.join("cudnn-9.10.zip"), &self.cudnn_zip).expect("write cudnn zip");
+    }
+}
+
+fn assert_worker_ort_selection(
+    runtimes_dir: &Path,
+    exe_dir: &Path,
+    spec: CudaRuntimePackSpec<'_>,
+    expect_isolated_for_auto_cuda: bool,
+) {
+    let bundled = exe_dir.join("onnxruntime.dll");
+    let isolated = cuda_runtime_dir(runtimes_dir).join("onnxruntime.dll");
+
+    for ep in [ExecutionProvider::Auto, ExecutionProvider::Cuda] {
+        let info = resolve_worker_ort_runtime_path_with_spec(ep, Some(runtimes_dir), exe_dir, spec);
+        assert_eq!(
+            info.isolated_cuda_runtime, expect_isolated_for_auto_cuda,
+            "unexpected isolated_cuda_runtime for {ep:?}"
+        );
+        assert_eq!(
+            info.dll_path,
+            if expect_isolated_for_auto_cuda {
+                isolated.clone()
+            } else {
+                bundled.clone()
+            }
+        );
+    }
+
+    // DirectML and CPU ALWAYS stay on bundled ORT even when isolated CUDA is installed.
+    for ep in [ExecutionProvider::DirectMl, ExecutionProvider::Cpu] {
+        let info = resolve_worker_ort_runtime_path_with_spec(ep, Some(runtimes_dir), exe_dir, spec);
+        assert!(
+            !info.isolated_cuda_runtime,
+            "{ep:?} must always use bundled ONNX Runtime"
+        );
+        assert_eq!(info.dll_path, bundled);
+    }
+}
+
+struct CudaLifecycleEnv<'a> {
+    installer: &'a CudaRuntimeInstaller<'a>,
+    runtimes_dir: &'a Path,
+    exe_dir: &'a Path,
+    model_sentinel: &'a Path,
+    nvidia_adapters: &'a [GpuAdapterInfo],
+}
+
+fn assert_cuda_import_and_delete_roundtrip(
+    env: &CudaLifecycleEnv<'_>,
+    label: &str,
+    offline_dir: &Path,
+    form: &mut SettingsFormState,
+    check_no_adv: bool,
+) {
+    let cancel = AtomicBool::new(false);
+    let spec = env.installer.spec();
+    let manifest = env
+        .installer
+        .import_offline_folder(offline_dir, env.runtimes_dir, &cancel, |_| {})
+        .unwrap_or_else(|err| panic!("{label} offline import failed: {err}"));
+    assert_eq!(manifest.files.len(), 4);
+    assert!(
+        cuda_runtime_dir(env.runtimes_dir)
+            .join(CUDA_RUNTIME_MANIFEST_FILE_NAME)
+            .is_file()
+    );
+    if check_no_adv {
+        assert!(
+            !cuda_runtime_dir(env.runtimes_dir)
+                .join("cudnn_adv64_9.dll")
+                .exists(),
+            "unused cudnn_adv64_9.dll must never be extracted"
+        );
+    }
+
+    let state_ready = inspect_cuda_runtime_state_with_spec(env.runtimes_dir, spec);
+    assert!(state_ready.is_ready(), "{label} must inspect as Ready");
+    form.set_hardware_status(probe_hardware_from_parts(
+        env.nvidia_adapters.to_vec(),
+        true,
+        true,
+        state_ready,
+    ));
+    let options = form.provider_options();
+    assert_eq!(options[0].label, "Auto (CUDA + CPU)");
+    assert_eq!(options[2].label, "CUDA (Ready)");
+    assert!(options[2].selectable);
+    assert!(
+        form.try_select_execution_provider(ExecutionProvider::Cuda)
+            .is_ok()
+    );
+    let saved_cfg = form.to_app_config().expect("valid config with Ready CUDA");
+    assert_eq!(saved_cfg.execution_provider, ExecutionProvider::Cuda);
+    assert!(form.cuda_pack_row_view().show_delete);
+
+    assert_worker_ort_selection(env.runtimes_dir, env.exe_dir, spec, true);
+
+    // Delete isolated CUDA pack and verify clean fallback + untouched sibling models/.
+    delete_cuda_runtime(env.runtimes_dir).expect("delete CUDA runtime pack");
+    assert!(!cuda_runtime_dir(env.runtimes_dir).exists());
+    assert!(
+        env.model_sentinel.is_file(),
+        "deleting CUDA runtime pack must leave sibling models/ intact"
+    );
+
+    let state_after = inspect_cuda_runtime_state_with_spec(env.runtimes_dir, spec);
+    assert_eq!(state_after, CudaRuntimeState::NotInstalled);
+    form.set_hardware_status(probe_hardware_from_parts(
+        env.nvidia_adapters.to_vec(),
+        true,
+        true,
+        state_after,
+    ));
+    assert_eq!(
+        form.display_selected_execution_provider(),
+        ExecutionProvider::Auto
+    );
+    assert!(
+        form.try_select_execution_provider(ExecutionProvider::Cuda)
+            .is_err()
+    );
+    assert_eq!(
+        form.to_app_config()
+            .expect("fallback config after delete")
+            .execution_provider,
+        ExecutionProvider::Auto
+    );
+    assert_worker_ort_selection(env.runtimes_dir, env.exe_dir, spec, false);
+}
+
+#[test]
+fn cuda_runtime_offline_import_settings_worker_selection_and_delete_fallback_lifecycle() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let exe_dir = temp.path().join("bin");
+    let runtimes_dir = temp.path().join("runtimes");
+    let models_dir = temp.path().join("models");
+    let dlls_source_dir = temp.path().join("offline-dlls");
+    let archives_source_dir = temp.path().join("offline-archives");
+
+    fs::create_dir_all(&exe_dir).expect("create exe dir");
+    fs::write(exe_dir.join("onnxruntime.dll"), b"bundled-directml-ort").expect("write bundled ort");
+    fs::write(exe_dir.join("DirectML.dll"), b"bundled-directml").expect("write directml");
+    fs::create_dir_all(models_dir.join("streaming-bilingual-zh-en")).expect("create models dir");
+    fs::write(models_dir.join(CACHE_MARKER_FILE), b"cache_version = 1\n").expect("write marker");
+    let model_sentinel = models_dir
+        .join("streaming-bilingual-zh-en")
+        .join(MANIFEST_FILE_NAME);
+    fs::write(
+        &model_sentinel,
+        b"{\"profile_id\":\"streaming-bilingual-zh-en\"}",
+    )
+    .expect("write model sentinel");
+
+    let fixture = IntegrationCudaFixture::build(
+        "https://api.nuget.org/synthetic/ort-gpu.nupkg",
+        "https://developer.download.nvidia.com/synthetic/cudnn.zip",
+    );
+    fixture.write_layout_a(&dlls_source_dir);
+    fixture.write_layout_b(&archives_source_dir);
+
+    let nvidia_adapters = vec![GpuAdapterInfo {
+        name: "NVIDIA GeForce RTX 4080 Laptop GPU".to_owned(),
+        vendor: GpuVendor::Nvidia,
+        dedicated_vram_bytes: 12 * 1024 * 1024 * 1024,
+    }];
+    let mut form = SettingsFormState::from_config(
+        &AppConfig::default(),
+        temp.path().join("Documents").join("Audex Transcripts"),
+    );
+    let installer = CudaRuntimeInstaller::with_spec(fixture.spec());
+
+    // 1. Before import: NotInstalled, CUDA blocked in Settings, worker selects bundled ORT.
+    let state_before = inspect_cuda_runtime_state_with_spec(&runtimes_dir, fixture.spec());
+    assert_eq!(state_before, CudaRuntimeState::NotInstalled);
+    form.set_hardware_status(probe_hardware_from_parts(
+        nvidia_adapters.clone(),
+        true,
+        true,
+        state_before,
+    ));
+    assert!(
+        form.try_select_execution_provider(ExecutionProvider::Cuda)
+            .is_err()
+    );
+    assert_eq!(form.execution_provider, ExecutionProvider::Auto);
+    let row_before = form.cuda_pack_row_view();
+    assert!(
+        row_before
+            .pack_status_line
+            .contains("~1.50 GB download / 1.94 GB disk")
+    );
+    assert_eq!(row_before.license_or_hint_line, CUDA_RUNTIME_LICENSE_NOTICE);
+    assert!(row_before.show_install && row_before.install_enabled && !row_before.show_delete);
+    assert_worker_ort_selection(&runtimes_dir, &exe_dir, fixture.spec(), false);
+    assert!(
+        !resolve_worker_ort_runtime_path(ExecutionProvider::Auto, Some(&runtimes_dir), &exe_dir)
+            .isolated_cuda_runtime
+    );
+
+    // 2. Run both Layout A (extracted DLLs) and Layout B (ZIP archives) offline import ->
+    //    Settings Ready/selectable -> worker isolated CUDA -> Delete -> clean DirectML fallback.
+    let lifecycle_env = CudaLifecycleEnv {
+        installer: &installer,
+        runtimes_dir: &runtimes_dir,
+        exe_dir: &exe_dir,
+        model_sentinel: &model_sentinel,
+        nvidia_adapters: &nvidia_adapters,
+    };
+    for (label, offline_dir, check_no_adv) in [
+        ("Layout A (extracted DLLs)", &dlls_source_dir, false),
+        ("Layout B (ZIP archives)", &archives_source_dir, true),
+    ] {
+        assert_cuda_import_and_delete_roundtrip(
+            &lifecycle_env,
+            label,
+            offline_dir,
+            &mut form,
+            check_no_adv,
+        );
+    }
+}
+
+#[test]
+fn non_nvidia_hardware_detection_and_copied_cuda_config_fallback_preserves_config_file() {
+    let cases = [
+        (
+            "AMD discrete GPU",
+            vec![GpuAdapterInfo {
+                name: "AMD Radeon RX 7800 XT".to_owned(),
+                vendor: GpuVendor::Amd,
+                dedicated_vram_bytes: 16 * 1024 * 1024 * 1024,
+            }],
+            true,
+            "Auto (DirectML + CPU)",
+        ),
+        (
+            "Intel Arc GPU",
+            vec![GpuAdapterInfo {
+                name: "Intel Arc A770 Graphics".to_owned(),
+                vendor: GpuVendor::Intel,
+                dedicated_vram_bytes: 16 * 1024 * 1024 * 1024,
+            }],
+            true,
+            "Auto (DirectML + CPU)",
+        ),
+        ("CPU-only headless", Vec::new(), false, "Auto (CPU only)"),
+    ];
+
+    for (label, adapters, directml_available, expected_auto_label) in cases {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config_dir = temp.path().join("config");
+        let exe_dir = temp.path().join("bin");
+        let runtimes_dir = temp.path().join("runtimes");
+        fs::create_dir_all(&config_dir).expect("create config dir");
+        fs::create_dir_all(&exe_dir).expect("create exe dir");
+        fs::write(exe_dir.join("onnxruntime.dll"), b"bundled-ort").expect("write bundled ort");
+
+        // Persist a copied V2 config.toml specifying execution_provider = "cuda".
+        let copied_cfg = AppConfig {
+            execution_provider: ExecutionProvider::Cuda,
+            ..AppConfig::default()
+        };
+        let config_path = config_dir.join(CONFIG_FILE_NAME);
+        copied_cfg
+            .save_to_file(&config_path)
+            .expect("save copied cuda config");
+        let original_raw = fs::read_to_string(&config_path).expect("read original config.toml");
+
+        let loaded = AppConfig::load_from_file(&config_path).expect("load copied cuda config");
+        assert_eq!(loaded.execution_provider, ExecutionProvider::Cuda);
+
+        let probe = probe_hardware_from_parts(
+            adapters,
+            false,
+            directml_available,
+            CudaRuntimeState::NotInstalled,
+        );
+        assert!(!probe.has_nvidia_gpu, "{label} must not report NVIDIA GPU");
+        assert!(!probe.is_cuda_ready(), "{label} must not report CUDA ready");
+
+        let opts = probe.provider_options();
+        assert_eq!(opts[0].label, expected_auto_label);
+        assert!(opts[0].selectable && opts[1].selectable && opts[3].selectable);
+        assert_eq!(opts[2].label, "CUDA (Requires NVIDIA GPU)");
+        assert!(!opts[2].selectable);
+
+        let effective_ep = probe.effective_runtime_provider(loaded.execution_provider);
+        assert_eq!(effective_ep, ExecutionProvider::Auto);
+
+        let mut form = SettingsFormState::from_config(
+            &loaded,
+            temp.path().join("Documents").join("Audex Transcripts"),
+        );
+        form.set_hardware_status(probe);
+        assert_eq!(
+            form.display_selected_execution_provider(),
+            ExecutionProvider::Auto
+        );
+        assert!(
+            form.try_select_execution_provider(ExecutionProvider::Cuda)
+                .is_err()
+        );
+        assert!(
+            form.try_select_execution_provider(ExecutionProvider::DirectMl)
+                .is_ok()
+        );
+        assert!(
+            form.try_select_execution_provider(ExecutionProvider::Cpu)
+                .is_ok()
+        );
+        assert!(
+            form.try_select_execution_provider(ExecutionProvider::Auto)
+                .is_ok()
+        );
+
+        let pack_row = form.cuda_pack_row_view();
+        assert!(
+            pack_row
+                .pack_status_line
+                .contains("Unavailable on non-NVIDIA GPU")
+        );
+        assert!(!pack_row.show_install && !pack_row.show_import_offline && !pack_row.show_delete);
+
+        let ort_info = resolve_worker_ort_runtime_path(effective_ep, Some(&runtimes_dir), &exe_dir);
+        assert!(!ort_info.isolated_cuda_runtime);
+        assert_eq!(ort_info.dll_path, exe_dir.join("onnxruntime.dll"));
+
+        // Copied config.toml must remain byte-for-byte untouched on disk.
+        let after_raw = fs::read_to_string(&config_path).expect("re-read config.toml");
+        assert_eq!(
+            after_raw, original_raw,
+            "{label} fallback must not mutate copied config.toml on disk"
+        );
+    }
+}
+
+#[test]
+fn cuda_runtime_installer_enforces_zip_slip_sha256_https_and_path_security() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let runtimes_dir = temp.path().join("runtimes");
+    let cancel = AtomicBool::new(false);
+
+    // 1. Zip-slip rejection (archive SHA-256 matches, malicious traversal entry rejected).
+    let evil_zip = make_zip_archive(&[
+        ("../escaped-onnxruntime.dll", b"evil-payload"),
+        ("runtimes/win-x64/native/onnxruntime.dll", b"good-ort"),
+    ]);
+    let evil_archives = [CudaRuntimeArchiveSpec {
+        id: "evil-ort",
+        display_name: "Evil ZIP",
+        version: "1.0",
+        file_name: "evil-ort.zip",
+        url: "https://example.invalid/evil-ort.zip",
+        size_bytes: evil_zip.len() as u64,
+        sha256: sha256_hex_str(&evil_zip),
+    }];
+    let evil_dlls = [CudaRuntimeDllSpec {
+        file_name: "onnxruntime.dll",
+        archive_id: "evil-ort",
+        size_bytes: b"good-ort".len() as u64,
+        sha256: sha256_hex_str(b"good-ort"),
+    }];
+    let evil_spec = CudaRuntimePackSpec {
+        version: "evil-test",
+        archives: &evil_archives,
+        dlls: &evil_dlls,
+    };
+    let zip_slip_src = temp.path().join("zip-slip-src");
+    fs::create_dir_all(&zip_slip_src).expect("create zip-slip src");
+    fs::write(zip_slip_src.join("evil-ort.zip"), &evil_zip).expect("write evil zip");
+    let zip_slip_err = CudaRuntimeInstaller::with_spec(evil_spec)
+        .import_offline_folder(&zip_slip_src, &runtimes_dir, &cancel, |_| {})
+        .expect_err("zip-slip traversal archive must be rejected");
+    assert!(
+        matches!(zip_slip_err, CudaRuntimeError::UnsafeArchiveEntry { .. }),
+        "expected UnsafeArchiveEntry, got: {zip_slip_err:?}"
+    );
+    assert!(!temp.path().join("escaped-onnxruntime.dll").exists());
+    assert!(!cuda_runtime_dir(&runtimes_dir).exists());
+
+    // 2. SHA-256 mismatch rejection (both Layout A DLL and Layout B archive).
+    let fixture = IntegrationCudaFixture::build(
+        "http://insecure.example.invalid/ort-gpu.nupkg",
+        "https://developer.download.nvidia.com/synthetic/cudnn.zip",
+    );
+    let bad_dll_dir = temp.path().join("bad-dlls");
+    fixture.write_layout_a(&bad_dll_dir);
+    let mut tampered_dll = fixture.ort_dll.clone();
+    tampered_dll[0] ^= 0xff;
+    fs::write(bad_dll_dir.join("onnxruntime.dll"), &tampered_dll).expect("tamper dll");
+    let sha_dll_err = CudaRuntimeInstaller::with_spec(fixture.spec())
+        .import_offline_folder(&bad_dll_dir, &runtimes_dir, &cancel, |_| {})
+        .expect_err("tampered DLL must fail SHA-256 verification");
+    assert!(matches!(
+        sha_dll_err,
+        CudaRuntimeError::ChecksumMismatch { .. }
+    ));
+
+    let bad_zip_dir = temp.path().join("bad-zips");
+    fixture.write_layout_b(&bad_zip_dir);
+    let mut tampered_zip = fixture.ort_nupkg.clone();
+    tampered_zip[0] ^= 0xff;
+    fs::write(bad_zip_dir.join("ort-gpu-1.24.4.nupkg"), &tampered_zip).expect("tamper zip");
+    let sha_zip_err = CudaRuntimeInstaller::with_spec(fixture.spec())
+        .import_offline_folder(&bad_zip_dir, &runtimes_dir, &cancel, |_| {})
+        .expect_err("tampered ZIP archive must fail SHA-256 verification");
+    assert!(matches!(
+        sha_zip_err,
+        CudaRuntimeError::ChecksumMismatch { .. }
+    ));
+    assert!(!cuda_runtime_dir(&runtimes_dir).exists());
+
+    // 3. Non-HTTPS URL rejection without opening any network connection.
+    let http_err = CudaRuntimeInstaller::with_spec(fixture.spec())
+        .install(&runtimes_dir, &cancel, |_| {})
+        .expect_err("non-HTTPS archive URL must be rejected before network access");
+    assert!(matches!(http_err, CudaRuntimeError::UnsafeUrl { .. }));
+    assert!(!cuda_runtime_dir(&runtimes_dir).exists());
+
+    // 4. Unsafe runtimes_dir path rejection (UNC, device prefix, parent traversal).
+    let valid_src = temp.path().join("valid-dlls");
+    fixture.write_layout_a(&valid_src);
+    for unsafe_path in [
+        r"\\server\share\runtimes",
+        r"\\.\PhysicalDrive0",
+        r"C:\Audex\..\runtimes",
+    ] {
+        let path = Path::new(unsafe_path);
+        assert!(matches!(
+            CudaRuntimeInstaller::with_spec(fixture.spec()).install(path, &cancel, |_| {}),
+            Err(CudaRuntimeError::UnsafePath { .. })
+        ));
+        assert!(matches!(
+            CudaRuntimeInstaller::with_spec(fixture.spec()).import_offline_folder(
+                &valid_src,
+                path,
+                &cancel,
+                |_| {}
+            ),
+            Err(CudaRuntimeError::UnsafePath { .. })
+        ));
+        assert!(matches!(
+            delete_cuda_runtime(path),
+            Err(CudaRuntimeError::UnsafePath { .. })
+        ));
+    }
 }

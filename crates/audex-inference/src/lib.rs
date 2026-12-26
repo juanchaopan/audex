@@ -9,6 +9,7 @@
 //! isolated user-initiated [`downloader`] module.
 
 pub mod asr;
+pub mod cuda_runtime;
 pub mod diarization;
 pub mod downloader;
 pub mod features;
@@ -31,6 +32,13 @@ pub use asr::{
     has_token_repetition_loop, normalize_zipformer_english_casing, select_whisper_language_token,
     softmax_prob,
 };
+pub use cuda_runtime::{
+    CudaInstallProgress, CudaRuntimeError, CudaRuntimeInstaller, CudaRuntimePackSpec,
+    cuda_runtime_dir, delete_cuda_runtime, detect_directml_available, detect_nvidia_driver,
+    enumerate_dxgi_adapters, inspect_cuda_runtime_state, inspect_cuda_runtime_state_with_spec,
+    is_cuda_runtime_installed, open_runtime_archive, probe_hardware_from_parts,
+    probe_local_hardware, verify_cuda_runtime_dir_full, verify_cuda_runtime_dir_full_with_spec,
+};
 pub use diarization::{
     CONVTASNET_CHUNK_SAMPLES, CONVTASNET_OVERLAP_SAMPLES, DEFAULT_SPEAKER_SIMILARITY_THRESHOLD,
     OverlapSeparator, OverlapState, PYANNOTE_WINDOW_SAMPLES, SpeakerClusterer, SpeakerDiarizer,
@@ -52,14 +60,20 @@ pub use ipc::{
 };
 pub use runtime::{
     CANARY_1B_V2_PROFILE_ID, DISTIL_WHISPER_LARGE_V3_5_FP32_PROFILE_ID, ENV_AUDEX_ORT_DYLIB_PATH,
-    ENV_ORT_DYLIB_PATH, InferenceError, PARAKEET_TDT_V2_PROFILE_ID, PARAKEET_TDT_V3_PROFILE_ID,
-    ResolvedEpPlan, SessionBuildResult, WHISPER_FP32_PROFILE_ID, WHISPER_LARGE_V3_FP32_PROFILE_ID,
-    WhisperFp32EpPlan, build_session, build_session_with_fallback_chain, cuda_preflight_status,
-    ensure_ort_initialized, resolve_execution_provider, resolve_whisper_fp32_ep_plan,
-    resolve_whisper_fp32_ep_plan_live, sanitize_ort_error_summary,
+    ENV_ORT_DYLIB_PATH, InferenceError, OrtRuntimeLoadInfo, PARAKEET_TDT_V2_PROFILE_ID,
+    PARAKEET_TDT_V3_PROFILE_ID, ResolvedEpPlan, SessionBuildResult, WHISPER_FP32_PROFILE_ID,
+    WHISPER_LARGE_V3_FP32_PROFILE_ID, WhisperFp32EpPlan, build_session,
+    build_session_with_fallback_chain, cuda_preflight_status, ensure_ort_initialized,
+    init_ort_for_worker, resolve_convtasnet_ep_plan, resolve_convtasnet_ep_plan_live,
+    resolve_execution_provider, resolve_whisper_fp32_ep_plan, resolve_whisper_fp32_ep_plan_live,
+    resolve_worker_ort_runtime_path, resolve_worker_ort_runtime_path_with_spec,
+    sanitize_ort_error_summary,
 };
 pub use vad::{EnergyVad, RuntimeVad, SILERO_CONTEXT_SAMPLES, SILERO_FRAME_SAMPLES, SileroVad};
-pub use worker_client::{ActiveWorkerInfo, ChildWorkerBackend, WorkerLaunchSpec};
+pub use worker_client::{
+    ActiveWorkerInfo, AutoCudaInitOutcome, ChildWorkerBackend, WorkerLaunchSpec,
+    should_respawn_auto_cuda_worker_on_directml,
+};
 pub use worker_server::{
     ENV_SYNTHETIC_WORKER, ProductionWorkerFactory, SyntheticWorkerFactory, WorkerEngineFactory,
     WorkerSession, run_stdio_worker_from_env, run_worker_stdio_loop,

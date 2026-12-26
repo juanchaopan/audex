@@ -91,6 +91,10 @@ pub struct WorkerInitConfig {
     pub diarization_dir: Option<PathBuf>,
     /// Optional installed directory for `overlap-convtasnet`.
     pub separation_dir: Option<PathBuf>,
+    /// Optional local runtimes root directory (`%LOCALAPPDATA%\Audex\runtimes`) holding the
+    /// optional user-installed isolated CUDA runtime pack under `cuda/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtimes_dir: Option<PathBuf>,
 }
 
 /// JSON control messages (`0x01`) sent from parent to `--inference-worker`.
@@ -502,11 +506,16 @@ mod tests {
             enable_overlap_separation: true,
             diarization_dir: Some(PathBuf::from("C:/Models/remote-diarization-pack")),
             separation_dir: None,
+            runtimes_dir: Some(PathBuf::from("C:/Users/alice/AppData/Local/Audex/runtimes")),
         };
         let init_json: serde_json::Value =
             serde_json::to_value(WorkerRequest::Init(init_cfg.clone())).expect("serialize init");
         assert_eq!(init_json["type"], "init");
         assert_eq!(init_json["profile_id"], "streaming-bilingual-zh-en");
+        assert_eq!(
+            init_json["runtimes_dir"],
+            "C:/Users/alice/AppData/Local/Audex/runtimes"
+        );
 
         let requests = vec![
             WorkerRequest::Init(init_cfg),
@@ -815,5 +824,50 @@ mod tests {
         let mut empty = Cursor::new(Vec::<u8>::new());
         assert_eq!(read_parent_message(&mut empty).expect("eof parent"), None);
         assert_eq!(read_worker_response(&mut empty).expect("eof worker"), None);
+    }
+
+    #[test]
+    fn worker_init_round_trips_runtimes_dir_and_defaults_omitted_field_to_none() {
+        let with_dir = WorkerRequest::Init(WorkerInitConfig {
+            profile_id: "whisper-large-v3-fp32-gpu".to_owned(),
+            model_dir: PathBuf::from("C:/Audex/models/whisper-large-v3-fp32-gpu"),
+            execution_provider: ExecutionProvider::Auto,
+            enable_remote_diarization: false,
+            enable_overlap_separation: false,
+            diarization_dir: None,
+            separation_dir: None,
+            runtimes_dir: Some(PathBuf::from("C:/Audex/runtimes")),
+        });
+        let mut wire = Vec::new();
+        write_request(&mut wire, &with_dir).expect("write init with runtimes_dir");
+        let decoded = read_parent_message(&mut Cursor::new(wire)).expect("read init");
+        assert_eq!(decoded, Some(ParentMessage::Request(with_dir)));
+
+        // Legacy JSON without `runtimes_dir` must deserialize cleanly with `runtimes_dir: None`.
+        let legacy_json = r#"{
+            "type": "init",
+            "profile_id": "whisper-base-fp32-gpu",
+            "model_dir": "C:/Audex/models/whisper-base-fp32-gpu",
+            "execution_provider": "auto",
+            "enable_remote_diarization": false,
+            "enable_overlap_separation": false,
+            "diarization_dir": null,
+            "separation_dir": null
+        }"#;
+        let legacy_req: WorkerRequest = serde_json::from_str(legacy_json)
+            .expect("deserialize legacy init without runtimes_dir");
+        assert_eq!(
+            legacy_req,
+            WorkerRequest::Init(WorkerInitConfig {
+                profile_id: "whisper-base-fp32-gpu".to_owned(),
+                model_dir: PathBuf::from("C:/Audex/models/whisper-base-fp32-gpu"),
+                execution_provider: ExecutionProvider::Auto,
+                enable_remote_diarization: false,
+                enable_overlap_separation: false,
+                diarization_dir: None,
+                separation_dir: None,
+                runtimes_dir: None,
+            })
+        );
     }
 }

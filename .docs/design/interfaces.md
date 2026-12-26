@@ -21,6 +21,7 @@
 | `--smoke` | Run headless desktop smoke verification (migrations, config load, dual-source pipeline tick, WARP subtitle PNG render) | Exits `0` on success, non-zero on error |
 | `--config-dir <path>` | Override `%APPDATA%\Audex` (used in tests and portable setups) | Modifier |
 | `--cache-dir <path>` | Override `%LOCALAPPDATA%\Audex\models` (used in tests and portable setups) | Modifier |
+| `--runtimes-dir <path>` | Override `%LOCALAPPDATA%\Audex\runtimes` (used in tests and portable setups for isolated CUDA runtime pack storage) | Modifier |
 
 ## 2. Parent-to-Worker Stdio IPC Protocol (`--inference-worker`)
 
@@ -37,7 +38,9 @@ Each frame starts with a 1-byte kind tag:
 
 Parent -> Worker (`WorkerRequest`):
 
-- `Init { profile_id, model_dir, execution_provider, enable_remote_diarization, enable_overlap_separation, diarization_dir, separation_dir }`
+- `Init { profile_id, model_dir, execution_provider, enable_remote_diarization, enable_overlap_separation, diarization_dir, separation_dir, runtimes_dir }`
+  - When `execution_provider` is `Auto` or `Cuda` and `runtimes_dir\cuda\` holds a valid SHA-256-verified CUDA runtime pack, `--inference-worker` registers worker-only `SetDllDirectoryW(canonical_cuda_dir)` and loads `runtimes_dir\cuda\onnxruntime.dll`.
+  - When `execution_provider` is `DirectMl` or `Cpu` (or when no verified CUDA runtime pack is installed), `--inference-worker` stays on bundled `exe_dir\onnxruntime.dll` without calling `SetDllDirectoryW(cuda_dir)`. Parent-side Silero VAD always uses bundled `exe_dir\onnxruntime.dll`.
 - `FlushSession` — finalize any buffered partial utterances and reset streaming decoders.
 - `Shutdown` — flush and terminate process cleanly.
 
@@ -90,14 +93,28 @@ Worker -> Parent (`WorkerResponse`):
     - Live meter labels read `Microphone (Mic) — <device> (16 kHz mono · AEC3)` and `System Playback (System) — <device> [Loopback]`.
     - Multi-speaker section reads `Multi-Speaker Handling` with checkbox `Enable multi-speaker diarization (Speaker 1 / Speaker 2)` (covering both `Mic` and `System` channels) and `Enable on-demand 2-speaker overlap separation (Conv-TasNet)`.
     - Font slider accepts `10..=32` pt (`default: 12 pt`) with inline error `"Subtitle font size must be between 10 and 32 pt."` for out-of-range values.
+  - **Dynamic GPU detection, Execution Provider dropdown & CUDA Runtime Pack contract (`Settings -> Models` top card)**:
+    - Displays real-time **Detected GPU** summary (`<Primary Adapter Name> (<X.X> GB VRAM)` or `No discrete GPU detected (CPU fallback)` when only software adapters exist) plus per-provider status badges (`DirectML Ready` / `DirectML Unavailable`, `CUDA Ready` / `CUDA Not Installed` / `CUDA Installing` / `CUDA Unavailable`).
+    - Dynamic `Execution Provider` dropdown items:
+      - `Auto` -> `Auto (CUDA + CPU)` when NVIDIA GPU + driver + verified CUDA pack ready; `Auto (DirectML + CPU)` when DirectML is available; `Auto (CPU only)` otherwise. Always selectable.
+      - `DirectML` -> `DirectML (Available)` (or `DirectML (Unavailable — CPU fallback)`). Always selectable across NVIDIA, AMD, and Intel systems.
+      - `CUDA` -> `CUDA (Ready)` (selectable when NVIDIA GPU + driver + verified pack ready); `CUDA (Not installed — install pack below)` (visible, unselectable until pack is installed); `CUDA (NVIDIA driver required)` (visible, unselectable when `nvcuda.dll` is missing); `CUDA (Requires NVIDIA GPU)` (visible, unselectable on AMD/Intel/CPU-only systems).
+      - `CPU` -> `CPU`. Always selectable.
+    - Compact **CUDA Runtime Pack** row (directly below `Execution Provider`, above `Auto-Listen VAD`):
+      - Non-NVIDIA system: shows `Unavailable on non-NVIDIA GPU` + `Requires NVIDIA GPU` pill (no `Install` button).
+      - NVIDIA system, driver missing: shows `NVIDIA driver >= 528.33 required (nvcuda.dll not found)` + `Import Offline Folder…` disabled / `Install` disabled.
+      - NVIDIA system, not installed: shows `Not installed (~1.54 GB download / 1.98 GB disk)` with inline license notice (`Official NuGet & NVIDIA Redist · Subject to MIT & NVIDIA CUDA / cuDNN EULAs · Never downloads automatically`) and explicit `Install` (`UiEvent::InstallCudaRuntime`) + `Import Offline Folder…` (`UiEvent::ImportCudaRuntimeOffline(PathBuf)`) buttons.
+      - NVIDIA system, installing: shows active archive stage (`Downloading archive N/5 (...)` or `Extracting & verifying SHA-256...`), progress bar (`XX% · downloaded / 1.54 GB`), and `Cancel` (`UiEvent::CancelCudaRuntimeInstall`) button.
+      - NVIDIA system, ready: shows `Ready (1.98 GB · ORT 1.24.4 + CUDA 12.8 / cuDNN 9)` with `Delete` (`UiEvent::DeleteCudaRuntime`) button.
+      - NVIDIA system, error: shows concise inline error message with `Retry` (`UiEvent::InstallCudaRuntime`) and `Import Offline Folder…` buttons.
   - **Two-list `Settings -> Models` contract**:
     - Compact top `Auto-Listen VAD` status row displays `Silero VAD v6.3` state (`Ready`, `Downloading (N%)`, or `Error: <reason>`) with a `Retry` button emitting `UiEvent::DownloadModel("silero-vad-v6.3")`; `silero-vad-v6.3` never appears in either model list.
     - **Installed Models** list contains installed ASR profiles and installed optional add-on packs (`Speaker Diarization`, `2-Speaker Overlap Separation`; `Set Active` emits `UiEvent::SetActiveModel(profile_id)` immediately without requiring `Save` or overwriting unsaved edits on other tabs; `Delete` emits `UiEvent::DeleteModel(profile_id)`).
     - **Available Models Catalog** list contains not-yet-installed ASR profiles and optional add-on packs (`Download` / `Retry` emits `UiEvent::DownloadModel(profile_id)`; `Cancel` emits `UiEvent::CancelDownload(profile_id)`).
 
-## 4. Scoped Model Download & Offline Import (`audex-inference::downloader`)
+## 4. Scoped Model & CUDA Runtime Acquisition (`audex-inference::downloader` & `audex-inference::cuda_runtime`)
 
-- **Network isolation**: `ureq` + `rustls` (`ring`) + `rustls-platform-verifier` + Windows WinHTTP proxy discovery live exclusively inside `audex-inference::downloader`. Automatic background downloads are restricted strictly to the pinned `Silero VAD v6.3` runtime component (`silero-vad-v6.3`, 1.2 MB, MIT) when Audex launches in `Auto-listen` mode, switches to `Auto-listen`, or receives `Start Listening` in `Auto-listen` while VAD is uninstalled. All ASR model profiles and optional add-on packs are downloaded ONLY when the user explicitly clicks `Download` or `Retry` in `Settings -> Models`. No background update checks, telemetry, or audio/transcript HTTP requests exist anywhere in the codebase.
+- **Network isolation**: `ureq` + `rustls` (`ring`) + `rustls-platform-verifier` + Windows WinHTTP proxy discovery + pure-Rust `zip` extraction live exclusively inside `audex-inference::downloader` and `audex-inference::cuda_runtime`. Automatic background downloads are restricted strictly to the pinned `Silero VAD v6.3` runtime component (`silero-vad-v6.3`, 1.2 MB, MIT) when Audex launches in `Auto-listen` mode, switches to `Auto-listen`, or receives `Start Listening` in `Auto-listen` while VAD is uninstalled. All ASR model profiles, optional add-on packs, and the optional CUDA runtime pack are downloaded ONLY when the user explicitly clicks `Download`, `Install`, or `Retry` in `Settings -> Models`. No background update checks, telemetry, or audio/transcript HTTP requests exist anywhere in the codebase.
 - **TLS & proxy contract**:
   - Uses `rustls` (`ring` crypto provider) with `rustls-platform-verifier` so server certificates are strictly verified against the Windows OS certificate store (including corporate root CAs installed in Windows) without ever disabling TLS verification.
   - Resolves proxies in priority order: standard environment variables (`ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`) first, then Windows user system proxy configuration via `Win32_Networking_WinHttp` (manual `ProxyServer`, per-protocol `https=`/`http=`/`socks=`, `ProxyOverride` bypass list, and PAC/WPAD auto-configuration) with HTTP CONNECT and SOCKS4/SOCKS5 support.
@@ -130,4 +147,9 @@ Worker -> Parent (`WorkerResponse`):
   - Optional Desktop shortcut (`DesktopFolder\Audex.lnk`) is created when `INSTALLDESKTOPSHORTCUT="1"` with `Icon="AudexIcon"` and removed cleanly on uninstall.
   - Uninstall (`REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE`) removes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Audex`.
 
-Last changed: #29 (2026-12-20)
+- **CUDA runtime pack download, offline import & delete contract (`audex-inference::cuda_runtime`)**:
+  - `Install` streams each of the 5 pinned archives from `api.nuget.org` and `developer.download.nvidia.com` through the shared proxy/TLS stack into `%LOCALAPPDATA%\Audex\runtimes\.staging-<id>\`, checks the `AtomicBool` cancel flag on every chunk, verifies each archive's pinned SHA-256 before opening it with `zip`, extracts only the allowlisted `.dll` basenames (rejecting any entry containing `..`, drive prefixes, or non-allowlisted names), verifies every extracted DLL's pinned SHA-256 and exact byte length, writes `manifest.json`, and atomically promotes the directory to `%LOCALAPPDATA%\Audex\runtimes\cuda\`.
+  - `Import Offline Folder…` inspects the selected local folder without making any network calls: if all 14 allowlisted `.dll` files exist in the folder, it copies and SHA-256-verifies them into staging; otherwise if the 5 pinned `.nupkg`/`.zip` archive filenames exist, it verifies their archive SHA-256s, extracts the 14 allowlisted DLLs, and verifies each DLL's SHA-256 before atomic promotion.
+  - `Delete` removes `%LOCALAPPDATA%\Audex\runtimes\cuda\` cleanly after the runtime shuts down any active `--inference-worker` holding CUDA DLL locks, never touching `%LOCALAPPDATA%\Audex\models\`, system `PATH`, or `C:\Program Files\Audex\`.
+
+Last changed: #38 (2026-12-26)
