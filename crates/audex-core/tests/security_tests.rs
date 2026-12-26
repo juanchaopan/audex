@@ -11,6 +11,11 @@ use audex_core::catalog::{
     is_valid_sha256_hex,
 };
 use audex_core::config::{AppConfig, ConfigError};
+use audex_core::hardware::{
+    CUDA_RUNTIME_ARCHIVES, CUDA_RUNTIME_DLLS, CUDA_RUNTIME_TOTAL_ARCHIVE_BYTES,
+    CUDA_RUNTIME_TOTAL_EXTRACTED_BYTES, InstalledCudaDllRecord, InstalledCudaRuntimeManifest,
+    extract_allowlisted_dll_name, validate_cuda_runtime_dir,
+};
 use audex_core::migrations::MigrationRunner;
 use audex_core::storage::{
     FALLBACK_SUMMARY, StorageError, TranscriptMetadata, TranscriptSessionWriter, WriteOutcome,
@@ -408,6 +413,139 @@ fn neutral_speaker_transcript_session_stays_contained_with_zero_raw_audio_files(
     assert!(!body.contains("] Remote:"));
 
     assert_no_audio_or_temp_files(root.path());
+}
+
+#[test]
+fn cuda_runtime_pack_manifest_pins_only_official_https_archives_and_14_allowlisted_dlls() {
+    assert_eq!(CUDA_RUNTIME_ARCHIVES.len(), 5);
+    assert_eq!(CUDA_RUNTIME_DLLS.len(), 14);
+    assert_eq!(CUDA_RUNTIME_TOTAL_ARCHIVE_BYTES, 1_613_020_677);
+    assert_eq!(CUDA_RUNTIME_TOTAL_EXTRACTED_BYTES, 2_079_903_056);
+
+    for archive in CUDA_RUNTIME_ARCHIVES {
+        assert!(
+            archive.url.starts_with("https://api.nuget.org/")
+                || archive
+                    .url
+                    .starts_with("https://developer.download.nvidia.com/"),
+            "CUDA archive URL must come from official NuGet or NVIDIA Redist HTTPS host: {}",
+            archive.url
+        );
+        assert!(
+            is_valid_sha256_hex(archive.sha256),
+            "archive '{}' must pin a valid 64-char lowercase hex SHA-256",
+            archive.id
+        );
+        assert!(!archive.file_name.contains(['/', '\\', '\0']));
+        assert!(!archive.file_name.contains(".."));
+        assert!(archive.size_bytes > 0);
+    }
+
+    for dll in CUDA_RUNTIME_DLLS {
+        assert!(!dll.file_name.contains(['/', '\\', '\0']));
+        assert!(!dll.file_name.contains(".."));
+        assert!(!is_windows_reserved_name(dll.file_name));
+        assert!(
+            !dll.file_name.eq_ignore_ascii_case("cudnn_adv64_9.dll"),
+            "unused cudnn_adv64_9.dll must never be allowlisted"
+        );
+        assert!(
+            is_valid_sha256_hex(dll.sha256),
+            "DLL '{}' must pin a valid 64-char lowercase hex SHA-256",
+            dll.file_name
+        );
+        assert!(dll.size_bytes > 0);
+    }
+}
+
+#[rstest]
+#[case("../cudart64_12.dll")]
+#[case("..\\cudart64_12.dll")]
+#[case("bin/../cudart64_12.dll")]
+#[case("bin\\..\\cudart64_12.dll")]
+#[case("C:\\cudart64_12.dll")]
+#[case("C:/cudart64_12.dll")]
+#[case("c:cudart64_12.dll")]
+#[case("/bin/cudart64_12.dll")]
+#[case("\\bin\\cudart64_12.dll")]
+#[case("bin/cudart64_12.dll\0.txt")]
+#[case("bin/cudart64_12.dll:ads")]
+#[case("bin/cudart64_12.dll/")]
+#[case("bin/cudnn_adv64_9.dll")]
+#[case("cudnn-windows-x86_64-9.10.2.21_cuda12-archive/bin/12.8/cudnn_adv64_9.dll")]
+#[case("include/cuda_runtime.h")]
+#[case("LICENSE")]
+fn cuda_zip_allowlist_rejects_zip_slip_and_unallowlisted_entries(#[case] zip_entry: &str) {
+    assert!(
+        extract_allowlisted_dll_name(zip_entry).is_none(),
+        "ZIP entry '{zip_entry}' must be rejected"
+    );
+}
+
+#[rstest]
+#[case("runtimes/win-x64/native/onnxruntime.dll", "onnxruntime.dll")]
+#[case(
+    "cuda_cudart-windows-x86_64-12.8.90-archive/bin/cudart64_12.dll",
+    "cudart64_12.dll"
+)]
+#[case(
+    "cudnn-windows-x86_64-9.10.2.21_cuda12-archive/bin/12.8/cudnn64_9.dll",
+    "cudnn64_9.dll"
+)]
+fn cuda_zip_allowlist_accepts_valid_nested_archive_entries(
+    #[case] zip_entry: &str,
+    #[case] expected_file_name: &str,
+) {
+    let matched = extract_allowlisted_dll_name(zip_entry).expect("valid nested DLL entry");
+    assert_eq!(matched.file_name, expected_file_name);
+}
+
+#[rstest]
+#[case("")]
+#[case(" ")]
+#[case(".")]
+#[case("..")]
+#[case("runtimes/cuda")]
+#[case("C:\\")]
+#[case("C:")]
+#[case("\\runtimes\\cuda")]
+#[case("C:\\Audex\\..\\runtimes\\cuda")]
+#[case("C:\\Audex\\.\\runtimes\\cuda")]
+#[case("\\\\server\\share\\runtimes\\cuda")]
+#[case("\\\\?\\UNC\\server\\share\\runtimes\\cuda")]
+#[case("\\\\?\\C:\\Audex\\runtimes\\cuda")]
+#[case("\\\\.\\PhysicalDrive0")]
+#[case("//server/share/runtimes/cuda")]
+#[case("C:\\Audex\\runtimes\\cuda\0")]
+#[case("C:\\Audex\\runtimes\\NUL")]
+fn cuda_runtime_dir_validation_rejects_unsafe_paths(#[case] raw_path: &str) {
+    assert!(
+        validate_cuda_runtime_dir(Path::new(raw_path)).is_err(),
+        "unsafe CUDA runtime dir '{raw_path}' must be rejected"
+    );
+}
+
+#[test]
+fn cuda_runtime_manifest_rejects_traversal_tampering_and_extra_dlls() {
+    let mut traversal = InstalledCudaRuntimeManifest::pinned();
+    traversal.files[0].file_name = "../onnxruntime.dll".to_owned();
+    assert!(traversal.validate_manifest().is_err());
+
+    let mut wrong_hash = InstalledCudaRuntimeManifest::pinned();
+    wrong_hash.files[3].sha256 = "f".repeat(64);
+    assert!(wrong_hash.validate_manifest().is_err());
+
+    let mut wrong_size = InstalledCudaRuntimeManifest::pinned();
+    wrong_size.files[3].size_bytes += 16;
+    assert!(wrong_size.validate_manifest().is_err());
+
+    let mut with_adv = InstalledCudaRuntimeManifest::pinned();
+    with_adv.files.push(InstalledCudaDllRecord {
+        file_name: "cudnn_adv64_9.dll".to_owned(),
+        size_bytes: 282_444_800,
+        sha256: "b".repeat(64),
+    });
+    assert!(with_adv.validate_manifest().is_err());
 }
 
 fn assert_no_audio_or_temp_files(dir: &Path) {
