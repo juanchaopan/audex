@@ -1038,6 +1038,60 @@ where
         Ok(())
     }
 
+    /// Resets GPU fallback notification deduplication so the next fallback event after a
+    /// runtime environment change (for example installing or removing the isolated CUDA runtime
+    /// pack) is surfaced once.
+    pub fn reset_fallback_notification_dedup(&mut self) {
+        self.last_fallback_notified_key = None;
+    }
+
+    /// Flushes any active utterance (when `Transcribing`), shuts down the running inference
+    /// worker cleanly, and clears any stale partial overlay lines while keeping the listening
+    /// state and open transcript session intact.
+    ///
+    /// Returns `Ok(true)` if a worker was running and shut down, or `Ok(false)` if no worker
+    /// was running. Always shuts down the worker even if flushing returns an error so OS DLL
+    /// locks and GPU VRAM are released.
+    pub fn suspend_worker(&mut self) -> Result<bool, PipelineError> {
+        if !self.inference.is_worker_running() {
+            return Ok(false);
+        }
+        let mut first_err: Option<PipelineError> = None;
+        if self.state_machine.state() == &ListeningState::Transcribing {
+            match self.inference.flush_session() {
+                Ok(flushed) => {
+                    record_first_error(&mut first_err, self.handle_utterances(flushed, true));
+                }
+                Err(err) => record_first_error(&mut first_err, Err(PipelineError::Port(err))),
+            }
+        }
+        record_first_error(
+            &mut first_err,
+            self.inference
+                .shutdown_worker()
+                .map_err(PipelineError::Port),
+        );
+        record_first_error(&mut first_err, self.clear_active_partials_and_refresh());
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(true),
+        }
+    }
+
+    /// Starts the inference worker if Audex is actively listening (`Listening` or `Transcribing`)
+    /// and no worker is currently running (for example after [`Self::suspend_worker`] during
+    /// CUDA runtime pack deletion).
+    pub fn resume_worker_if_active(&mut self) -> Result<(), PipelineError> {
+        if matches!(
+            self.state_machine.state(),
+            ListeningState::Listening | ListeningState::Transcribing
+        ) && !self.inference.is_worker_running()
+        {
+            self.ensure_worker_started_with_fallback()?;
+        }
+        Ok(())
+    }
+
     /// Flushes any active utterances and restarts the running inference worker while
     /// preserving the active transcript session.
     ///
