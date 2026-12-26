@@ -2,7 +2,7 @@
 //! GPU detection, dynamic Execution Provider dropdown, isolated CUDA Runtime Pack, Auto-Listen
 //! VAD, and Installed/Available model summary component baselines.
 
-use audex_core::hardware::{CudaRuntimeState, format_binary_size_bytes};
+use audex_core::hardware::CudaRuntimeState;
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ROUNDED_RECT,
@@ -18,7 +18,10 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::core::w;
 
-use crate::settings::{CudaPackRowView, SettingsFormState, VadRowView, format_disk_size_mb};
+use crate::settings::{
+    CudaPackRowView, SettingsFormState, VadRowView, format_cuda_installing_stage_and_detail,
+    format_disk_size_mb,
+};
 use crate::win_util::{
     ComGuard, UiError, create_dwrite_factory, create_software_render_target, create_solid_brush,
     encode_wic_bitmap_as_png, win_err,
@@ -569,20 +572,13 @@ fn draw_cuda_pack_section(
             bytes_downloaded,
             total_bytes,
         } if form.hardware.has_nvidia_gpu && form.hardware.has_nvidia_driver => {
-            let pct = cuda_view.progress_percent.unwrap_or(0);
-            let dl_str = format_binary_size_bytes(*bytes_downloaded);
-            let caption = match total_bytes {
-                Some(total) => format!(
-                    "{pct}% \u{00b7} {dl_str} / {}",
-                    format_binary_size_bytes(*total)
-                ),
-                None => format!("{dl_str} downloaded"),
-            };
-            let stage_text = if stage.trim().is_empty() {
-                format!("Downloading archive {archive_index}/{archive_count}")
-            } else {
-                stage.trim().to_owned()
-            };
+            let (stage_text, caption) = format_cuda_installing_stage_and_detail(
+                stage,
+                *archive_index,
+                *archive_count,
+                *bytes_downloaded,
+                *total_bytes,
+            );
             (
                 format!("CUDA Runtime Pack \u{00b7} {stage_text}"),
                 Some(caption),

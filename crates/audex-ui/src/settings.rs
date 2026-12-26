@@ -550,9 +550,21 @@ impl SettingsFormState {
 
     /// Updates detected local GPU hardware, provider readiness, and CUDA runtime pack state
     /// without mutating the underlying persisted `execution_provider` preference.
+    ///
+    /// Preserves `self.provider_hint` across incremental `Installing` progress ticks while CUDA
+    /// remains non-selectable, clearing it only when CUDA becomes ready or hardware capabilities
+    /// or the CUDA pack UI phase actually change.
     pub fn set_hardware_status(&mut self, hardware: HardwareProbeResult) {
+        let prev_phase = CudaPackUiPhase::from_hardware(&self.hardware);
+        let next_phase = CudaPackUiPhase::from_hardware(&hardware);
+        let capability_changed = self.hardware.has_nvidia_gpu != hardware.has_nvidia_gpu
+            || self.hardware.has_nvidia_driver != hardware.has_nvidia_driver
+            || self.hardware.directml_available != hardware.directml_available;
+        let clear_hint = hardware.is_cuda_ready() || capability_changed || prev_phase != next_phase;
         self.hardware = hardware;
-        self.provider_hint = None;
+        if clear_hint {
+            self.provider_hint = None;
+        }
     }
 
     /// Returns the four dynamic `Execution Provider` dropdown items (`Auto`, `DirectML`, `CUDA`,
@@ -1087,6 +1099,59 @@ fn compute_hardware_badges(hardware: &HardwareProbeResult) -> (String, String, S
     (directml_badge, cuda_badge, cuda_provider_status)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CudaPackUiPhase {
+    NonNvidia,
+    DriverMissing,
+    NotInstalled,
+    Installing,
+    Ready,
+    Error,
+}
+
+impl CudaPackUiPhase {
+    const fn from_hardware(hardware: &HardwareProbeResult) -> Self {
+        if !hardware.has_nvidia_gpu {
+            Self::NonNvidia
+        } else if !hardware.has_nvidia_driver {
+            Self::DriverMissing
+        } else {
+            match hardware.cuda_runtime {
+                CudaRuntimeState::NotInstalled => Self::NotInstalled,
+                CudaRuntimeState::Installing { .. } => Self::Installing,
+                CudaRuntimeState::Ready { .. } => Self::Ready,
+                CudaRuntimeState::Error(_) => Self::Error,
+            }
+        }
+    }
+}
+
+pub(crate) fn format_cuda_installing_stage_and_detail(
+    stage: &str,
+    archive_index: usize,
+    archive_count: usize,
+    bytes_downloaded: u64,
+    total_bytes: Option<u64>,
+) -> (String, String) {
+    let dl_str = format_binary_size_bytes(bytes_downloaded);
+    let progress_detail = match total_bytes {
+        Some(total) => {
+            let pct = progress_percent(bytes_downloaded, total);
+            format!(
+                "{pct}% \u{00b7} {dl_str} / {}",
+                format_binary_size_bytes(total)
+            )
+        }
+        None => format!("{dl_str} downloaded"),
+    };
+    let stage_text = if stage.trim().is_empty() {
+        format!("Downloading archive {archive_index}/{archive_count}")
+    } else {
+        stage.trim().to_owned()
+    };
+    (stage_text, progress_detail)
+}
+
 fn apply_nvidia_cuda_runtime_state(cuda_runtime: &CudaRuntimeState, view: &mut CudaPackRowView) {
     match cuda_runtime {
         CudaRuntimeState::NotInstalled => {
@@ -1109,19 +1174,13 @@ fn apply_nvidia_cuda_runtime_state(cuda_runtime: &CudaRuntimeState, view: &mut C
             total_bytes,
         } => {
             let pct = total_bytes.map_or(0, |t| progress_percent(*bytes_downloaded, t));
-            let dl_str = format_binary_size_bytes(*bytes_downloaded);
-            let progress_detail = match total_bytes {
-                Some(total) => format!(
-                    "{pct}% \u{00b7} {dl_str} / {}",
-                    format_binary_size_bytes(*total)
-                ),
-                None => format!("{dl_str} downloaded"),
-            };
-            let stage_text = if stage.trim().is_empty() {
-                format!("Downloading archive {archive_index}/{archive_count}")
-            } else {
-                stage.trim().to_owned()
-            };
+            let (stage_text, progress_detail) = format_cuda_installing_stage_and_detail(
+                stage,
+                *archive_index,
+                *archive_count,
+                *bytes_downloaded,
+                *total_bytes,
+            );
             view.pack_status_line =
                 format!("CUDA Runtime Pack \u{00b7} {stage_text} ({progress_detail})");
             "Streaming SHA-256 verification into staging folder \u{00b7} Canceling deletes partial files cleanly."
@@ -2036,6 +2095,8 @@ struct SettingsWindowContext {
     outer_size: (i32, i32),
     suppress_change_events: bool,
     is_valid: bool,
+    last_ep_combo: Option<([ProviderOptionView; 4], ExecutionProvider)>,
+    last_cuda_phase: Option<CudaPackUiPhase>,
 }
 
 /// RAII guard that sets `suppress_change_events = true` without holding a `RefCell` borrow across
@@ -2122,6 +2183,10 @@ impl Win32SettingsWindow {
 
         let state = SettingsFormState::from_config(initial_config, default_output_dir);
         let is_valid = state.can_save();
+        let initial_ep_combo = (
+            state.provider_options(),
+            state.display_selected_execution_provider(),
+        );
         let controls = Rc::new(build_settings_controls(
             hwnd, hinstance, font.0, dpi, &state,
         )?);
@@ -2139,6 +2204,8 @@ impl Win32SettingsWindow {
             outer_size: (outer_w, outer_h),
             suppress_change_events: false,
             is_valid,
+            last_ep_combo: Some(initial_ep_combo),
+            last_cuda_phase: None,
         }));
 
         let hwnd = guard.disarm();
@@ -2236,8 +2303,8 @@ impl Win32SettingsWindow {
             ctx.state.set_hardware_status(hardware);
             ctx.state.active_tab
         };
-        refresh_hardware_ui(&self.context);
-        if active_tab == SettingsTab::Models && self.is_visible() {
+        let needs_full_repaint = refresh_hardware_ui(&self.context);
+        if needs_full_repaint && active_tab == SettingsTab::Models && self.is_visible() {
             force_repaint_settings(self.hwnd);
         }
     }
@@ -3288,28 +3355,53 @@ fn switch_visible_tab(controls: &SettingsControls, tab: SettingsTab) {
     enforce_tab_z_order(controls.tab);
 }
 
-fn refresh_hardware_ui(ctx_rc: &Rc<RefCell<SettingsWindowContext>>) {
+fn refresh_hardware_ui(ctx_rc: &Rc<RefCell<SettingsWindowContext>>) -> bool {
     let _suppress = SuppressChangeEventsGuard::enter(ctx_rc);
 
     let snapshot = {
-        let Ok(ctx) = ctx_rc.try_borrow() else {
-            return;
+        let Ok(mut ctx) = ctx_rc.try_borrow_mut() else {
+            return false;
         };
+        let options = ctx.state.provider_options();
+        let display_ep = ctx.state.display_selected_execution_provider();
+        let phase = CudaPackUiPhase::from_hardware(&ctx.state.hardware);
+        let combo_key = (options.clone(), display_ep);
+        let combo_changed = ctx.last_ep_combo.as_ref() != Some(&combo_key);
+        let phase_changed = ctx.last_cuda_phase != Some(phase);
+        if combo_changed {
+            ctx.last_ep_combo = Some(combo_key);
+        }
+        if phase_changed {
+            ctx.last_cuda_phase = Some(phase);
+        }
         (
             Rc::clone(&ctx.controls),
-            ctx.state.provider_options(),
-            ctx.state.display_selected_execution_provider(),
+            options,
+            display_ep,
             ctx.state.cuda_pack_row_view(),
             ctx.state.provider_hint.clone(),
             ctx.state.active_tab == SettingsTab::Models,
+            combo_changed,
+            phase_changed,
         )
     };
 
-    let (controls, options, display_ep, view, provider_hint, on_models_tab) = snapshot;
+    let (
+        controls,
+        options,
+        display_ep,
+        view,
+        provider_hint,
+        on_models_tab,
+        combo_changed,
+        phase_changed,
+    ) = snapshot;
 
     set_window_text(controls.gpu_summary, &view.gpu_summary_line);
     set_window_text(controls.providers_status, &view.providers_status_line);
-    populate_ep_combo(controls.ep_combo, &options, display_ep);
+    if combo_changed {
+        populate_ep_combo(controls.ep_combo, &options, display_ep);
+    }
     set_window_text(controls.cuda_pack_status, &view.pack_status_line);
     let hint_text = provider_hint
         .as_deref()
@@ -3357,7 +3449,8 @@ fn refresh_hardware_ui(ctx_rc: &Rc<RefCell<SettingsWindowContext>>) {
     show_if(controls.cuda_cancel_btn, view.show_cancel);
     show_if(controls.cuda_delete_btn, view.show_delete);
 
-    // SAFETY: `cuda_progress`, `cuda_pack_status`, and `cuda_hint` are valid child controls.
+    // SAFETY: `cuda_progress`, `providers_status`, `cuda_pack_status`, and `cuda_hint` are valid
+    // child controls.
     unsafe {
         SendMessageW(
             controls.cuda_progress,
@@ -3365,9 +3458,12 @@ fn refresh_hardware_ui(ctx_rc: &Rc<RefCell<SettingsWindowContext>>) {
             Some(WPARAM(view.progress_percent.unwrap_or(0) as usize)),
             None,
         );
+        let _ = InvalidateRect(Some(controls.providers_status), None, true);
         let _ = InvalidateRect(Some(controls.cuda_pack_status), None, true);
         let _ = InvalidateRect(Some(controls.cuda_hint), None, true);
     }
+
+    combo_changed || phase_changed
 }
 
 fn sync_controls_from_state(ctx_rc: &Rc<RefCell<SettingsWindowContext>>) {
@@ -3387,7 +3483,6 @@ fn sync_controls_from_state(ctx_rc: &Rc<RefCell<SettingsWindowContext>>) {
             s.launch_at_signin,
             s.enable_remote_diarization,
             s.enable_overlap_separation,
-            s.execution_provider,
             s.subtitle_font_size,
             s.attributions_summary(),
         )
@@ -3402,7 +3497,6 @@ fn sync_controls_from_state(ctx_rc: &Rc<RefCell<SettingsWindowContext>>) {
         launch_at_signin,
         enable_remote_diarization,
         enable_overlap_separation,
-        execution_provider,
         subtitle_font_size,
         attributions,
     ) = snapshot;
@@ -3411,7 +3505,7 @@ fn sync_controls_from_state(ctx_rc: &Rc<RefCell<SettingsWindowContext>>) {
     set_window_text(c.silence_timeout_edit, &silence_text);
     set_window_text(c.worker_idle_edit, &idle_text);
 
-    // SAFETY: Radio, checkbox, combo, and trackbar handles are valid child controls; no `RefCell`
+    // SAFETY: Radio, checkbox, and trackbar handles are valid child controls; no `RefCell`
     // borrow is held while sending messages.
     unsafe {
         SendMessageW(
@@ -3464,8 +3558,6 @@ fn sync_controls_from_state(ctx_rc: &Rc<RefCell<SettingsWindowContext>>) {
             })),
             None,
         );
-        let ep_idx = ep_to_combo_index(execution_provider);
-        SendMessageW(c.ep_combo, CB_SETCURSEL, Some(WPARAM(ep_idx)), None);
         SendMessageW(
             c.font_slider,
             TBM_SETPOS,
@@ -3939,6 +4031,7 @@ fn handle_cuda_and_ep_command(
                 let res = ctx.state.try_select_execution_provider(chosen);
                 let display_ep = ctx.state.display_selected_execution_provider();
                 let default_hint = ctx.state.cuda_pack_row_view().license_or_hint_line;
+                ctx.last_ep_combo = Some((ctx.state.provider_options(), display_ep));
                 (res, display_ep, default_hint)
             });
             if let Some((res, display_ep, default_hint)) = outcome {
@@ -6866,5 +6959,140 @@ mod tests {
         }
         send_button_click(window.hwnd(), IDC_CUDA_DELETE);
         assert_eq!(event_rx.try_recv().ok(), Some(UiEvent::DeleteCudaRuntime));
+    }
+
+    #[test]
+    fn win32_incremental_cuda_progress_preserves_provider_hint_and_does_not_reset_ep_combo() {
+        use audex_core::hardware::CUDA_RUNTIME_PACK_VERSION;
+        use windows::Win32::UI::Controls::PBM_GETPOS;
+        use windows::Win32::UI::WindowsAndMessaging::{CB_GETITEMDATA, CB_SETITEMDATA};
+
+        const SENTINEL_DATA: isize = 0x5A5A;
+
+        let (event_tx, _event_rx) = crossbeam_channel::bounded::<UiEvent>(16);
+        let mut window =
+            Win32SettingsWindow::create(&AppConfig::default(), default_docs(), event_tx)
+                .expect("create hidden Win32SettingsWindow");
+        let controls = Rc::clone(&window.context.borrow().controls);
+        switch_tab_via_notify(window.hwnd(), controls.tab, SettingsTab::Models);
+
+        // 1. Enter Installing phase (20%) and attempt to pick CUDA (index 2) so `provider_hint`
+        //    is displayed while selection reverts to Auto (index 0).
+        window.update_hardware_status(nvidia_probe(
+            true,
+            CudaRuntimeState::Installing {
+                stage: "Downloading archive 1/5".to_owned(),
+                archive_index: 1,
+                archive_count: 5,
+                bytes_downloaded: 200,
+                total_bytes: Some(1000),
+            },
+        ));
+        let sel_change =
+            WPARAM((usize::try_from(IDC_EP_COMBO).unwrap_or(0)) | ((CBN_SELCHANGE as usize) << 16));
+        // SAFETY: Valid Win32 combobox handle owned by `window`.
+        unsafe {
+            SendMessageW(controls.ep_combo, CB_SETCURSEL, Some(WPARAM(2)), None);
+            SendMessageW(window.hwnd(), WM_COMMAND, Some(sel_change), None);
+            assert_eq!(
+                SendMessageW(controls.ep_combo, CB_GETCURSEL, None, None).0,
+                0
+            );
+            // Tag item 0 with sentinel item data; if `CB_RESETCONTENT` were called on subsequent
+            // progress ticks, this item data would be wiped back to 0.
+            SendMessageW(
+                controls.ep_combo,
+                CB_SETITEMDATA,
+                Some(WPARAM(0)),
+                Some(LPARAM(SENTINEL_DATA)),
+            );
+        }
+        assert!(
+            window
+                .context
+                .borrow()
+                .state
+                .provider_hint
+                .as_deref()
+                .is_some_and(|h| h.contains("Wait for the CUDA Runtime Pack")),
+            "blocked CUDA click during install must set provider_hint"
+        );
+        assert!(get_window_text(controls.cuda_hint).contains("Wait for the CUDA Runtime Pack"));
+
+        // 2. Push incremental 80 ms Installing ticks (45% -> 75%): must NOT clear `provider_hint`
+        //    and must NOT issue `CB_RESETCONTENT` on `ep_combo`, while updating status & progress.
+        for (stage, bytes, expected_pct) in [
+            ("Downloading archive 2/5", 450_u64, 45_isize),
+            ("Downloading archive 4/5", 750_u64, 75_isize),
+        ] {
+            window.update_hardware_status(nvidia_probe(
+                true,
+                CudaRuntimeState::Installing {
+                    stage: stage.to_owned(),
+                    archive_index: 2,
+                    archive_count: 5,
+                    bytes_downloaded: bytes,
+                    total_bytes: Some(1000),
+                },
+            ));
+            assert!(
+                window
+                    .context
+                    .borrow()
+                    .state
+                    .provider_hint
+                    .as_deref()
+                    .is_some_and(|h| h.contains("Wait for the CUDA Runtime Pack")),
+                "incremental Installing tick ({expected_pct}%) must preserve provider_hint"
+            );
+            assert!(get_window_text(controls.cuda_hint).contains("Wait for the CUDA Runtime Pack"));
+            assert!(
+                get_window_text(controls.cuda_pack_status).contains(&format!("{expected_pct}%"))
+            );
+            // SAFETY: Valid Win32 combobox and progress bar handles owned by `window`.
+            unsafe {
+                assert_eq!(
+                    SendMessageW(controls.ep_combo, CB_GETITEMDATA, Some(WPARAM(0)), None).0,
+                    SENTINEL_DATA,
+                    "incremental Installing tick must NOT reset ep_combo (would collapse open dropdown)"
+                );
+                assert_eq!(
+                    SendMessageW(controls.cuda_progress, PBM_GETPOS, None, None).0,
+                    expected_pct
+                );
+            }
+        }
+
+        // 3. Transitioning Installing -> Ready clears `provider_hint` AND repopulates `ep_combo`.
+        window.update_hardware_status(nvidia_probe(
+            true,
+            CudaRuntimeState::Ready {
+                version: CUDA_RUNTIME_PACK_VERSION.to_owned(),
+                installed_bytes: CUDA_RUNTIME_TOTAL_EXTRACTED_BYTES,
+            },
+        ));
+        assert!(window.context.borrow().state.provider_hint.is_none());
+        // SAFETY: Valid Win32 combobox handle owned by `window`.
+        unsafe {
+            assert_eq!(
+                SendMessageW(controls.ep_combo, CB_GETITEMDATA, Some(WPARAM(0)), None).0,
+                0,
+                "Installing -> Ready transition must repopulate ep_combo with updated Ready labels"
+            );
+        }
+
+        // 4. External `update_config` changing `execution_provider` updates `ep_combo` selection
+        //    cleanly through `refresh_hardware_ui`.
+        window.update_config(&AppConfig {
+            execution_provider: ExecutionProvider::DirectMl,
+            ..AppConfig::default()
+        });
+        // SAFETY: Valid Win32 combobox handle owned by `window`.
+        unsafe {
+            assert_eq!(
+                SendMessageW(controls.ep_combo, CB_GETCURSEL, None, None).0,
+                1
+            );
+        }
     }
 }

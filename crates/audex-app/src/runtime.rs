@@ -57,7 +57,8 @@ use crate::autostart::{
 const UI_CHANNEL_CAPACITY: usize = 128;
 const DOWNLOAD_EVENT_CAPACITY: usize = 32;
 const IMPORT_EVENT_CAPACITY: usize = 4;
-const CUDA_EVENT_CAPACITY: usize = 32;
+const CUDA_PROGRESS_CAPACITY: usize = 32;
+const CUDA_DONE_CAPACITY: usize = 4;
 const RUNTIME_TICK_INTERVAL: Duration = Duration::from_millis(100);
 const PROGRESS_PUSH_MIN_INTERVAL: Duration = Duration::from_millis(80);
 const IDLE_RECOVERY_STATUS: &str = "Idle — audio capture starts when listening is enabled";
@@ -72,12 +73,14 @@ enum CudaJobKind {
 struct ActiveCudaInstall {
     id: u64,
     cancel: Arc<AtomicBool>,
+    shutting_down: Arc<AtomicBool>,
     handle: Option<thread::JoinHandle<()>>,
     latest_state: Arc<Mutex<CudaRuntimeState>>,
 }
 
 impl Drop for ActiveCudaInstall {
     fn drop(&mut self) {
+        self.shutting_down.store(true, Ordering::Release);
         self.cancel.store(true, Ordering::Release);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -85,16 +88,15 @@ impl Drop for ActiveCudaInstall {
     }
 }
 
-enum CudaRuntimeJobEvent {
-    Progress {
-        job_id: u64,
-        state: CudaRuntimeState,
-    },
-    Finished {
-        job_id: u64,
-        kind: CudaJobKind,
-        result: std::result::Result<(), CudaRuntimeError>,
-    },
+struct CudaProgressUpdate {
+    job_id: u64,
+    state: CudaRuntimeState,
+}
+
+struct CudaJobFinished {
+    job_id: u64,
+    kind: CudaJobKind,
+    result: std::result::Result<(), CudaRuntimeError>,
 }
 
 struct ActiveDownload {
@@ -368,7 +370,8 @@ struct RuntimeContext {
     shared_hardware: Arc<Mutex<HardwareProbeResult>>,
     active_cuda_install: Option<ActiveCudaInstall>,
     cuda_runtime_error: Option<String>,
-    cuda_tx: Sender<CudaRuntimeJobEvent>,
+    cuda_progress_tx: Sender<CudaProgressUpdate>,
+    cuda_done_tx: Sender<CudaJobFinished>,
     start_instant: Instant,
     recovery_status: String,
     last_audio_levels: Option<AudioLevelsSnapshot>,
@@ -479,15 +482,12 @@ pub fn run_desktop_runtime(config_dir: &Path, cache_dir: &Path, runtimes_dir: &P
         initial_tooltip,
     };
 
-    // Pre-populate Settings -> Models install statuses and local GPU hardware status before
-    // opening the Win32 message loop (zero network calls).
+    // Pre-populate Settings -> Models install statuses before opening the Win32 message loop
+    // (zero network calls). Local GPU hardware probing runs once on the coordinator thread during
+    // `start_on_launch` so the Win32 UI thread stays non-blocking.
     let initial_statuses = build_model_statuses(cache_dir, &HashMap::new(), &HashMap::new());
     if let Err(err) = ui_handle.update_model_statuses(initial_statuses) {
         warn!(error = %err, "failed to enqueue initial model statuses for Settings UI");
-    }
-    let initial_hardware = probe_local_hardware(runtimes_dir);
-    if let Err(err) = ui_handle.update_hardware_status(initial_hardware.clone()) {
-        warn!(error = %err, "failed to enqueue initial hardware status for Settings UI");
     }
     if let Some(warning) = startup_warning {
         send_notification(
@@ -511,7 +511,6 @@ pub fn run_desktop_runtime(config_dir: &Path, cache_dir: &Path, runtimes_dir: &P
                 user_documents_dir,
                 session_paths,
                 worker_spec,
-                initial_hardware,
                 autostart,
                 ui_handle,
                 &ui_event_rx,
@@ -545,13 +544,13 @@ fn run_coordinator_thread(
     user_documents_dir: PathBuf,
     session_paths: SessionPaths,
     worker_spec: WorkerLaunchSpec,
-    initial_hardware: HardwareProbeResult,
     autostart: Option<WindowsAutostartManager>,
     ui_handle: UiHandle,
     ui_event_rx: &Receiver<UiEvent>,
 ) {
     let vad = RuntimeVad::new(cache_dir.clone());
     let vad_handle = vad.clone();
+    let initial_hardware = HardwareProbeResult::default();
     let shared_hardware = Arc::new(Mutex::new(initial_hardware.clone()));
     let backend = HardwareAwareBackend::new(
         ChildWorkerBackend::new(worker_spec),
@@ -568,7 +567,9 @@ fn run_coordinator_thread(
 
     let (dl_tx, dl_rx) = bounded::<DownloadFinished>(DOWNLOAD_EVENT_CAPACITY);
     let (import_tx, import_rx) = bounded::<OfflineImportFinished>(IMPORT_EVENT_CAPACITY);
-    let (cuda_tx, cuda_rx) = bounded::<CudaRuntimeJobEvent>(CUDA_EVENT_CAPACITY);
+    let (cuda_progress_tx, cuda_progress_rx) =
+        bounded::<CudaProgressUpdate>(CUDA_PROGRESS_CAPACITY);
+    let (cuda_done_tx, cuda_done_rx) = bounded::<CudaJobFinished>(CUDA_DONE_CAPACITY);
     let start_instant = Instant::now();
     let ctx = RuntimeContext {
         config_path,
@@ -589,7 +590,8 @@ fn run_coordinator_thread(
         shared_hardware,
         active_cuda_install: None,
         cuda_runtime_error: None,
-        cuda_tx,
+        cuda_progress_tx,
+        cuda_done_tx,
         start_instant,
         recovery_status: IDLE_RECOVERY_STATUS.to_owned(),
         last_audio_levels: None,
@@ -645,9 +647,14 @@ fn run_coordinator_thread(
                     controller.handle_offline_import_finished(&finished);
                 }
             }
-            recv(cuda_rx) -> msg => {
-                if let Ok(cuda_event) = msg {
-                    controller.handle_cuda_runtime_event(cuda_event);
+            recv(cuda_progress_rx) -> msg => {
+                if let Ok(update) = msg {
+                    controller.handle_cuda_runtime_progress(update);
+                }
+            }
+            recv(cuda_done_rx) -> msg => {
+                if let Ok(finished) = msg {
+                    controller.handle_cuda_runtime_finished(finished);
                 }
             }
             recv(events_rx) -> msg => {
@@ -759,6 +766,15 @@ where
     fn forward_worker_fallback(&mut self) {
         if let Some(reason) = self.coordinator.inference_mut().take_fallback_notice() {
             self.report_worker_fallback(&reason);
+        }
+    }
+
+    fn sync_after_worker_reload(&mut self, was_active: bool) {
+        self.forward_worker_fallback();
+        if was_active && !self.coordinator.state().is_active() {
+            self.stop_capture();
+            self.ctx.auto_start.on_non_model_error();
+            self.sync_tray_mode();
         }
     }
 
@@ -939,6 +955,12 @@ where
                     .active_model_profile
                     .clone_into(&mut new_cfg.active_model_profile);
                 new_cfg.model_tier = current.model_tier;
+                // Clamp `execution_provider` against current local hardware readiness so a `Save`
+                // racing with `DeleteCudaRuntime` can never persist unavailable `cuda`.
+                new_cfg.execution_provider = self
+                    .ctx
+                    .hardware
+                    .effective_runtime_provider(new_cfg.execution_provider);
                 self.apply_and_persist_config(new_cfg, true);
             }
             UiEvent::DownloadModel(profile_id) => {
@@ -1287,11 +1309,7 @@ where
                 new_cfg.clone(),
                 "failed to apply live config update",
             );
-            self.forward_worker_fallback();
-            if !self.coordinator.state().is_active() {
-                self.stop_capture();
-                self.ctx.auto_start.on_non_model_error();
-            }
+            self.sync_after_worker_reload(true);
         } else {
             if !self.apply_config_update_or_notify(
                 new_cfg.clone(),
@@ -1595,6 +1613,7 @@ where
                 push_model_statuses(&self.ctx);
 
                 if deleting_addon && self.coordinator.inference_mut().is_worker_running() {
+                    let was_active = self.coordinator.state().is_active();
                     if let Err(err) = self.coordinator.reload_worker() {
                         warn!(profile_id, error = %err, "failed to reload worker after deleting add-on pack");
                         send_notification(
@@ -1604,12 +1623,7 @@ where
                             format!("Deleted add-on pack, but restarting the worker failed: {err}"),
                         );
                     }
-                    self.forward_worker_fallback();
-                    if !self.coordinator.state().is_active() {
-                        self.stop_capture();
-                        self.ctx.auto_start.on_non_model_error();
-                        self.sync_tray_mode();
-                    }
+                    self.sync_after_worker_reload(was_active);
                 }
             }
             Err(err) => {
@@ -1710,7 +1724,16 @@ where
 
         match start_result {
             Ok(()) => {
-                self.refresh_hardware_status();
+                if let Some(active) = self.ctx.active_cuda_install.as_ref() {
+                    let live_state = active
+                        .latest_state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    let mut updated = self.ctx.hardware.clone();
+                    updated.cuda_runtime = live_state;
+                    self.apply_hardware_status(updated);
+                }
             }
             Err(msg) => {
                 self.ctx.cuda_runtime_error = Some(msg.clone());
@@ -1732,114 +1755,103 @@ where
         }
     }
 
-    fn handle_cuda_runtime_event(&mut self, event: CudaRuntimeJobEvent) {
-        match event {
-            CudaRuntimeJobEvent::Progress { job_id, state } => {
-                let Some(active) = self.ctx.active_cuda_install.as_ref() else {
-                    return;
+    fn handle_cuda_runtime_progress(&mut self, update: CudaProgressUpdate) {
+        let Some(active) = self.ctx.active_cuda_install.as_ref() else {
+            return;
+        };
+        if active.id != update.job_id {
+            return;
+        }
+        *active
+            .latest_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = update.state.clone();
+        let mut updated = self.ctx.hardware.clone();
+        updated.cuda_runtime = update.state;
+        self.apply_hardware_status(updated);
+    }
+
+    fn handle_cuda_runtime_finished(&mut self, finished: CudaJobFinished) {
+        let CudaJobFinished {
+            job_id,
+            kind,
+            result,
+        } = finished;
+        let matches_active = self
+            .ctx
+            .active_cuda_install
+            .as_ref()
+            .is_some_and(|active| active.id == job_id);
+        if !matches_active {
+            return;
+        }
+        if let Some(mut active) = self.ctx.active_cuda_install.take()
+            && let Some(handle) = active.handle.take()
+            && let Err(payload) = handle.join()
+        {
+            warn!(?kind, "CUDA runtime worker thread panicked: {payload:?}");
+        }
+
+        match result {
+            Ok(()) => {
+                self.ctx.cuda_runtime_error = None;
+                self.refresh_hardware_status();
+                self.coordinator.reset_fallback_notification_dedup();
+                let body = match kind {
+                    CudaJobKind::Install => {
+                        "Isolated CUDA runtime pack (ORT 1.24.4 + CUDA 12.8 / cuDNN 9) is verified and ready."
+                    }
+                    CudaJobKind::OfflineImport => {
+                        "Imported and verified the isolated CUDA runtime pack from offline folder."
+                    }
                 };
-                if active.id != job_id {
-                    return;
-                }
-                *active
-                    .latest_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = state.clone();
-                let mut updated = self.ctx.hardware.clone();
-                updated.cuda_runtime = state;
-                self.apply_hardware_status(updated);
-            }
-            CudaRuntimeJobEvent::Finished {
-                job_id,
-                kind,
-                result,
-            } => {
-                let matches_active = self
-                    .ctx
-                    .active_cuda_install
-                    .as_ref()
-                    .is_some_and(|active| active.id == job_id);
-                if !matches_active {
-                    return;
-                }
-                if let Some(mut active) = self.ctx.active_cuda_install.take()
-                    && let Some(handle) = active.handle.take()
-                    && let Err(payload) = handle.join()
+                send_notification(
+                    &self.ctx.ui_handle,
+                    NotificationLevel::Info,
+                    "CUDA Runtime Installed",
+                    body,
+                );
+
+                let configured_ep = self.coordinator.config().execution_provider;
+                if matches!(
+                    configured_ep,
+                    ExecutionProvider::Auto | ExecutionProvider::Cuda
+                ) && self.coordinator.inference_mut().is_worker_running()
                 {
-                    warn!(?kind, "CUDA runtime worker thread panicked: {payload:?}");
-                }
-
-                match result {
-                    Ok(()) => {
-                        self.ctx.cuda_runtime_error = None;
-                        self.refresh_hardware_status();
-                        self.coordinator.reset_fallback_notification_dedup();
-                        let body = match kind {
-                            CudaJobKind::Install => {
-                                "Isolated CUDA runtime pack (ORT 1.24.4 + CUDA 12.8 / cuDNN 9) is verified and ready."
-                            }
-                            CudaJobKind::OfflineImport => {
-                                "Imported and verified the isolated CUDA runtime pack from offline folder."
-                            }
-                        };
+                    let was_active = self.coordinator.state().is_active();
+                    if let Err(err) = self.coordinator.reload_worker() {
+                        warn!(
+                            error = %err,
+                            "failed to reload inference worker onto isolated CUDA runtime"
+                        );
                         send_notification(
                             &self.ctx.ui_handle,
-                            NotificationLevel::Info,
-                            "CUDA Runtime Installed",
-                            body,
-                        );
-
-                        let configured_ep = self.coordinator.config().execution_provider;
-                        if matches!(
-                            configured_ep,
-                            ExecutionProvider::Auto | ExecutionProvider::Cuda
-                        ) && self.coordinator.inference_mut().is_worker_running()
-                        {
-                            if let Err(err) = self.coordinator.reload_worker() {
-                                warn!(
-                                    error = %err,
-                                    "failed to reload inference worker onto isolated CUDA runtime"
-                                );
-                                send_notification(
-                                    &self.ctx.ui_handle,
-                                    NotificationLevel::Warning,
-                                    "Worker Reload Failed",
-                                    format!(
-                                        "CUDA runtime installed, but restarting the inference worker failed: {err}"
-                                    ),
-                                );
-                            }
-                            self.forward_worker_fallback();
-                            if !self.coordinator.state().is_active() {
-                                self.stop_capture();
-                                self.ctx.auto_start.on_non_model_error();
-                                self.sync_tray_mode();
-                            }
-                        }
-                    }
-                    Err(CudaRuntimeError::Cancelled) => {
-                        self.ctx.cuda_runtime_error = None;
-                        self.refresh_hardware_status();
-                    }
-                    Err(err) => {
-                        let msg = err.to_string();
-                        warn!(?kind, error = %msg, "CUDA runtime pack acquisition failed");
-                        self.ctx.cuda_runtime_error = Some(msg.clone());
-                        let mut probed = self.hardware_prober.probe(&self.ctx.runtimes_dir);
-                        probed.cuda_runtime = CudaRuntimeState::Error(msg.clone());
-                        self.apply_hardware_status(probed);
-                        let title = match kind {
-                            CudaJobKind::Install => "CUDA Runtime Install Failed",
-                            CudaJobKind::OfflineImport => "CUDA Runtime Import Failed",
-                        };
-                        send_notification(
-                            &self.ctx.ui_handle,
-                            NotificationLevel::Error,
-                            title,
-                            msg,
+                            NotificationLevel::Warning,
+                            "Worker Reload Failed",
+                            format!(
+                                "CUDA runtime installed, but restarting the inference worker failed: {err}"
+                            ),
                         );
                     }
+                    self.sync_after_worker_reload(was_active);
                 }
+            }
+            Err(CudaRuntimeError::Cancelled) => {
+                self.ctx.cuda_runtime_error = None;
+                self.refresh_hardware_status();
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                warn!(?kind, error = %msg, "CUDA runtime pack acquisition failed");
+                self.ctx.cuda_runtime_error = Some(msg.clone());
+                let mut probed = self.hardware_prober.probe(&self.ctx.runtimes_dir);
+                probed.cuda_runtime = CudaRuntimeState::Error(msg.clone());
+                self.apply_hardware_status(probed);
+                let title = match kind {
+                    CudaJobKind::Install => "CUDA Runtime Install Failed",
+                    CudaJobKind::OfflineImport => "CUDA Runtime Import Failed",
+                };
+                send_notification(&self.ctx.ui_handle, NotificationLevel::Error, title, msg);
             }
         }
     }
@@ -1852,6 +1864,7 @@ where
         // CRITICAL Windows concurrency rule: flush any active utterance and shut down any
         // running `--inference-worker` FIRST so Windows releases all CUDA DLL file locks and
         // GPU VRAM returns to 0 MB before removing `%LOCALAPPDATA%\Audex\runtimes\cuda\`.
+        let was_active = self.coordinator.state().is_active();
         let worker_was_running = self.coordinator.inference_mut().is_worker_running();
         if let Err(err) = self.coordinator.suspend_worker() {
             warn!(
@@ -1878,12 +1891,7 @@ where
                         "failed to respawn inference worker after deleting CUDA runtime"
                     );
                 }
-                self.forward_worker_fallback();
-                if !self.coordinator.state().is_active() {
-                    self.stop_capture();
-                    self.ctx.auto_start.on_non_model_error();
-                    self.sync_tray_mode();
-                }
+                self.sync_after_worker_reload(was_active);
             }
             Err(err) => {
                 let msg = err.to_string();
@@ -1902,12 +1910,7 @@ where
                 );
                 if worker_was_running {
                     let _ = self.coordinator.resume_worker_if_active();
-                    self.forward_worker_fallback();
-                    if !self.coordinator.state().is_active() {
-                        self.stop_capture();
-                        self.ctx.auto_start.on_non_model_error();
-                        self.sync_tray_mode();
-                    }
+                    self.sync_after_worker_reload(was_active);
                 }
             }
         }
@@ -2096,6 +2099,7 @@ fn start_threaded_model_download(
 
 fn cancel_and_join_cuda_install(ctx: &mut RuntimeContext) {
     if let Some(mut active) = ctx.active_cuda_install.take() {
+        active.shutting_down.store(true, Ordering::Release);
         active.cancel.store(true, Ordering::Release);
         if let Some(handle) = active.handle.take()
             && let Err(payload) = handle.join()
@@ -2131,13 +2135,16 @@ fn start_threaded_cuda_runtime_job(
 ) -> std::result::Result<(), String> {
     let job_id = ctx.alloc_job_id();
     let cancel = Arc::new(AtomicBool::new(false));
+    let shutting_down = Arc::new(AtomicBool::new(false));
     let initial_state = initial_cuda_installing_state(kind);
     let latest_state = Arc::new(Mutex::new(initial_state));
 
     let downloader = ctx.downloader.clone();
     let runtimes_dir = ctx.runtimes_dir.clone();
-    let cuda_tx = ctx.cuda_tx.clone();
+    let cuda_progress_tx = ctx.cuda_progress_tx.clone();
+    let cuda_done_tx = ctx.cuda_done_tx.clone();
     let cancel_thread = Arc::clone(&cancel);
+    let shutting_down_thread = Arc::clone(&shutting_down);
     let latest_state_thread = Arc::clone(&latest_state);
     let thread_name = match kind {
         CudaJobKind::Install => "audex-cuda-install",
@@ -2175,7 +2182,7 @@ fn start_threaded_cuda_runtime_job(
                     last_push = Instant::now();
                     last_stage = progress.stage;
                     last_archive_index = progress.archive_index;
-                    let _ = cuda_tx.try_send(CudaRuntimeJobEvent::Progress { job_id, state });
+                    let _ = cuda_progress_tx.try_send(CudaProgressUpdate { job_id, state });
                 }
             };
 
@@ -2197,11 +2204,13 @@ fn start_threaded_cuda_runtime_job(
                 }
             };
 
-            if let Err(err) = cuda_tx.send(CudaRuntimeJobEvent::Finished {
-                job_id,
-                kind,
-                result,
-            }) {
+            if !shutting_down_thread.load(Ordering::Acquire)
+                && let Err(err) = cuda_done_tx.try_send(CudaJobFinished {
+                    job_id,
+                    kind,
+                    result,
+                })
+            {
                 warn!(error = %err, "failed to report CUDA runtime job completion to coordinator");
             }
         });
@@ -2211,6 +2220,7 @@ fn start_threaded_cuda_runtime_job(
             ctx.active_cuda_install = Some(ActiveCudaInstall {
                 id: job_id,
                 cancel,
+                shutting_down,
                 handle: Some(handle),
                 latest_state,
             });
@@ -2563,7 +2573,8 @@ mod tests {
         loop_rx: audex_ui::UiLoopReceiver,
         _dl_rx: Receiver<DownloadFinished>,
         import_rx: Receiver<OfflineImportFinished>,
-        _cuda_rx: Receiver<CudaRuntimeJobEvent>,
+        cuda_progress_rx: Receiver<CudaProgressUpdate>,
+        cuda_done_rx: Receiver<CudaJobFinished>,
     }
 
     impl
@@ -2661,7 +2672,8 @@ mod tests {
             let (ui_handle, loop_rx, _event_tx, _event_rx) = UiHandle::create_channels(64);
             let (dl_tx, dl_rx) = bounded(8);
             let (import_tx, import_rx) = bounded(8);
-            let (cuda_tx, cuda_rx) = bounded(16);
+            let (cuda_progress_tx, cuda_progress_rx) = bounded(CUDA_PROGRESS_CAPACITY);
+            let (cuda_done_tx, cuda_done_rx) = bounded(CUDA_DONE_CAPACITY);
             let (
                 vad,
                 backend,
@@ -2704,7 +2716,8 @@ mod tests {
                 shared_hardware,
                 active_cuda_install: None,
                 cuda_runtime_error: None,
-                cuda_tx,
+                cuda_progress_tx,
+                cuda_done_tx,
                 start_instant: Instant::now(),
                 recovery_status: IDLE_RECOVERY_STATUS.to_owned(),
                 last_audio_levels: None,
@@ -2725,7 +2738,8 @@ mod tests {
                 loop_rx,
                 _dl_rx: dl_rx,
                 import_rx,
-                _cuda_rx: cuda_rx,
+                cuda_progress_rx,
+                cuda_done_rx,
             }
         }
 
@@ -2760,7 +2774,7 @@ mod tests {
                 .expect("expected active CUDA install")
                 .id;
             self.controller
-                .handle_cuda_runtime_event(CudaRuntimeJobEvent::Progress { job_id, state });
+                .handle_cuda_runtime_progress(CudaProgressUpdate { job_id, state });
             self.drain_commands()
         }
 
@@ -2777,7 +2791,7 @@ mod tests {
                 .expect("expected active CUDA install")
                 .id;
             self.controller
-                .handle_cuda_runtime_event(CudaRuntimeJobEvent::Finished {
+                .handle_cuda_runtime_finished(CudaJobFinished {
                     job_id,
                     kind,
                     result,
@@ -3397,10 +3411,12 @@ mod tests {
         fn record_active_job(kind: CudaJobKind, ctx: &mut RuntimeContext) {
             let job_id = ctx.alloc_job_id();
             let cancel = Arc::new(AtomicBool::new(false));
+            let shutting_down = Arc::new(AtomicBool::new(false));
             let latest_state = Arc::new(Mutex::new(initial_cuda_installing_state(kind)));
             ctx.active_cuda_install = Some(ActiveCudaInstall {
                 id: job_id,
                 cancel,
+                shutting_down,
                 handle: None,
                 latest_state,
             });
@@ -6277,6 +6293,7 @@ mod tests {
         harness.controller.ctx.active_cuda_install = Some(ActiveCudaInstall {
             id: 42,
             cancel,
+            shutting_down: Arc::new(AtomicBool::new(false)),
             handle: Some(handle),
             latest_state: Arc::new(Mutex::new(initial_cuda_installing_state(
                 CudaJobKind::Install,
@@ -6289,6 +6306,226 @@ mod tests {
         assert!(
             thread_observed_cancel.load(Ordering::Acquire),
             "shutdown must cancel and join any active CUDA runtime install thread"
+        );
+    }
+
+    #[test]
+    fn shutdown_completes_without_deadlock_when_cuda_progress_channel_is_full() {
+        let mut harness = TestRuntimeHarness::with_fakes_and_hardware(
+            AppConfig::default(),
+            FakeHardwareProber::nvidia_not_installed(),
+        );
+
+        // Fill `cuda_progress_rx` to 100% capacity without draining it (simulating heavy
+        // 80 ms progress backpressure when ExitRequested arrives).
+        for idx in 0..CUDA_PROGRESS_CAPACITY {
+            let state = CudaRuntimeState::Installing {
+                stage: format!("Downloading archive 1/5 (chunk {idx})"),
+                archive_index: 1,
+                archive_count: 5,
+                bytes_downloaded: (idx as u64) * 1024,
+                total_bytes: Some(CUDA_RUNTIME_TOTAL_ARCHIVE_BYTES),
+            };
+            harness
+                .controller
+                .ctx
+                .cuda_progress_tx
+                .try_send(CudaProgressUpdate { job_id: 99, state })
+                .expect("progress slot must accept up to CUDA_PROGRESS_CAPACITY messages");
+        }
+        assert!(
+            harness
+                .controller
+                .ctx
+                .cuda_progress_tx
+                .try_send(CudaProgressUpdate {
+                    job_id: 99,
+                    state: initial_cuda_installing_state(CudaJobKind::Install),
+                })
+                .is_err(),
+            "cuda_progress_tx must be completely full before shutdown"
+        );
+
+        // Verify that even while `cuda_progress_rx` is completely full and undrained, the
+        // dedicated `cuda_done_tx` still delivers completion without blocking!
+        harness
+            .controller
+            .ctx
+            .cuda_done_tx
+            .try_send(CudaJobFinished {
+                job_id: 1,
+                kind: CudaJobKind::Install,
+                result: Err(CudaRuntimeError::Cancelled),
+            })
+            .expect("dedicated cuda_done_tx must never be blocked by full progress channel");
+        assert!(harness.cuda_done_rx.try_recv().is_ok());
+
+        // Spawn a worker thread that mirrors `start_threaded_cuda_runtime_job`: keeps attempting
+        // non-blocking progress sends into the full progress channel, observes `cancel`, and
+        // completes cleanly on shutdown without blocking on either channel.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let cancel_thread = Arc::clone(&cancel);
+        let shutting_down_thread = Arc::clone(&shutting_down);
+        let progress_tx = harness.controller.ctx.cuda_progress_tx.clone();
+        let done_tx = harness.controller.ctx.cuda_done_tx.clone();
+        let finished_flag = Arc::new(AtomicBool::new(false));
+        let finished_flag_thread = Arc::clone(&finished_flag);
+
+        let handle = thread::spawn(move || {
+            while !cancel_thread.load(Ordering::Acquire) {
+                let _ = progress_tx.try_send(CudaProgressUpdate {
+                    job_id: 99,
+                    state: initial_cuda_installing_state(CudaJobKind::Install),
+                });
+                thread::sleep(Duration::from_millis(2));
+            }
+            if !shutting_down_thread.load(Ordering::Acquire) {
+                let _ = done_tx.try_send(CudaJobFinished {
+                    job_id: 99,
+                    kind: CudaJobKind::Install,
+                    result: Err(CudaRuntimeError::Cancelled),
+                });
+            }
+            finished_flag_thread.store(true, Ordering::Release);
+        });
+
+        harness.controller.ctx.active_cuda_install = Some(ActiveCudaInstall {
+            id: 99,
+            cancel,
+            shutting_down,
+            handle: Some(handle),
+            latest_state: Arc::new(Mutex::new(initial_cuda_installing_state(
+                CudaJobKind::Install,
+            ))),
+        });
+
+        // Keep `cuda_progress_rx` alive and completely undrained during `shutdown()`.
+        assert_eq!(harness.cuda_progress_rx.len(), CUDA_PROGRESS_CAPACITY);
+        let (done_signal_tx, done_signal_rx) = bounded(1);
+        let shutdown_thread = thread::spawn(move || {
+            harness.controller.shutdown();
+            let _ = done_signal_tx.send(harness.controller.ctx.active_cuda_install.is_none());
+            // Keep receivers alive until after shutdown completes.
+            drop(harness.cuda_progress_rx);
+            drop(harness.cuda_done_rx);
+        });
+
+        let cleared = done_signal_rx.recv_timeout(Duration::from_secs(3)).expect(
+            "shutdown() must complete promptly without deadlocking on full cuda_progress_rx",
+        );
+        assert!(cleared);
+        shutdown_thread.join().expect("shutdown thread join");
+        assert!(finished_flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn delete_cuda_runtime_preserves_waiting_for_models_and_still_auto_starts_when_vad_finishes() {
+        let prober = FakeHardwareProber::nvidia_ready();
+        let mut harness = TestRuntimeHarness::with_fakes_and_hardware(
+            AppConfig {
+                listening_mode: ListeningMode::VoiceActivated,
+                ..AppConfig::default()
+            },
+            prober.clone(),
+        );
+        harness.install_profile(DEFAULT_ASR_PROFILE_ID);
+        // Leave `silero-vad-v6.3` missing so startup enters `Idle` with `WaitingForModels` armed
+        // and starts the automatic background Silero VAD download.
+        let _ = harness.run_startup();
+        assert_eq!(
+            harness.controller.coordinator.state(),
+            &ListeningState::Idle
+        );
+        assert!(
+            harness
+                .controller
+                .ctx
+                .active_downloads
+                .contains_key(SILERO_VAD_PROFILE_ID)
+        );
+        assert!(!harness.controller.capture.active);
+
+        // Wire fake deletion to flip probed state to NotInstalled and click DeleteCudaRuntime
+        // while Audex is idle and waiting for Silero VAD v6.3.
+        harness.controller.cuda_manager.on_delete_state = Some(Arc::clone(&prober.result));
+        let delete_cmds = harness.send_event(UiEvent::DeleteCudaRuntime);
+        assert_eq!(
+            last_hardware_update(&delete_cmds).map(|hw| &hw.cuda_runtime),
+            Some(&CudaRuntimeState::NotInstalled)
+        );
+        assert_eq!(
+            harness.controller.coordinator.state(),
+            &ListeningState::Idle
+        );
+
+        // Completing the Silero VAD download must STILL auto-start listening (`WaitingForModels`
+        // was NOT disarmed by DeleteCudaRuntime).
+        let vad_cmds = harness.complete_download(SILERO_VAD_PROFILE_ID);
+        assert_eq!(
+            harness.controller.coordinator.state(),
+            &ListeningState::Monitoring,
+            "DeleteCudaRuntime while WaitingForModels must not disarm auto-start"
+        );
+        assert!(harness.controller.capture.active);
+        let notes = collect_notifications(&vad_cmds);
+        assert!(
+            notes.iter().any(|n| n.title == "Model Download Complete"
+                && n.body.contains(AUTO_START_LISTENING_NOTE)),
+            "expected auto-start confirmation note, got: {notes:?}"
+        );
+    }
+
+    #[test]
+    fn save_config_after_delete_cuda_runtime_clamps_unavailable_cuda_to_auto() {
+        let prober = FakeHardwareProber::nvidia_ready();
+        let mut harness = TestRuntimeHarness::with_fakes_and_hardware(
+            AppConfig {
+                listening_mode: ListeningMode::AlwaysOn,
+                execution_provider: ExecutionProvider::Cuda,
+                ..AppConfig::default()
+            },
+            prober.clone(),
+        );
+        harness.install_profile(DEFAULT_ASR_PROFILE_ID);
+        harness.controller.cuda_manager.on_delete_state = Some(Arc::clone(&prober.result));
+
+        let _ = harness.run_startup();
+        assert_eq!(
+            harness.controller.coordinator.inference_mut().started_eps,
+            vec![ExecutionProvider::Cuda]
+        );
+
+        // Delete the CUDA runtime pack; then simulate a racing SaveConfig carrying stale `Cuda`.
+        let _ = harness.send_event(UiEvent::DeleteCudaRuntime);
+        assert!(!harness.controller.ctx.hardware.is_cuda_ready());
+
+        let stale_save = AppConfig {
+            listening_mode: ListeningMode::AlwaysOn,
+            execution_provider: ExecutionProvider::Cuda,
+            subtitle_font_size: 16,
+            ..AppConfig::default()
+        };
+        let save_cmds = harness.send_event(UiEvent::SaveConfig(stale_save));
+
+        let persisted = AppConfig::load_from_file(&harness.controller.ctx.config_path)
+            .expect("reload config.toml");
+        assert_eq!(
+            persisted.execution_provider,
+            ExecutionProvider::Auto,
+            "SaveConfig must clamp unavailable Cuda to Auto before persisting config.toml"
+        );
+        assert_eq!(persisted.subtitle_font_size, 16);
+        assert_eq!(
+            harness.controller.coordinator.config().execution_provider,
+            ExecutionProvider::Auto
+        );
+        assert!(
+            save_cmds.iter().any(|cmd| matches!(
+                cmd,
+                UiCommand::UpdateConfig(cfg) if cfg.execution_provider == ExecutionProvider::Auto
+            )),
+            "SaveConfig must sync clamped Auto EP back to Settings UI: {save_cmds:?}"
         );
     }
 }
