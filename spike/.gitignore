@@ -1,0 +1,5 @@
+# Ignore downloaded multi-hundred-MB archives, extracted DLL caches, and audio clips on scratch branch
+downloads/
+runtime_staging/
+audio_cache/
+target/

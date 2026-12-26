@@ -1,0 +1,10 @@
+﻿{
+    "label":  "whisper_base_cuda",
+    "profile":  "whisper-base-fp32-gpu",
+    "ep":  "cuda",
+    "vram_before_mib":  0,
+    "vram_peak_mib":  1778,
+    "vram_delta_mib":  1778,
+    "vram_after_exit_mib":  0,
+    "poll_samples":  37
+}

@@ -1,0 +1,10 @@
+﻿{
+    "label":  "whisper_large_v3_dml_cpu",
+    "profile":  "whisper-large-v3-fp32-gpu",
+    "ep":  "directml",
+    "vram_before_mib":  0,
+    "vram_peak_mib":  3248,
+    "vram_delta_mib":  3248,
+    "vram_after_exit_mib":  0,
+    "poll_samples":  393
+}

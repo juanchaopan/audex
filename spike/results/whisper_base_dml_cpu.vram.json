@@ -1,0 +1,10 @@
+﻿{
+    "label":  "whisper_base_dml_cpu",
+    "profile":  "whisper-base-fp32-gpu",
+    "ep":  "directml",
+    "vram_before_mib":  0,
+    "vram_peak_mib":  386,
+    "vram_delta_mib":  386,
+    "vram_after_exit_mib":  0,
+    "poll_samples":  38
+}

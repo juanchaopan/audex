@@ -28,7 +28,10 @@ use crate::ipc::{
     IpcAudioChunk, ParentMessage, WorkerRequest, WorkerResponse, read_parent_message,
     write_response,
 };
-use crate::runtime::{InferenceError, ensure_ort_initialized, resolve_execution_provider};
+use crate::runtime::{
+    InferenceError, ensure_ort_initialized, ready_isolated_cuda_runtime_dir,
+    resolve_execution_provider,
+};
 use crate::vad::compute_rms;
 
 pub use crate::ipc::WorkerInitConfig;
@@ -149,7 +152,22 @@ impl WorkerEngineFactory for ProductionWorkerFactory {
             verify_dir_if_manifest_present(dir, OVERLAP_SEPARATION_PROFILE_ID)?;
         }
 
-        let _ = ensure_ort_initialized(&self.dll_search_dirs)?;
+        let mut search_dirs = Vec::new();
+        if matches!(
+            init.execution_provider,
+            ExecutionProvider::Auto | ExecutionProvider::Cuda
+        ) && let Some(cuda_dir) = ready_isolated_cuda_runtime_dir()
+        {
+            info!(
+                cuda_runtime_dir = %cuda_dir.display(),
+                requested_ep = ?init.execution_provider,
+                "selecting isolated CUDA ONNX Runtime pack for inference worker"
+            );
+            search_dirs.push(cuda_dir);
+        }
+        search_dirs.extend(self.dll_search_dirs.iter().cloned());
+
+        let _ = ensure_ort_initialized(&search_dirs)?;
         let diarizer = SpeakerDiarizer::from_dirs(
             init.enable_remote_diarization,
             init.diarization_dir.as_deref(),
