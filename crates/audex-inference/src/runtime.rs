@@ -584,6 +584,62 @@ pub(crate) fn init_ort_for_worker_with_search_dirs(
     })
 }
 
+/// Resolves which `onnxruntime.dll` path (and whether it comes from the isolated CUDA runtime
+/// pack) `--inference-worker` selects for `requested_ep`, `runtimes_dir`, and `exe_dir` without
+/// loading `onnxruntime.dll` or mutating process-global state.
+///
+/// Selects `<runtimes_dir>/cuda/onnxruntime.dll` (`isolated_cuda_runtime = true`) ONLY when
+/// `requested_ep` is [`ExecutionProvider::Auto`] or [`ExecutionProvider::Cuda`] and
+/// `<runtimes_dir>/cuda/` holds a verified CUDA runtime pack matching `spec`. Otherwise returns
+/// bundled `<exe_dir>/onnxruntime.dll` (`isolated_cuda_runtime = false`).
+pub fn resolve_worker_ort_runtime_path_with_spec(
+    requested_ep: ExecutionProvider,
+    runtimes_dir: Option<&Path>,
+    exe_dir: &Path,
+    spec: crate::cuda_runtime::CudaRuntimePackSpec<'_>,
+) -> OrtRuntimeLoadInfo {
+    let cuda_dir = resolve_eligible_worker_cuda_dir_with(requested_ep, runtimes_dir, |root| {
+        crate::cuda_runtime::inspect_cuda_runtime_state_with_spec(root, spec).is_ready()
+    });
+    let candidates = collect_worker_ort_dylib_candidates_from(
+        None,
+        None,
+        cuda_dir.as_deref(),
+        Some(exe_dir.to_path_buf()),
+        &[],
+        &[],
+    );
+    let dll_path = candidates
+        .iter()
+        .find(|p| p.is_file())
+        .cloned()
+        .unwrap_or_else(|| exe_dir.join(ORT_DLL_NAME));
+    let isolated_cuda_runtime = cuda_dir.as_deref().is_some_and(|dir| {
+        dll_path
+            .parent()
+            .is_some_and(|dll_dir| same_dir_path(dll_dir, dir))
+    });
+    OrtRuntimeLoadInfo {
+        dll_path,
+        isolated_cuda_runtime,
+    }
+}
+
+/// Resolves which `onnxruntime.dll` path `--inference-worker` selects for `requested_ep`,
+/// `runtimes_dir`, and `exe_dir` using the production pinned CUDA runtime pack specification.
+pub fn resolve_worker_ort_runtime_path(
+    requested_ep: ExecutionProvider,
+    runtimes_dir: Option<&Path>,
+    exe_dir: &Path,
+) -> OrtRuntimeLoadInfo {
+    resolve_worker_ort_runtime_path_with_spec(
+        requested_ep,
+        runtimes_dir,
+        exe_dir,
+        crate::cuda_runtime::CudaRuntimePackSpec::pinned(),
+    )
+}
+
 fn resolve_eligible_worker_cuda_dir(
     requested_ep: ExecutionProvider,
     runtimes_dir: Option<&Path>,

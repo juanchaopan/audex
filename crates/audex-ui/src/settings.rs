@@ -21,7 +21,7 @@ use audex_core::config::{
     MIN_SUBTITLE_FONT_SIZE, MIN_WORKER_IDLE_TIMEOUT_SECS,
 };
 use audex_core::hardware::{
-    CUDA_RUNTIME_LICENSE_NOTICE, CUDA_RUNTIME_MIN_NVIDIA_DRIVER,
+    CUDA_RUNTIME_LICENSE_NOTICE, CUDA_RUNTIME_MIN_NVIDIA_DRIVER, CUDA_RUNTIME_TOTAL_ARCHIVE_BYTES,
     CUDA_RUNTIME_TOTAL_EXTRACTED_BYTES, CudaRuntimeState, HardwareProbeResult, ProviderOptionView,
     format_binary_size_bytes,
 };
@@ -1090,8 +1090,11 @@ fn compute_hardware_badges(hardware: &HardwareProbeResult) -> (String, String, S
 fn apply_nvidia_cuda_runtime_state(cuda_runtime: &CudaRuntimeState, view: &mut CudaPackRowView) {
     match cuda_runtime {
         CudaRuntimeState::NotInstalled => {
-            "CUDA Runtime Pack \u{00b7} Not installed (~1.54 GB download / 1.98 GB disk)"
-                .clone_into(&mut view.pack_status_line);
+            view.pack_status_line = format!(
+                "CUDA Runtime Pack \u{00b7} Not installed (~{} download / {} disk)",
+                format_binary_size_bytes(CUDA_RUNTIME_TOTAL_ARCHIVE_BYTES),
+                format_binary_size_bytes(CUDA_RUNTIME_TOTAL_EXTRACTED_BYTES),
+            );
             CUDA_RUNTIME_LICENSE_NOTICE.clone_into(&mut view.license_or_hint_line);
             view.show_install = true;
             view.install_enabled = true;
@@ -6566,7 +6569,7 @@ mod tests {
 
     #[test]
     fn cuda_pack_row_view_covers_nvidia_pack_lifecycle_states() {
-        use audex_core::hardware::{CUDA_RUNTIME_PACK_VERSION, CUDA_RUNTIME_TOTAL_ARCHIVE_BYTES};
+        use audex_core::hardware::CUDA_RUNTIME_PACK_VERSION;
 
         let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
 
@@ -6576,7 +6579,7 @@ mod tests {
         assert!(
             not_inst
                 .pack_status_line
-                .contains("~1.54 GB download / 1.98 GB disk")
+                .contains("~1.50 GB download / 1.94 GB disk")
         );
         assert_eq!(not_inst.license_or_hint_line, CUDA_RUNTIME_LICENSE_NOTICE);
         assert!(

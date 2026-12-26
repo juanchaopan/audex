@@ -65,7 +65,8 @@ pub use runtime::{
     WHISPER_LARGE_V3_FP32_PROFILE_ID, WhisperFp32EpPlan, build_session,
     build_session_with_fallback_chain, cuda_preflight_status, ensure_ort_initialized,
     init_ort_for_worker, resolve_execution_provider, resolve_whisper_fp32_ep_plan,
-    resolve_whisper_fp32_ep_plan_live, sanitize_ort_error_summary,
+    resolve_whisper_fp32_ep_plan_live, resolve_worker_ort_runtime_path,
+    resolve_worker_ort_runtime_path_with_spec, sanitize_ort_error_summary,
 };
 pub use vad::{EnergyVad, RuntimeVad, SILERO_CONTEXT_SAMPLES, SILERO_FRAME_SAMPLES, SileroVad};
 pub use worker_client::{

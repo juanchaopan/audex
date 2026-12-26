@@ -10,6 +10,7 @@ use assert_cmd::cargo::cargo_bin_cmd;
 use audex_core::cache::CACHE_MARKER_FILE;
 use audex_core::catalog::ExecutionProvider;
 use audex_core::config::{AppConfig, CONFIG_FILE_NAME};
+use audex_core::hardware::{CUDA_RUNTIME_MANIFEST_FILE_NAME, InstalledCudaRuntimeManifest};
 use audex_core::migrations::SCHEMA_STATE_FILE_NAME;
 use audex_core::ports::{AudioSource, SpeakerLabel};
 use audex_inference::ENV_SYNTHETIC_WORKER;
@@ -931,4 +932,129 @@ fn smoke_binary_embeds_icon_and_version_metadata() {
     let bin_path =
         resolve_audex_bin_path().unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_audex")));
     win32_pe_resources::assert_binary_embeds_icon_and_version_metadata(&bin_path);
+}
+
+#[test]
+fn smoke_with_custom_dirs_exits_cleanly_with_zero_cuda_auto_download() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let config_dir = temp.path().join("config");
+    let cache_dir = temp.path().join("models");
+    let runtimes_dir = temp.path().join("runtimes");
+
+    let output = audex_cmd()
+        .args(["--smoke", "--config-dir"])
+        .arg(&config_dir)
+        .arg("--cache-dir")
+        .arg(&cache_dir)
+        .arg("--runtimes-dir")
+        .arg(&runtimes_dir)
+        .output()
+        .expect("run audex --smoke with custom dirs");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        combined.contains("audex smoke check passed"),
+        "expected smoke confirmation in output, got:\n{combined}"
+    );
+    assert!(
+        !runtimes_dir.join("cuda").exists(),
+        "--smoke must never create or auto-download files under <runtimes_dir>/cuda"
+    );
+    assert!(
+        !runtimes_dir.exists()
+            || fs::read_dir(&runtimes_dir)
+                .expect("read runtimes_dir")
+                .next()
+                .is_none(),
+        "--smoke must leave <runtimes_dir> completely empty (zero auto-downloads)"
+    );
+    assert!(
+        !contains_raw_audio_files(temp.path()),
+        "audex --smoke must never write raw audio files to disk"
+    );
+}
+
+#[test]
+fn rebuild_cache_resets_models_while_preserving_cuda_runtime_pack() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let config_dir = temp.path().join("config");
+    let cache_dir = temp.path().join("models");
+    let runtimes_dir = temp.path().join("runtimes");
+    let cuda_dir = runtimes_dir.join("cuda");
+
+    fs::create_dir_all(cache_dir.join("streaming-en")).expect("create model dir");
+    fs::write(cache_dir.join(CACHE_MARKER_FILE), b"cache_version = 1\n").expect("write marker");
+    let stale_model = cache_dir.join("streaming-en").join("encoder.int8.onnx");
+    fs::write(&stale_model, b"stale-model-bytes").expect("write stale model");
+
+    fs::create_dir_all(&cuda_dir).expect("create cuda runtime dir");
+    let manifest_json = InstalledCudaRuntimeManifest::pinned()
+        .to_json_pretty()
+        .expect("serialize pinned cuda manifest");
+    let manifest_path = cuda_dir.join(CUDA_RUNTIME_MANIFEST_FILE_NAME);
+    let sentinel_dll = cuda_dir.join("onnxruntime.dll");
+    let sentinel_bytes = b"sentinel-isolated-cuda-ort-1.24.4";
+    fs::write(&manifest_path, &manifest_json).expect("write cuda manifest");
+    fs::write(&sentinel_dll, sentinel_bytes).expect("write cuda sentinel dll");
+
+    let output = audex_cmd()
+        .args(["--rebuild-cache", "--config-dir"])
+        .arg(&config_dir)
+        .arg("--cache-dir")
+        .arg(&cache_dir)
+        .arg("--runtimes-dir")
+        .arg(&runtimes_dir)
+        .output()
+        .expect("run audex --rebuild-cache with custom dirs");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !stale_model.exists(),
+        "--rebuild-cache must remove stale files in <cache_dir>"
+    );
+    assert!(cache_dir.join(CACHE_MARKER_FILE).exists());
+
+    // Isolated CUDA runtime pack under <runtimes_dir>/cuda must stay 100% untouched.
+    assert_eq!(
+        fs::read_to_string(&manifest_path).expect("read preserved cuda manifest"),
+        manifest_json
+    );
+    assert_eq!(
+        fs::read(&sentinel_dll).expect("read preserved cuda sentinel dll"),
+        sentinel_bytes
+    );
+}
+
+#[test]
+fn smoke_rejects_unsafe_runtimes_dir_paths() {
+    for args in [
+        vec!["--smoke", "--runtimes-dir", r"\\server\share\cuda"],
+        vec!["--smoke", "--runtimes-dir", r"\\.\PhysicalDrive0"],
+        vec!["--smoke", "--runtimes-dir", r"C:\Audex\..\runtimes"],
+        vec!["--smoke", "--runtimes-dir"],
+        vec!["--smoke", "--runtimes-dir", ""],
+        vec!["--smoke", "--runtimes-dir", "   "],
+    ] {
+        let output = audex_cmd()
+            .args(&args)
+            .output()
+            .expect("run audex --smoke with unsafe --runtimes-dir");
+        assert!(
+            !output.status.success(),
+            "expected non-zero exit for unsafe --runtimes-dir args {args:?}, got success"
+        );
+    }
 }

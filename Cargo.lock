@@ -83,11 +83,13 @@ dependencies = [
  "crossbeam-channel",
  "directories",
  "jiff",
+ "sha2",
  "tempfile",
  "tracing",
  "tracing-subscriber",
  "windows",
  "winresource",
+ "zip",
 ]
 
 [[package]]
