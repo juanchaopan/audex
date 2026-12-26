@@ -289,6 +289,7 @@ fn run_synthetic_worker_ipc_roundtrip(
             enable_overlap_separation: false,
             diarization_dir,
             separation_dir: None,
+            runtimes_dir: None,
         }),
     )
     .expect("write Init frame");

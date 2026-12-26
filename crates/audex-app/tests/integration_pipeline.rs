@@ -958,6 +958,7 @@ impl InferenceBackend for SyntheticSessionBackend {
                 None
             },
             separation_dir: None,
+            runtimes_dir: None,
         };
         let session = SyntheticWorkerFactory
             .create_session(&init)
@@ -2023,6 +2024,7 @@ impl InferenceBackend for IpcRoundTripBackend {
                 enable_overlap_separation: false,
                 diarization_dir: None,
                 separation_dir: None,
+                runtimes_dir: None,
             };
             let session = SyntheticWorkerFactory
                 .create_session(&init)

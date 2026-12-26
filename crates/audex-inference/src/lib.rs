@@ -60,14 +60,18 @@ pub use ipc::{
 };
 pub use runtime::{
     CANARY_1B_V2_PROFILE_ID, DISTIL_WHISPER_LARGE_V3_5_FP32_PROFILE_ID, ENV_AUDEX_ORT_DYLIB_PATH,
-    ENV_ORT_DYLIB_PATH, InferenceError, PARAKEET_TDT_V2_PROFILE_ID, PARAKEET_TDT_V3_PROFILE_ID,
-    ResolvedEpPlan, SessionBuildResult, WHISPER_FP32_PROFILE_ID, WHISPER_LARGE_V3_FP32_PROFILE_ID,
-    WhisperFp32EpPlan, build_session, build_session_with_fallback_chain, cuda_preflight_status,
-    ensure_ort_initialized, resolve_execution_provider, resolve_whisper_fp32_ep_plan,
+    ENV_ORT_DYLIB_PATH, InferenceError, OrtRuntimeLoadInfo, PARAKEET_TDT_V2_PROFILE_ID,
+    PARAKEET_TDT_V3_PROFILE_ID, ResolvedEpPlan, SessionBuildResult, WHISPER_FP32_PROFILE_ID,
+    WHISPER_LARGE_V3_FP32_PROFILE_ID, WhisperFp32EpPlan, build_session,
+    build_session_with_fallback_chain, cuda_preflight_status, ensure_ort_initialized,
+    init_ort_for_worker, resolve_execution_provider, resolve_whisper_fp32_ep_plan,
     resolve_whisper_fp32_ep_plan_live, sanitize_ort_error_summary,
 };
 pub use vad::{EnergyVad, RuntimeVad, SILERO_CONTEXT_SAMPLES, SILERO_FRAME_SAMPLES, SileroVad};
-pub use worker_client::{ActiveWorkerInfo, ChildWorkerBackend, WorkerLaunchSpec};
+pub use worker_client::{
+    ActiveWorkerInfo, AutoCudaInitOutcome, ChildWorkerBackend, WorkerLaunchSpec,
+    should_respawn_auto_cuda_worker_on_directml,
+};
 pub use worker_server::{
     ENV_SYNTHETIC_WORKER, ProductionWorkerFactory, SyntheticWorkerFactory, WorkerEngineFactory,
     WorkerSession, run_stdio_worker_from_env, run_worker_stdio_loop,

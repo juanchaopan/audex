@@ -21,8 +21,9 @@ use audex_core::pipeline::{
     is_non_speech_or_degenerate_repetition,
 };
 use audex_core::ports::AudioSource;
-use ort::session::{Session, SessionInputValue};
-use ort::value::{Outlet, TensorElementType, TensorRef, ValueType};
+use ort::memory::{AllocationDevice, AllocatorType, MemoryInfo, MemoryType};
+use ort::session::{IoBinding, Session, SessionInputValue};
+use ort::value::{DynValue, Outlet, Tensor, TensorElementType, TensorRef, ValueType};
 use serde_json::Value;
 use tracing::{debug, warn};
 
@@ -160,6 +161,18 @@ impl TensorState {
                     .map(Into::into)
                     .map_err(session_run_err("state_tensor_i64"))
             }
+        }
+    }
+
+    /// Creates an owned [`DynValue`] copy of this initial tensor state for ORT [`IoBinding`].
+    fn to_owned_dyn_value(&self) -> Result<DynValue, InferenceError> {
+        match self {
+            Self::F32 { shape, data } => Tensor::from_array((shape.clone(), data.clone()))
+                .map(ort::value::Value::into_dyn)
+                .map_err(session_run_err("iobinding_init_kv_f32")),
+            Self::I64 { shape, data } => Tensor::from_array((shape.clone(), data.clone()))
+                .map(ort::value::Value::into_dyn)
+                .map_err(session_run_err("iobinding_init_kv_i64")),
         }
     }
 
@@ -1005,9 +1018,272 @@ enum Seq2SeqInputSlot {
 
 #[derive(Debug, Clone)]
 struct KvSlotSpec {
+    past_name: String,
+    present_name: Option<String>,
     initial: TensorState,
     is_decoder_kv: bool,
     present_out_idx: Option<usize>,
+}
+
+/// Maps a merged Whisper decoder `past_key_values.*` input name to its paired `present.*` output
+/// name, returning `None` for non-KV inputs.
+fn map_past_kv_to_present_name(past_input_name: &str) -> Option<String> {
+    past_input_name
+        .strip_prefix("past_key_values.")
+        .map(|suffix| format!("present.{suffix}"))
+}
+
+/// Returns `true` for decoder self-attention KV tensors (`*.decoder.*`) whose sequence length
+/// grows on every decoding step, and `false` for encoder cross-attention KV tensors (`*.encoder.*`)
+/// populated once at step 0 and reused unchanged across all cached steps (`use_cache == true`).
+fn is_decoder_self_attention_kv(kv_name: &str) -> bool {
+    kv_name.contains(".decoder.")
+}
+
+/// Returns whether a KV-cache slot must be updated/re-bound after a decoder step:
+/// - At step 0 (`use_cache == false`), BOTH decoder and encoder KV caches are populated.
+/// - At cached steps (`use_cache == true`), ONLY decoder self-attention KV slots are updated while
+///   encoder cross-attention KV tensors remain bound to the step-0 values without copying.
+const fn should_update_kv_slot(use_cache: bool, is_decoder_kv: bool) -> bool {
+    !use_cache || is_decoder_kv
+}
+
+/// Returns `use_cache_branch` for Whisper decoder step `step_index`: `false` for step 0
+/// (`<|startoftranscript|>`) and `true` for all subsequent prompt and autoregressive steps.
+const fn resolve_whisper_decoder_step_use_cache(step_index: usize) -> bool {
+    step_index > 0
+}
+
+/// Returns `true` when a Whisper model should execute with ORT [`IoBinding`] GPU-resident
+/// KV-cache (both encoder and merged decoder bound to `ExecutionProvider::Cuda`).
+const fn should_use_cuda_iobinding(
+    is_whisper: bool,
+    encoder_ep: ExecutionProvider,
+    decoder_ep: ExecutionProvider,
+) -> bool {
+    is_whisper
+        && matches!(encoder_ep, ExecutionProvider::Cuda)
+        && matches!(decoder_ep, ExecutionProvider::Cuda)
+}
+
+trait WhisperStepRunner {
+    fn step<T>(
+        &mut self,
+        step_tokens: &[i64],
+        use_cache: bool,
+        on_logits: impl FnOnce(&[f32]) -> T,
+    ) -> Result<Option<T>, InferenceError>;
+}
+
+struct CpuWhisperStepRunner<'a> {
+    decoder: &'a mut Seq2SeqDecoder,
+    enc: &'a Seq2SeqEncoderCtx<'a>,
+    kv_cache: &'a mut [TensorState],
+}
+
+impl WhisperStepRunner for CpuWhisperStepRunner<'_> {
+    fn step<T>(
+        &mut self,
+        step_tokens: &[i64],
+        use_cache: bool,
+        on_logits: impl FnOnce(&[f32]) -> T,
+    ) -> Result<Option<T>, InferenceError> {
+        self.decoder
+            .run_step(self.enc, self.kv_cache, step_tokens, use_cache, on_logits)
+    }
+}
+
+struct CudaIoBindingWhisperStepRunner<'a> {
+    session: &'a mut Session,
+    binding: IoBinding,
+    input_ids_name: &'a str,
+    use_cache_name: Option<&'a str>,
+    logits_out_name: &'a str,
+    kv_specs: &'a [KvSlotSpec],
+    cuda_mem: MemoryInfo<'static>,
+    cpu_mem: MemoryInfo<'static>,
+}
+
+impl WhisperStepRunner for CudaIoBindingWhisperStepRunner<'_> {
+    fn step<T>(
+        &mut self,
+        step_tokens: &[i64],
+        use_cache: bool,
+        on_logits: impl FnOnce(&[f32]) -> T,
+    ) -> Result<Option<T>, InferenceError> {
+        let ids_tensor = Tensor::from_array(([1_usize, step_tokens.len()], step_tokens.to_vec()))
+            .map_err(session_run_err("cuda_iobinding_input_ids"))?;
+        self.binding
+            .bind_input(self.input_ids_name, &ids_tensor)
+            .map_err(session_run_err("cuda_iobinding_bind_input_ids"))?;
+
+        if let Some(uc_name) = self.use_cache_name {
+            let uc_tensor = Tensor::from_array(([1_usize], vec![use_cache]))
+                .map_err(session_run_err("cuda_iobinding_use_cache"))?;
+            self.binding
+                .bind_input(uc_name, &uc_tensor)
+                .map_err(session_run_err("cuda_iobinding_bind_use_cache"))?;
+        }
+
+        self.binding.clear_outputs();
+        self.binding
+            .bind_output_to_device(self.logits_out_name, &self.cpu_mem)
+            .map_err(session_run_err("cuda_iobinding_bind_logits"))?;
+        for spec in self.kv_specs {
+            if let Some(present_name) = &spec.present_name {
+                self.binding
+                    .bind_output_to_device(present_name.as_str(), &self.cuda_mem)
+                    .map_err(session_run_err("cuda_iobinding_bind_present_kv"))?;
+            }
+        }
+
+        let (result, next_kv_bindings) = {
+            let mut outputs = self
+                .session
+                .run_binding(&self.binding)
+                .map_err(session_run_err("cuda_iobinding_decoder"))?;
+
+            let logits_val =
+                outputs
+                    .remove(self.logits_out_name)
+                    .ok_or_else(|| InferenceError::SessionRun {
+                        stage: "cuda_iobinding_logits",
+                        reason: format!("missing decoder output '{}'", self.logits_out_name),
+                    })?;
+            let (logits_shape, logits) = logits_val
+                .try_extract_tensor::<f32>()
+                .map_err(session_run_err("cuda_iobinding_logits"))?;
+            let vocab = usize::try_from(*logits_shape.last().unwrap_or(&0)).unwrap_or(0);
+            if vocab == 0 || logits.len() < vocab {
+                return Ok(None);
+            }
+            let step_result = on_logits(&logits[logits.len() - vocab..]);
+
+            let mut to_bind: Vec<(&str, DynValue)> = Vec::with_capacity(self.kv_specs.len());
+            for spec in self.kv_specs {
+                if let Some(present_name) = &spec.present_name
+                    && should_update_kv_slot(use_cache, spec.is_decoder_kv)
+                {
+                    let present_val = outputs.remove(present_name.as_str()).ok_or_else(|| {
+                        InferenceError::SessionRun {
+                            stage: "cuda_iobinding_present_kv",
+                            reason: format!("missing KV-cache output '{present_name}'"),
+                        }
+                    })?;
+                    to_bind.push((spec.past_name.as_str(), present_val));
+                }
+            }
+            (step_result, to_bind)
+        };
+
+        for (past_name, present_val) in next_kv_bindings {
+            self.binding
+                .bind_input(past_name, &present_val)
+                .map_err(session_run_err("cuda_iobinding_rebind_kv"))?;
+        }
+
+        Ok(Some(result))
+    }
+}
+
+fn greedy_decode_whisper_with_runner(
+    runner: &mut impl WhisperStepRunner,
+    params: &Seq2SeqDecodeParams<'_>,
+    meta: &WhisperMeta,
+) -> Result<Vec<i64>, InferenceError> {
+    let mut step_index = 0_usize;
+    let step0_use_cache = resolve_whisper_decoder_step_use_cache(step_index);
+
+    // Step 0: feed [<|startoftranscript|>] with use_cache_branch = false to populate
+    // decoder + encoder cross-attention KV caches and evaluate <|nospeech|> / language
+    // logits directly from the borrowed ORT output slice (zero allocation).
+    let Some((suppressed, detected_lang, step0_next)) =
+        runner.step(params.prompt_tokens, step0_use_cache, |logits| {
+            let suppressed = should_suppress_whisper_nospeech(logits, meta.nospeech_token_id);
+            if suppressed {
+                return (true, None, None);
+            }
+            let lang = resolve_whisper_step0_language(
+                logits,
+                meta.forced_language_token_id,
+                &meta.language_token_ids,
+            );
+            let has_suffix = lang.is_some()
+                || meta.transcribe_token_id.is_some()
+                || meta.notimestamps_token_id.is_some();
+            let next = if has_suffix {
+                None
+            } else {
+                argmax_finite_token(logits)
+            };
+            (false, lang, next)
+        })?
+    else {
+        return Ok(Vec::new());
+    };
+    if suppressed {
+        return Ok(Vec::new());
+    }
+    step_index += 1;
+
+    let mut suffix_tokens = Vec::with_capacity(3);
+    if let Some(lang_id) = detected_lang {
+        suffix_tokens.push(lang_id);
+    }
+    if let Some(transcribe_id) = meta.transcribe_token_id {
+        suffix_tokens.push(transcribe_id);
+    }
+    if let Some(notimestamps_id) = meta.notimestamps_token_id {
+        suffix_tokens.push(notimestamps_id);
+    }
+
+    // Feed each suffix prompt token sequentially with use_cache_branch = true so causal
+    // attention and decoder KV cache stay exact on decoder_model_merged.onnx.
+    // Non-final suffix steps pass a no-op closure so discarded logits cost zero work.
+    let mut next_token = step0_next;
+    let last_suffix_idx = suffix_tokens.len().saturating_sub(1);
+    for (idx, prompt_token) in suffix_tokens.into_iter().enumerate() {
+        let use_cache = resolve_whisper_decoder_step_use_cache(step_index);
+        step_index += 1;
+        if idx < last_suffix_idx {
+            if runner.step(&[prompt_token], use_cache, |_| ())?.is_none() {
+                return Ok(Vec::new());
+            }
+        } else {
+            let Some(tok) = runner.step(&[prompt_token], use_cache, argmax_finite_token)? else {
+                return Ok(Vec::new());
+            };
+            next_token = tok;
+        }
+    }
+
+    let mut generated = Vec::new();
+    let mut non_special = Vec::new();
+    while let Some(tok) = next_token {
+        if tok == params.eos_token_id {
+            break;
+        }
+        if record_token_and_check_loop(
+            &mut generated,
+            &mut non_special,
+            params.tokenizer,
+            tok,
+            "Whisper",
+        ) {
+            return Ok(Vec::new());
+        }
+        if generated.len() >= params.max_tokens {
+            break;
+        }
+        let use_cache = resolve_whisper_decoder_step_use_cache(step_index);
+        step_index += 1;
+        let Some(next) = runner.step(&[tok], use_cache, argmax_finite_token)? else {
+            break;
+        };
+        next_token = next;
+    }
+
+    Ok(generated)
 }
 
 struct Seq2SeqEncoderCtx<'a> {
@@ -1050,6 +1326,7 @@ pub fn has_token_repetition_loop(tokens: &[i64]) -> bool {
 
 struct Seq2SeqDecoder {
     session: Session,
+    logits_out_name: String,
     inputs: Vec<Seq2SeqInputSlot>,
     kv_specs: Vec<KvSlotSpec>,
 }
@@ -1061,6 +1338,10 @@ impl Seq2SeqDecoder {
             .iter()
             .map(|o| o.name().to_owned())
             .collect();
+        let logits_out_name = output_names
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "logits".to_owned());
 
         let mut inputs = Vec::with_capacity(session.inputs().len());
         let mut kv_specs = Vec::new();
@@ -1075,15 +1356,16 @@ impl Seq2SeqDecoder {
                 inputs.push(Seq2SeqInputSlot::EncoderAttentionMask(name.to_owned()));
             } else if name == "use_cache_branch" {
                 inputs.push(Seq2SeqInputSlot::UseCacheBranch(name.to_owned()));
-            } else if let Some(suffix) = name.strip_prefix("past_key_values.")
+            } else if let Some(present_name) = map_past_kv_to_present_name(name)
                 && let Some(initial) = TensorState::zeros_for_kv_cache_outlet(outlet)
             {
-                let present_name = format!("present.{suffix}");
                 let present_out_idx = output_names.iter().position(|n| n == &present_name);
                 let kv_idx = kv_specs.len();
                 kv_specs.push(KvSlotSpec {
+                    past_name: name.to_owned(),
+                    present_name: present_out_idx.map(|_| present_name),
                     initial,
-                    is_decoder_kv: suffix.contains(".decoder."),
+                    is_decoder_kv: is_decoder_self_attention_kv(name),
                     present_out_idx,
                 });
                 inputs.push(Seq2SeqInputSlot::PastKv {
@@ -1095,6 +1377,7 @@ impl Seq2SeqDecoder {
 
         Self {
             session,
+            logits_out_name,
             inputs,
             kv_specs,
         }
@@ -1178,7 +1461,7 @@ impl Seq2SeqDecoder {
 
         for (spec, cached) in self.kv_specs.iter().zip(kv_cache.iter_mut()) {
             if let Some(out_idx) = spec.present_out_idx
-                && (!use_cache || spec.is_decoder_kv)
+                && should_update_kv_slot(use_cache, spec.is_decoder_kv)
             {
                 cached.update_from_output(&outputs[out_idx])?;
             }
@@ -1194,97 +1477,93 @@ impl Seq2SeqDecoder {
         params: &Seq2SeqDecodeParams<'_>,
         meta: &WhisperMeta,
     ) -> Result<Vec<i64>, InferenceError> {
-        // Step 0: feed [<|startoftranscript|>] with use_cache_branch = false to populate
-        // decoder + encoder cross-attention KV caches and evaluate <|nospeech|> / language
-        // logits directly from the borrowed ORT output slice (zero allocation).
-        let Some((suppressed, detected_lang, step0_next)) =
-            self.run_step(enc, kv_cache, params.prompt_tokens, false, |logits| {
-                let suppressed = should_suppress_whisper_nospeech(logits, meta.nospeech_token_id);
-                if suppressed {
-                    return (true, None, None);
-                }
-                let lang = resolve_whisper_step0_language(
-                    logits,
-                    meta.forced_language_token_id,
-                    &meta.language_token_ids,
-                );
-                let has_suffix = lang.is_some()
-                    || meta.transcribe_token_id.is_some()
-                    || meta.notimestamps_token_id.is_some();
-                let next = if has_suffix {
-                    None
-                } else {
-                    argmax_finite_token(logits)
-                };
-                (false, lang, next)
-            })?
-        else {
-            return Ok(Vec::new());
+        let mut runner = CpuWhisperStepRunner {
+            decoder: self,
+            enc,
+            kv_cache,
         };
-        if suppressed {
-            return Ok(Vec::new());
-        }
+        greedy_decode_whisper_with_runner(&mut runner, params, meta)
+    }
 
-        let mut suffix_tokens = Vec::with_capacity(3);
-        if let Some(lang_id) = detected_lang {
-            suffix_tokens.push(lang_id);
-        }
-        if let Some(transcribe_id) = meta.transcribe_token_id {
-            suffix_tokens.push(transcribe_id);
-        }
-        if let Some(notimestamps_id) = meta.notimestamps_token_id {
-            suffix_tokens.push(notimestamps_id);
-        }
+    fn greedy_decode_whisper_cuda_iobinding(
+        &mut self,
+        enc_hidden_gpu: &DynValue,
+        params: &Seq2SeqDecodeParams<'_>,
+        meta: &WhisperMeta,
+        cuda_mem: MemoryInfo<'static>,
+        cpu_mem: MemoryInfo<'static>,
+    ) -> Result<Vec<i64>, InferenceError> {
+        let mut input_ids_name: Option<&str> = None;
+        let mut enc_hidden_name: Option<&str> = None;
+        let mut enc_attn_mask_name: Option<&str> = None;
+        let mut use_cache_name: Option<&str> = None;
 
-        // Feed each suffix prompt token sequentially with use_cache_branch = true so causal
-        // attention and decoder KV cache stay exact on decoder_model_merged.onnx.
-        // Non-final suffix steps pass a no-op closure so discarded logits cost zero work.
-        let mut next_token = step0_next;
-        let last_suffix_idx = suffix_tokens.len().saturating_sub(1);
-        for (idx, prompt_token) in suffix_tokens.into_iter().enumerate() {
-            if idx < last_suffix_idx {
-                if self
-                    .run_step(enc, kv_cache, &[prompt_token], true, |_| ())?
-                    .is_none()
-                {
-                    return Ok(Vec::new());
+        for slot in &self.inputs {
+            match slot {
+                Seq2SeqInputSlot::InputIds(name) => input_ids_name = Some(name.as_str()),
+                Seq2SeqInputSlot::EncoderHiddenStates(name) => {
+                    enc_hidden_name = Some(name.as_str());
                 }
-            } else {
-                let Some(tok) =
-                    self.run_step(enc, kv_cache, &[prompt_token], true, argmax_finite_token)?
-                else {
-                    return Ok(Vec::new());
-                };
-                next_token = tok;
+                Seq2SeqInputSlot::EncoderAttentionMask(name) => {
+                    enc_attn_mask_name = Some(name.as_str());
+                }
+                Seq2SeqInputSlot::UseCacheBranch(name) => use_cache_name = Some(name.as_str()),
+                Seq2SeqInputSlot::PastKv { .. } => {}
             }
         }
 
-        let mut generated = Vec::new();
-        let mut non_special = Vec::new();
-        while let Some(tok) = next_token {
-            if tok == params.eos_token_id {
-                break;
-            }
-            if record_token_and_check_loop(
-                &mut generated,
-                &mut non_special,
-                params.tokenizer,
-                tok,
-                "Whisper",
-            ) {
-                return Ok(Vec::new());
-            }
-            if generated.len() >= params.max_tokens {
-                break;
-            }
-            let Some(next) = self.run_step(enc, kv_cache, &[tok], true, argmax_finite_token)?
-            else {
-                break;
+        let input_ids_name = input_ids_name.ok_or_else(|| InferenceError::SessionRun {
+            stage: "cuda_iobinding_setup",
+            reason: "decoder session missing 'input_ids' input".to_owned(),
+        })?;
+        let enc_hidden_name = enc_hidden_name.ok_or_else(|| InferenceError::SessionRun {
+            stage: "cuda_iobinding_setup",
+            reason: "decoder session missing 'encoder_hidden_states' input".to_owned(),
+        })?;
+
+        let mut binding = self
+            .session
+            .create_binding()
+            .map_err(session_run_err("cuda_iobinding_create"))?;
+        binding
+            .bind_input(enc_hidden_name, enc_hidden_gpu)
+            .map_err(session_run_err("cuda_iobinding_bind_enc_hidden"))?;
+
+        if let Some(mask_name) = enc_attn_mask_name {
+            let enc_frames = match enc_hidden_gpu.dtype() {
+                ValueType::Tensor { shape, .. } => shape
+                    .get(1)
+                    .copied()
+                    .and_then(|d| usize::try_from(d).ok())
+                    .filter(|&n| n > 0)
+                    .unwrap_or(1),
+                _ => 1,
             };
-            next_token = next;
+            let mask_tensor = Tensor::from_array(([1_usize, enc_frames], vec![1_i64; enc_frames]))
+                .map_err(session_run_err("cuda_iobinding_enc_mask"))?;
+            binding
+                .bind_input(mask_name, &mask_tensor)
+                .map_err(session_run_err("cuda_iobinding_bind_enc_mask"))?;
         }
 
-        Ok(generated)
+        for spec in &self.kv_specs {
+            let init_val = spec.initial.to_owned_dyn_value()?;
+            binding
+                .bind_input(spec.past_name.as_str(), &init_val)
+                .map_err(session_run_err("cuda_iobinding_bind_init_kv"))?;
+        }
+
+        let mut runner = CudaIoBindingWhisperStepRunner {
+            session: &mut self.session,
+            binding,
+            input_ids_name,
+            use_cache_name,
+            logits_out_name: self.logits_out_name.as_str(),
+            kv_specs: &self.kv_specs,
+            cuda_mem,
+            cpu_mem,
+        };
+        greedy_decode_whisper_with_runner(&mut runner, params, meta)
     }
 
     fn greedy_decode_moonshine(
@@ -1360,7 +1639,9 @@ struct Seq2SeqModel {
     eos_token_id: i64,
     max_decode_tokens: usize,
     encoder_in_name: String,
+    encoder_out_name: String,
     active_ep: ExecutionProvider,
+    decoder_active_ep: ExecutionProvider,
     fallback_reason: Option<String>,
 }
 
@@ -1541,6 +1822,13 @@ impl Seq2SeqModel {
             .first()
             .map_or("input_values", Outlet::name)
             .to_owned();
+        let encoder_out_name = enc_built
+            .session
+            .outputs()
+            .first()
+            .map_or("last_hidden_state", Outlet::name)
+            .to_owned();
+        let decoder_active_ep = dec_built.active_ep;
         let decoder = Seq2SeqDecoder::from_session(dec_built.session);
         let fallback_reason = enc_built.fallback_reason.or(dec_built.fallback_reason);
 
@@ -1553,7 +1841,9 @@ impl Seq2SeqModel {
             eos_token_id: eos,
             max_decode_tokens: 192,
             encoder_in_name,
+            encoder_out_name,
             active_ep: enc_built.active_ep,
+            decoder_active_ep,
             fallback_reason,
         })
     }
@@ -1662,6 +1952,13 @@ impl Seq2SeqModel {
             .first()
             .map_or("input_features", Outlet::name)
             .to_owned();
+        let encoder_out_name = enc_built
+            .session
+            .outputs()
+            .first()
+            .map_or("last_hidden_state", Outlet::name)
+            .to_owned();
+        let decoder_active_ep = dec_built.active_ep;
         let decoder = Seq2SeqDecoder::from_session(dec_built.session);
 
         Ok(Self {
@@ -1680,7 +1977,9 @@ impl Seq2SeqModel {
             eos_token_id: eos,
             max_decode_tokens: 224,
             encoder_in_name,
+            encoder_out_name,
             active_ep: enc_built.active_ep,
+            decoder_active_ep,
             fallback_reason,
         })
     }
@@ -1690,20 +1989,102 @@ impl Seq2SeqModel {
             return Ok(String::new());
         }
 
+        if should_use_cuda_iobinding(
+            matches!(self.kind, Seq2SeqKind::Whisper(_)),
+            self.active_ep,
+            self.decoder_active_ep,
+        ) {
+            return self.transcribe_whisper_cuda_iobinding(audio_16k);
+        }
+
         let max_tokens = match self.kind {
             Seq2SeqKind::Moonshine => moonshine_max_decode_tokens(audio_16k.len()),
             Seq2SeqKind::Whisper(_) => self.max_decode_tokens,
         };
         let (enc_shape, enc_hidden) = self.run_encoder(audio_16k)?;
         let generated = self.greedy_decode(&enc_shape, &enc_hidden, max_tokens)?;
+        Ok(self.finalize_decoded_tokens(&generated))
+    }
+
+    fn finalize_decoded_tokens(&self, generated: &[i64]) -> String {
         if generated.is_empty() {
-            return Ok(String::new());
+            return String::new();
         }
-        let text = self.tokenizer.decode_ids(&generated);
+        let text = self.tokenizer.decode_ids(generated);
         if is_non_speech_or_degenerate_repetition(&text) {
+            return String::new();
+        }
+        text
+    }
+
+    fn transcribe_whisper_cuda_iobinding(
+        &mut self,
+        audio_16k: &[f32],
+    ) -> Result<String, InferenceError> {
+        let Seq2SeqKind::Whisper(meta) = &self.kind else {
+            return Ok(String::new());
+        };
+        if self.max_decode_tokens == 0 {
             return Ok(String::new());
         }
-        Ok(text)
+
+        let cuda_mem = MemoryInfo::new(
+            AllocationDevice::CUDA,
+            0,
+            AllocatorType::Device,
+            MemoryType::Default,
+        )
+        .map_err(session_run_err("cuda_iobinding_cuda_mem"))?;
+        let cpu_mem = MemoryInfo::new(
+            AllocationDevice::CPU,
+            0,
+            AllocatorType::Arena,
+            MemoryType::Default,
+        )
+        .map_err(session_run_err("cuda_iobinding_cpu_mem"))?;
+
+        let n_mels = meta.n_mels;
+        let mel = extract_whisper_log_mel(audio_16k, n_mels);
+        let enc_tensor =
+            Tensor::from_array(([1_usize, n_mels, crate::features::WHISPER_N_FRAMES], mel))
+                .map_err(session_run_err("cuda_iobinding_enc_in"))?;
+        let mut enc_binding = self
+            .encoder
+            .create_binding()
+            .map_err(session_run_err("cuda_iobinding_enc_create"))?;
+        enc_binding
+            .bind_input(self.encoder_in_name.as_str(), &enc_tensor)
+            .map_err(session_run_err("cuda_iobinding_enc_bind_in"))?;
+        enc_binding
+            .bind_output_to_device(self.encoder_out_name.as_str(), &cuda_mem)
+            .map_err(session_run_err("cuda_iobinding_enc_bind_out"))?;
+        let mut enc_outputs = self
+            .encoder
+            .run_binding(&enc_binding)
+            .map_err(session_run_err("cuda_iobinding_encoder"))?;
+        let enc_hidden_gpu = enc_outputs
+            .remove(self.encoder_out_name.as_str())
+            .ok_or_else(|| InferenceError::SessionRun {
+                stage: "cuda_iobinding_encoder_out",
+                reason: format!("missing encoder output '{}'", self.encoder_out_name),
+            })?;
+        drop(enc_outputs);
+        drop(enc_binding);
+
+        let params = Seq2SeqDecodeParams {
+            prompt_tokens: &self.prompt_tokens,
+            eos_token_id: self.eos_token_id,
+            max_tokens: self.max_decode_tokens,
+            tokenizer: &self.tokenizer,
+        };
+        let generated = self.decoder.greedy_decode_whisper_cuda_iobinding(
+            &enc_hidden_gpu,
+            &params,
+            meta,
+            cuda_mem,
+            cpu_mem,
+        )?;
+        Ok(self.finalize_decoded_tokens(&generated))
     }
 
     fn run_encoder(&mut self, audio_16k: &[f32]) -> Result<(Vec<usize>, Vec<f32>), InferenceError> {
@@ -5620,5 +6001,222 @@ mod tests {
             assert!(parakeet_preserved.fallback_to_cpu);
             assert_eq!(parakeet_preserved.intra_threads, Some(1));
         }
+    }
+
+    #[test]
+    fn cuda_iobinding_kv_mapping_encoder_reuse_and_step_cache_logic() {
+        // 1. past_key_values.* <-> present.* mapping.
+        assert_eq!(
+            map_past_kv_to_present_name("past_key_values.0.decoder.key").as_deref(),
+            Some("present.0.decoder.key")
+        );
+        assert_eq!(
+            map_past_kv_to_present_name("past_key_values.31.encoder.value").as_deref(),
+            Some("present.31.encoder.value")
+        );
+        assert_eq!(map_past_kv_to_present_name("input_ids"), None);
+        assert_eq!(map_past_kv_to_present_name("encoder_hidden_states"), None);
+        assert_eq!(map_past_kv_to_present_name("use_cache_branch"), None);
+
+        // 2. Decoder self-attention vs encoder cross-attention classification.
+        assert!(is_decoder_self_attention_kv(
+            "past_key_values.0.decoder.key"
+        ));
+        assert!(is_decoder_self_attention_kv("present.12.decoder.value"));
+        assert!(!is_decoder_self_attention_kv(
+            "past_key_values.0.encoder.key"
+        ));
+        assert!(!is_decoder_self_attention_kv("present.12.encoder.value"));
+
+        // 3. Step 0 vs cached step KV update policy (encoder KV reused unchanged at step >= 1).
+        assert!(!resolve_whisper_decoder_step_use_cache(0));
+        assert!(resolve_whisper_decoder_step_use_cache(1));
+        assert!(resolve_whisper_decoder_step_use_cache(42));
+
+        // Step 0 (use_cache = false): populate BOTH decoder and encoder KV slots.
+        assert!(should_update_kv_slot(false, true));
+        assert!(should_update_kv_slot(false, false));
+
+        // Step >= 1 (use_cache = true): update decoder KV only; keep encoder KV bound on GPU.
+        assert!(should_update_kv_slot(true, true));
+        assert!(!should_update_kv_slot(true, false));
+
+        // 4. CUDA IoBinding activation guard: ONLY Whisper with BOTH encoder & decoder on CUDA.
+        assert!(should_use_cuda_iobinding(
+            true,
+            ExecutionProvider::Cuda,
+            ExecutionProvider::Cuda
+        ));
+        assert!(!should_use_cuda_iobinding(
+            true,
+            ExecutionProvider::DirectMl,
+            ExecutionProvider::Cpu
+        ));
+        assert!(!should_use_cuda_iobinding(
+            true,
+            ExecutionProvider::Cuda,
+            ExecutionProvider::Cpu
+        ));
+        assert!(!should_use_cuda_iobinding(
+            true,
+            ExecutionProvider::Cpu,
+            ExecutionProvider::Cpu
+        ));
+        assert!(!should_use_cuda_iobinding(
+            false,
+            ExecutionProvider::Cuda,
+            ExecutionProvider::Cuda
+        ));
+    }
+
+    fn make_whisper_step_test_tokenizer() -> TextTokenizer {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tok_path = dir.path().join("tokenizer.json");
+        fs::write(
+            &tok_path,
+            r#"{
+                "model": {
+                    "vocab": {
+                        "hello": 0, "world": 1, "<|endoftext|>": 2,
+                        "<|startoftranscript|>": 3, "<|en|>": 4, "<|zh|>": 5,
+                        "<|transcribe|>": 6, "<|notimestamps|>": 7, "<|nospeech|>": 8
+                    }
+                },
+                "added_tokens": [
+                    {"id": 2, "content": "<|endoftext|>", "special": true},
+                    {"id": 3, "content": "<|startoftranscript|>", "special": true},
+                    {"id": 4, "content": "<|en|>", "special": true},
+                    {"id": 5, "content": "<|zh|>", "special": true},
+                    {"id": 6, "content": "<|transcribe|>", "special": true},
+                    {"id": 7, "content": "<|notimestamps|>", "special": true},
+                    {"id": 8, "content": "<|nospeech|>", "special": true}
+                ]
+            }"#,
+        )
+        .expect("write tokenizer");
+        TextTokenizer::from_hf_tokenizer_json(&tok_path).expect("load tokenizer")
+    }
+
+    #[test]
+    fn shared_whisper_step_runner_enforces_nospeech_language_suffix_and_repetition_stop() {
+        struct ScriptedStepRunner {
+            steps: std::collections::VecDeque<(Vec<i64>, bool, Vec<f32>)>,
+            observed: Vec<(Vec<i64>, bool)>,
+        }
+
+        impl WhisperStepRunner for ScriptedStepRunner {
+            fn step<T>(
+                &mut self,
+                step_tokens: &[i64],
+                use_cache: bool,
+                on_logits: impl FnOnce(&[f32]) -> T,
+            ) -> Result<Option<T>, InferenceError> {
+                self.observed.push((step_tokens.to_vec(), use_cache));
+                let Some((expected_tokens, expected_use_cache, logits)) = self.steps.pop_front()
+                else {
+                    return Ok(None);
+                };
+                assert_eq!(step_tokens, expected_tokens.as_slice());
+                assert_eq!(use_cache, expected_use_cache);
+                Ok(Some(on_logits(&logits)))
+            }
+        }
+
+        let tokenizer = make_whisper_step_test_tokenizer();
+        let meta = WhisperMeta {
+            n_mels: 80,
+            language_token_ids: vec![4, 5],
+            forced_language_token_id: None,
+            transcribe_token_id: Some(6),
+            notimestamps_token_id: Some(7),
+            nospeech_token_id: Some(8),
+        };
+        let params = Seq2SeqDecodeParams {
+            prompt_tokens: &[3],
+            eos_token_id: 2,
+            max_tokens: 16,
+            tokenizer: &tokenizer,
+        };
+
+        // Case 1: High <|nospeech|> probability at step 0 aborts immediately (no suffix steps).
+        let mut nospeech_logits = vec![-10.0_f32; 9];
+        nospeech_logits[8] = 10.0;
+        let mut nospeech_runner = ScriptedStepRunner {
+            steps: std::collections::VecDeque::from([(vec![3], false, nospeech_logits)]),
+            observed: Vec::new(),
+        };
+        let nospeech_out = greedy_decode_whisper_with_runner(&mut nospeech_runner, &params, &meta)
+            .expect("nospeech decode");
+        assert_eq!(nospeech_out, Vec::<i64>::new());
+        assert_eq!(nospeech_runner.observed, vec![(vec![3], false)]);
+
+        // Case 2: Multilingual auto-detect picks <|zh|> (5), feeds suffix with use_cache=true,
+        // generates tokens [0, 1], and stops cleanly at EOS (2).
+        let mut step0_logits = vec![0.0_f32; 9];
+        step0_logits[5] = 8.0;
+        step0_logits[8] = -8.0;
+        let mut emit_0 = vec![0.0_f32; 9];
+        emit_0[0] = 5.0;
+        let mut emit_1 = vec![0.0_f32; 9];
+        emit_1[1] = 5.0;
+        let mut emit_eos = vec![0.0_f32; 9];
+        emit_eos[2] = 5.0;
+
+        let mut ok_runner = ScriptedStepRunner {
+            steps: std::collections::VecDeque::from([
+                (vec![3], false, step0_logits),
+                (vec![5], true, vec![0.0; 9]),
+                (vec![6], true, vec![0.0; 9]),
+                (vec![7], true, emit_0.clone()),
+                (vec![0], true, emit_1),
+                (vec![1], true, emit_eos),
+            ]),
+            observed: Vec::new(),
+        };
+        let ok_out =
+            greedy_decode_whisper_with_runner(&mut ok_runner, &params, &meta).expect("ok decode");
+        assert_eq!(ok_out, vec![0, 1]);
+        assert_eq!(
+            ok_runner.observed,
+            vec![
+                (vec![3], false),
+                (vec![5], true),
+                (vec![6], true),
+                (vec![7], true),
+                (vec![0], true),
+                (vec![1], true),
+            ]
+        );
+
+        // Case 3: Forced <|en|> (Distil-Whisper) + autoregressive repetition early-stop (>= 6 repeats).
+        let distil_meta = WhisperMeta {
+            forced_language_token_id: Some(4),
+            ..meta
+        };
+        let mut step0_zh_higher = vec![0.0_f32; 9];
+        step0_zh_higher[5] = 8.0;
+        step0_zh_higher[8] = -8.0;
+        let mut loop_steps = std::collections::VecDeque::from([
+            (vec![3], false, step0_zh_higher),
+            (vec![4], true, vec![0.0; 9]),
+            (vec![6], true, vec![0.0; 9]),
+            (vec![7], true, emit_0.clone()),
+        ]);
+        for _ in 0..8 {
+            loop_steps.push_back((vec![0], true, emit_0.clone()));
+        }
+        let mut loop_runner = ScriptedStepRunner {
+            steps: loop_steps,
+            observed: Vec::new(),
+        };
+        let loop_out = greedy_decode_whisper_with_runner(&mut loop_runner, &params, &distil_meta)
+            .expect("loop decode");
+        assert_eq!(
+            loop_out,
+            Vec::<i64>::new(),
+            "6x identical token loop must abort as empty"
+        );
+        // Step 0 + 3 suffix steps + 5 feedback steps (6th emitted token triggers early stop).
+        assert_eq!(loop_runner.observed.len(), 9);
     }
 }

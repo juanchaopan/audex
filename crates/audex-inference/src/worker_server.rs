@@ -22,13 +22,16 @@ use audex_core::ports::{AudioSource, SpeakerLabel};
 use tracing::{debug, info, warn};
 
 use crate::asr::ProfileAsrEngine;
+use crate::cuda_runtime::is_cuda_runtime_installed;
 use crate::diarization::SpeakerDiarizer;
 use crate::downloader::verify_installed_profile_dir;
 use crate::ipc::{
     IpcAudioChunk, ParentMessage, WorkerRequest, WorkerResponse, read_parent_message,
     write_response,
 };
-use crate::runtime::{InferenceError, ensure_ort_initialized, resolve_execution_provider};
+use crate::runtime::{
+    InferenceError, init_ort_for_worker_with_search_dirs, resolve_execution_provider,
+};
 use crate::vad::compute_rms;
 
 pub use crate::ipc::WorkerInitConfig;
@@ -149,7 +152,18 @@ impl WorkerEngineFactory for ProductionWorkerFactory {
             verify_dir_if_manifest_present(dir, OVERLAP_SEPARATION_PROFILE_ID)?;
         }
 
-        let _ = ensure_ort_initialized(&self.dll_search_dirs)?;
+        let load_info = init_ort_for_worker_with_search_dirs(
+            init.execution_provider,
+            init.runtimes_dir.as_deref(),
+            &self.dll_search_dirs,
+        )?;
+        if load_info.isolated_cuda_runtime {
+            info!(
+                dll_path = %load_info.dll_path.display(),
+                requested_ep = ?init.execution_provider,
+                "inference worker loaded isolated CUDA ONNX Runtime"
+            );
+        }
         let diarizer = SpeakerDiarizer::from_dirs(
             init.enable_remote_diarization,
             init.diarization_dir.as_deref(),
@@ -368,7 +382,18 @@ pub fn run_worker_stdio_loop(
                     }
                     Err(err) => {
                         warn!(error = %err, "worker Init failed");
-                        let error_resp = error_response_for_init(&err, init.execution_provider);
+                        let attempted_isolated_cuda = matches!(
+                            init.execution_provider,
+                            ExecutionProvider::Auto | ExecutionProvider::Cuda
+                        ) && init
+                            .runtimes_dir
+                            .as_deref()
+                            .is_some_and(is_cuda_runtime_installed);
+                        let error_resp = error_response_for_init(
+                            &err,
+                            init.execution_provider,
+                            attempted_isolated_cuda,
+                        );
                         write_response(writer, &error_resp)?;
                     }
                 }
@@ -482,21 +507,24 @@ pub fn run_stdio_worker_from_env() -> Result<(), InferenceError> {
 fn error_response_for_init(
     err: &InferenceError,
     requested_ep: ExecutionProvider,
+    attempted_isolated_cuda: bool,
 ) -> WorkerResponse {
     let (code, recoverable) = match err {
         InferenceError::UnknownProfile { .. } => ("unknown_profile", false),
         InferenceError::ModelFileMissing { .. } => ("model_file_missing", false),
         InferenceError::IntegrityCheck { .. } => ("integrity_check_failed", false),
         InferenceError::OrtRuntimeMissing { .. } => ("ort_runtime_missing", false),
+        InferenceError::OrtInit { .. } if attempted_isolated_cuda => ("cuda_ort_init_failed", true),
         InferenceError::SessionBuild { ep, .. } if *ep != ExecutionProvider::Cpu => {
             ("ep_init_failed", true)
         }
         _ => (
             "init_failed",
-            matches!(
-                requested_ep,
-                ExecutionProvider::Cuda | ExecutionProvider::DirectMl
-            ),
+            attempted_isolated_cuda
+                || matches!(
+                    requested_ep,
+                    ExecutionProvider::Cuda | ExecutionProvider::DirectMl
+                ),
         ),
     };
 
@@ -603,6 +631,7 @@ mod tests {
                 enable_overlap_separation: false,
                 diarization_dir: Some(PathBuf::from("C:/Models/remote-diarization-pack")),
                 separation_dir: None,
+                runtimes_dir: None,
             }),
         )
         .expect("write init");
@@ -693,6 +722,7 @@ mod tests {
                     enable_overlap_separation: false,
                     diarization_dir,
                     separation_dir: None,
+                    runtimes_dir: None,
                 }),
             )
             .expect("write init");
@@ -771,6 +801,7 @@ mod tests {
                 enable_overlap_separation: false,
                 diarization_dir: None,
                 separation_dir: None,
+                runtimes_dir: None,
             }),
         )
         .expect("init");
@@ -813,6 +844,7 @@ mod tests {
                 enable_overlap_separation: false,
                 diarization_dir: None,
                 separation_dir: None,
+                runtimes_dir: None,
             }),
         )
         .expect("init");
@@ -848,6 +880,7 @@ mod tests {
                 enable_overlap_separation: false,
                 diarization_dir: None,
                 separation_dir: None,
+                runtimes_dir: None,
             })
             .err()
             .expect("corrupt manifest must fail integrity check");
@@ -868,6 +901,7 @@ mod tests {
                 enable_overlap_separation: false,
                 diarization_dir: None,
                 separation_dir: None,
+                runtimes_dir: None,
             }),
         )
         .expect("invalid init");
@@ -911,6 +945,7 @@ mod tests {
                 enable_overlap_separation: false,
                 diarization_dir: None,
                 separation_dir: None,
+                runtimes_dir: None,
             })
             .expect("create synthetic session");
 
@@ -950,6 +985,7 @@ mod tests {
                     enable_overlap_separation: false,
                     diarization_dir: None,
                     separation_dir: None,
+                    runtimes_dir: None,
                 }),
             )
             .expect("write init");
