@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>Audex Settings — Models</title>
+  <title>Audex Settings — Models (NVIDIA CUDA Ready)</title>
   <link rel="stylesheet" href="shared.css" />
   <style>
     .model-table {
@@ -53,6 +53,22 @@
       justify-content: flex-end;
       gap: 6px;
     }
+    .gpu-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border-card);
+      border-radius: var(--radius-ctrl);
+      padding: 7px 10px;
+    }
+    .gpu-badges {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
   </style>
 </head>
 <body>
@@ -73,13 +89,36 @@
 
     <div class="content" style="gap:10px;">
       <div class="card" style="padding:10px 14px;gap:8px;">
+        <div class="gpu-banner">
+          <div class="field-col" style="gap:1px;">
+            <div class="label" style="font-size:12.5px;">Detected GPU: <strong>NVIDIA GeForce RTX 4080 Laptop GPU</strong> (12.0 GB VRAM)</div>
+            <div class="hint">Providers: Auto (CUDA + CPU) &middot; DirectML Ready &middot; CUDA Ready &middot; CPU Ready</div>
+          </div>
+          <div class="gpu-badges">
+            <span class="pill blue">DirectML Ready</span>
+            <span class="pill green">CUDA Ready</span>
+          </div>
+        </div>
+
         <div class="field-row">
           <div class="field-col">
             <div class="label">Execution Provider</div>
-            <div class="hint">INT8 profiles automatically run on CPU (0 MB VRAM); DirectML / opt-in CUDA accelerates FP32/FP16 separation &amp; GPU Whisper.</div>
+            <div class="hint">INT8 profiles automatically run on CPU (0 MB VRAM); DirectML / isolated CUDA accelerates FP32 GPU Whisper &amp; Conv-TasNet.</div>
           </div>
-          <div class="select"><span>Auto (DirectML + CPU)</span><span>&#9662;</span></div>
+          <div class="select"><span>Auto (CUDA + CPU)</span><span>&#9662;</span></div>
         </div>
+
+        <div class="field-row" style="border-top:1px solid #f0f0f0;padding-top:8px;">
+          <div class="field-col" style="gap:2px;">
+            <div class="label">CUDA Runtime Pack &middot; ORT GPU 1.24.4 + CUDA 12.8 / cuDNN 9 (1.98 GB)</div>
+            <div class="hint">Isolated in %LOCALAPPDATA%\Audex\runtimes\cuda &middot; Zero PATH changes &middot; 0 MB idle VRAM on worker exit.</div>
+          </div>
+          <div class="action-group">
+            <span class="pill green">Ready</span>
+            <div class="btn sm danger">Delete</div>
+          </div>
+        </div>
+
         <div class="field-row" style="border-top:1px solid #f0f0f0;padding-top:8px;">
           <div class="field-col" style="gap:2px;">
             <div class="label">Auto-Listen VAD &middot; Silero VAD v6.3 (MIT &middot; 1.2 MB &middot; CPU)</div>
@@ -115,13 +154,13 @@
           <tbody>
             <tr>
               <td>
-                <div class="model-name">Streaming Bilingual EN/ZH</div>
-                <div class="model-sub">Zipformer &middot; Apache-2.0 &middot; CPU</div>
+                <div class="model-name">Whisper Large v3</div>
+                <div class="model-sub">Whisper Large FP32 &middot; MIT &middot; Full CUDA IoBinding / DML Enc+CPU Dec</div>
               </td>
-              <td><span class="pill blue">Ultra-light &le;300M</span></td>
-              <td>Streaming</td>
-              <td>EN, ZH</td>
-              <td>189.1 MB</td>
+              <td><span class="pill rose">Large GPU &le;8G</span></td>
+              <td>Chunked</td>
+              <td>99 langs</td>
+              <td>5.76 GB</td>
               <td style="text-align:right;">
                 <div class="action-group">
                   <span class="pill green">Active &middot; Installed</span>
@@ -131,13 +170,13 @@
             </tr>
             <tr>
               <td>
-                <div class="model-name">Streaming English</div>
+                <div class="model-name">Streaming Bilingual EN/ZH</div>
                 <div class="model-sub">Zipformer &middot; Apache-2.0 &middot; CPU</div>
               </td>
               <td><span class="pill blue">Ultra-light &le;300M</span></td>
               <td>Streaming</td>
-              <td>English</td>
-              <td>69.3 MB</td>
+              <td>EN, ZH</td>
+              <td>189.1 MB</td>
               <td style="text-align:right;">
                 <div class="action-group">
                   <div class="btn sm">Set Active</div>
@@ -183,6 +222,17 @@
             </tr>
           </thead>
           <tbody>
+            <tr>
+              <td>
+                <div class="model-name">Streaming English</div>
+                <div class="model-sub">Zipformer &middot; Apache-2.0 &middot; CPU</div>
+              </td>
+              <td><span class="pill blue">Ultra-light &le;300M</span></td>
+              <td>Streaming</td>
+              <td>English</td>
+              <td>69.3 MB</td>
+              <td style="text-align:right;"><div class="btn sm primary">Download</div></td>
+            </tr>
             <tr>
               <td>
                 <div class="model-name">Fast Multilingual CJK+EN</div>
@@ -281,17 +331,6 @@
             </tr>
             <tr>
               <td>
-                <div class="model-name">Whisper Large v3</div>
-                <div class="model-sub">Whisper Large FP32 &middot; MIT &middot; DML Enc+CPU Dec / CUDA</div>
-              </td>
-              <td><span class="pill rose">Large GPU &le;8G</span></td>
-              <td>Chunked</td>
-              <td>99 langs</td>
-              <td>5.76 GB</td>
-              <td style="text-align:right;"><div class="btn sm primary">Download</div></td>
-            </tr>
-            <tr>
-              <td>
                 <div class="model-name">2-Speaker Overlap Separation</div>
                 <div class="model-sub">Conv-TasNet &middot; CC-BY-SA-4.0 &middot; DML/CUDA/CPU</div>
               </td>
@@ -307,7 +346,7 @@
     </div>
 
     <div class="footer">
-      <div class="hint">Cache: %LOCALAPPDATA%\Audex\models &middot; Set Active applies immediately &middot; Auto-VAD for Auto-listen only</div>
+      <div class="hint">Models: %LOCALAPPDATA%\Audex\models &middot; CUDA pack: %LOCALAPPDATA%\Audex\runtimes\cuda</div>
       <div style="display:flex;gap:8px;">
         <div class="btn primary">Save</div>
         <div class="btn">Close</div>

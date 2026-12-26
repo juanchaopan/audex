@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Audex Settings — Models (Non-NVIDIA GPU)</title>
+  <link rel="stylesheet" href="shared.css" />
+  <style>
+    .model-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    .model-table th { text-align: left; font-weight: 600; color: var(--text-secondary); padding: 4px 6px; border-bottom: 1px solid var(--border-card); font-size: 11px; }
+    .model-table td { padding: 5px 6px; border-bottom: 1px solid #f0f0f0; vertical-align: middle; }
+    .model-table td:nth-child(5), .model-table td:nth-child(3) { white-space: nowrap; }
+    .model-table tr:last-child td { border-bottom: none; }
+    .model-name { font-weight: 600; color: var(--text-primary); }
+    .model-sub { font-size: 10.5px; color: var(--text-secondary); }
+    .action-group { display: inline-flex; align-items: center; justify-content: flex-end; gap: 6px; }
+    .gpu-banner {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      background: var(--bg-subtle); border: 1px solid var(--border-card);
+      border-radius: var(--radius-ctrl); padding: 7px 10px;
+    }
+    .gpu-badges { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    .select-wrap { position: relative; }
+    .dropdown-preview {
+      position: absolute;
+      top: 34px;
+      right: 0;
+      width: 256px;
+      background: #fff;
+      border: 1px solid #c9cfd6;
+      border-radius: 6px;
+      box-shadow: 0 8px 20px rgba(0,0,0,0.14);
+      padding: 4px;
+      z-index: 10;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .dropdown-item {
+      padding: 5px 8px;
+      border-radius: 4px;
+      font-size: 12px;
+      color: var(--text-primary);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .dropdown-item.selected {
+      background: var(--accent-soft);
+      color: #004e8c;
+      font-weight: 600;
+    }
+    .dropdown-item.disabled {
+      color: #9a9a9a;
+      background: #fafafa;
+      font-style: italic;
+    }
+  </style>
+</head>
+<body>
+  <div class="window-shell">
+    <div class="titlebar">
+      <div class="titlebar-left">
+        <span class="app-badge">A</span>
+        <span>Audex Settings</span>
+      </div>
+      <div class="win-controls"><span>&#8211;</span><span>&#10005;</span></div>
+    </div>
+
+    <div class="tabs">
+      <div class="tab">General</div>
+      <div class="tab active">Models</div>
+      <div class="tab">Audio &amp; Subtitles</div>
+    </div>
+
+    <div class="content" style="gap:10px;">
+      <div class="card" style="padding:10px 14px;gap:8px;padding-bottom:16px;">
+        <div class="gpu-banner">
+          <div class="field-col" style="gap:1px;">
+            <div class="label" style="font-size:12.5px;">Detected GPU: <strong>AMD Radeon RX 7800 XT</strong> (16.0 GB VRAM)</div>
+            <div class="hint">Providers: Auto (DirectML + CPU) &middot; DirectML Ready &middot; CUDA Requires NVIDIA GPU &middot; CPU Ready</div>
+          </div>
+          <div class="gpu-badges">
+            <span class="pill blue">DirectML Ready</span>
+            <span class="pill gray">CUDA Unavailable</span>
+          </div>
+        </div>
+
+        <div class="field-row" style="align-items:flex-start;">
+          <div class="field-col" style="max-width:410px;">
+            <div class="label">Execution Provider</div>
+            <div class="hint">Auto, DirectML, and CPU remain selectable on AMD/Intel GPUs. CUDA stays visible labeled "CUDA (Requires NVIDIA GPU)" and cannot be selected.</div>
+          </div>
+          <div class="select-wrap" style="min-height:132px;">
+            <div class="select" style="min-width:256px;"><span>Auto (DirectML + CPU)</span><span>&#9662;</span></div>
+            <div class="dropdown-preview">
+              <div class="dropdown-item selected"><span>Auto (DirectML + CPU)</span><span>&#10003;</span></div>
+              <div class="dropdown-item"><span>DirectML (Available)</span></div>
+              <div class="dropdown-item disabled"><span>CUDA (Requires NVIDIA GPU)</span></div>
+              <div class="dropdown-item"><span>CPU</span></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="field-row" style="border-top:1px solid #f0f0f0;padding-top:8px;">
+          <div class="field-col" style="gap:2px;">
+            <div class="label">CUDA Runtime Pack &middot; Unavailable on non-NVIDIA GPU</div>
+            <div class="hint">Requires an NVIDIA GPU (Turing / RTX 20-series or newer, driver &ge; 528.33). Bundled DirectML accelerates FP32 models on AMD &amp; Intel GPUs.</div>
+          </div>
+          <span class="pill gray" style="white-space:nowrap;">Requires NVIDIA GPU</span>
+        </div>
+
+        <div class="field-row" style="border-top:1px solid #f0f0f0;padding-top:8px;">
+          <div class="field-col" style="gap:2px;">
+            <div class="label">Auto-Listen VAD &middot; Silero VAD v6.3 (MIT &middot; 1.2 MB &middot; CPU)</div>
+            <div class="hint">Automatically downloaded for Auto-listen mode (or installed via Import Offline Folder). Shows progress or Retry on error.</div>
+          </div>
+          <span class="pill green" style="white-space:nowrap;">Ready</span>
+        </div>
+      </div>
+
+      <div class="card" style="padding:10px 12px;gap:6px;">
+        <div class="field-row">
+          <div class="field-col" style="gap:1px;">
+            <div class="card-title">Installed Models</div>
+            <div class="hint">Installed speech-to-text models (Set Active / Delete) and installed add-on packs (Auto-used / Delete).</div>
+          </div>
+          <div style="display:flex;gap:6px;">
+            <div class="btn sm">Import Offline Folder&hellip;</div>
+            <div class="btn sm">Rebuild Cache</div>
+          </div>
+        </div>
+
+        <table class="model-table">
+          <thead>
+            <tr>
+              <th>Profile</th><th>Tier / VRAM</th><th>Mode</th><th>Languages</th><th>Size</th><th style="text-align:right;">Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>
+                <div class="model-name">Streaming Bilingual EN/ZH</div>
+                <div class="model-sub">Zipformer &middot; Apache-2.0 &middot; CPU</div>
+              </td>
+              <td><span class="pill blue">Ultra-light &le;300M</span></td>
+              <td>Streaming</td>
+              <td>EN, ZH</td>
+              <td>189.1 MB</td>
+              <td style="text-align:right;">
+                <div class="action-group">
+                  <span class="pill green">Active &middot; Installed</span>
+                  <div class="btn sm danger">Delete</div>
+                </div>
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <div class="model-name">Multilingual 99-Lang GPU</div>
+                <div class="model-sub">Whisper Base FP32 &middot; MIT &middot; DML Enc+CPU Dec</div>
+              </td>
+              <td><span class="pill purple">High-acc &le;2G</span></td>
+              <td>Chunked</td>
+              <td>99 langs</td>
+              <td>279.9 MB</td>
+              <td style="text-align:right;">
+                <div class="action-group">
+                  <div class="btn sm">Set Active</div>
+                  <div class="btn sm danger">Delete</div>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="footer">
+      <div class="hint">Models: %LOCALAPPDATA%\Audex\models &middot; Set Active applies immediately &middot; Auto-VAD for Auto-listen only</div>
+      <div style="display:flex;gap:8px;">
+        <div class="btn primary">Save</div>
+        <div class="btn">Close</div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>
