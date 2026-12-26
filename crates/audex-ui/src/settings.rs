@@ -20,6 +20,11 @@ use audex_core::config::{
     MAX_SUBTITLE_FONT_SIZE, MAX_WORKER_IDLE_TIMEOUT_SECS, MIN_SESSION_SILENCE_TIMEOUT_SECS,
     MIN_SUBTITLE_FONT_SIZE, MIN_WORKER_IDLE_TIMEOUT_SECS,
 };
+use audex_core::hardware::{
+    CUDA_RUNTIME_LICENSE_NOTICE, CUDA_RUNTIME_MIN_NVIDIA_DRIVER,
+    CUDA_RUNTIME_TOTAL_EXTRACTED_BYTES, CudaRuntimeState, HardwareProbeResult, ProviderOptionView,
+    format_binary_size_bytes,
+};
 use audex_core::ports::TrayState;
 use audex_core::storage::is_windows_reserved_name;
 use crossbeam_channel::Sender;
@@ -52,10 +57,10 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON,
-    BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST,
-    CreateWindowExW, DefWindowProcW, EN_CHANGE, ES_AUTOHSCROLL, GetClientRect, GetWindowRect,
-    HMENU, HWND_BOTTOM, ICON_BIG, ICON_SMALL, IDC_ARROW, IDCANCEL, IsIconic, IsWindowVisible,
-    LB_ADDSTRING, LB_GETCURSEL, LB_GETTOPINDEX, LB_RESETCONTENT, LB_SETCURSEL,
+    BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CBN_SELCHANGE,
+    CBS_DROPDOWNLIST, CreateWindowExW, DefWindowProcW, EN_CHANGE, ES_AUTOHSCROLL, GetClientRect,
+    GetWindowRect, HMENU, HWND_BOTTOM, ICON_BIG, ICON_SMALL, IDC_ARROW, IDCANCEL, IsIconic,
+    IsWindowVisible, LB_ADDSTRING, LB_GETCURSEL, LB_GETTOPINDEX, LB_RESETCONTENT, LB_SETCURSEL,
     LB_SETHORIZONTALEXTENT, LB_SETTOPINDEX, LBN_SELCHANGE, LBS_NOTIFY, LoadCursorW, MINMAXINFO,
     SHOW_WINDOW_CMD, SM_CXICON, SM_CXSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMAXIMIZED,
     SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SYSTEM_METRICS_INDEX,
@@ -82,12 +87,12 @@ pub const SETTINGS_LOGICAL_CLIENT_WIDTH: i32 = 744;
 /// Logical (96-DPI) client-area height of the Audex Settings window in pixels, fitting cleanly
 /// inside `1920x1080 @ 150%` (`144 DPI`) and `2560x1440 @ 200%` (`192 DPI`) Windows taskbar
 /// work areas while preserving an `18` logical px bottom margin below `Save` and `Close`.
-pub const SETTINGS_LOGICAL_CLIENT_HEIGHT: i32 = 600;
-const INSTALLED_LIST_LOGICAL_HEIGHT: i32 = 90;
-const AVAILABLE_LIST_LOGICAL_HEIGHT: i32 = 112;
-const MIN_MODEL_LIST_LOGICAL_HEIGHT: i32 = 32;
-const ATTRIBUTIONS_LOGICAL_HEIGHT: i32 = 80;
-const MIN_ATTRIBUTIONS_LOGICAL_HEIGHT: i32 = 20;
+pub const SETTINGS_LOGICAL_CLIENT_HEIGHT: i32 = 620;
+const INSTALLED_LIST_LOGICAL_HEIGHT: i32 = 84;
+const AVAILABLE_LIST_LOGICAL_HEIGHT: i32 = 98;
+const MIN_MODEL_LIST_LOGICAL_HEIGHT: i32 = 28;
+const ATTRIBUTIONS_LOGICAL_HEIGHT: i32 = 52;
+const MIN_ATTRIBUTIONS_LOGICAL_HEIGHT: i32 = 18;
 const DEFAULT_DPI: u32 = 96;
 const MIN_SETTINGS_DPI: u32 = 48;
 const MAX_SETTINGS_DPI: u32 = 480;
@@ -123,6 +128,15 @@ const IDC_MODEL_CANCEL: isize = 2111;
 const IDC_DOWNLOAD_PROGRESS: isize = 2112;
 const IDC_DOWNLOAD_STATUS: isize = 2113;
 const IDC_ATTRIBUTIONS_LABEL: isize = 2114;
+const IDC_GPU_SUMMARY: isize = 2115;
+const IDC_PROVIDERS_STATUS: isize = 2116;
+const IDC_CUDA_PACK_STATUS: isize = 2117;
+const IDC_CUDA_HINT: isize = 2118;
+const IDC_CUDA_INSTALL: isize = 2119;
+const IDC_CUDA_IMPORT_OFFLINE: isize = 2120;
+const IDC_CUDA_PROGRESS: isize = 2121;
+const IDC_CUDA_CANCEL: isize = 2122;
+const IDC_CUDA_DELETE: isize = 2123;
 
 const IDC_AUDIO_RECOVERY_STATUS: isize = 2201;
 const IDC_MIC_LEVEL_LABEL: isize = 2202;
@@ -396,6 +410,47 @@ impl DownloadButtonState {
     }
 }
 
+/// Pure-Rust view model for the Detected GPU banner, Execution Provider status badges, and
+/// isolated CUDA Runtime Pack row at the top of `Settings -> Models`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct CudaPackRowView {
+    /// Detected GPU adapter line (for example `"Detected GPU: NVIDIA GeForce RTX 4080 Laptop GPU (12.0 GB VRAM)"`).
+    pub gpu_summary_line: String,
+    /// Per-provider availability summary line (`Auto`, `DirectML`, `CUDA`, `CPU`).
+    pub providers_status_line: String,
+    /// Compact badge text for `DirectML` status (`"DirectML Ready"` or `"DirectML Unavailable"`).
+    pub directml_badge: String,
+    /// Compact badge text for CUDA status (`"CUDA Ready"`, `"CUDA Not Installed"`, `"CUDA Installing"`, `"Driver Required"`, `"CUDA Unavailable"`, or `"CUDA Error"`).
+    pub cuda_badge: String,
+    /// CUDA Runtime Pack status headline.
+    pub pack_status_line: String,
+    /// License notice, isolated runtime path summary, or hardware guidance line.
+    pub license_or_hint_line: String,
+    /// Whether the `Install` / `Retry` button is shown.
+    pub show_install: bool,
+    /// Button caption for the install action (`"Install"` or `"Retry"`).
+    pub install_label: &'static str,
+    /// Whether the `Install` / `Retry` button is enabled.
+    pub install_enabled: bool,
+    /// Whether the `Cancel` button is shown.
+    pub show_cancel: bool,
+    /// Whether the `Cancel` button is enabled.
+    pub cancel_enabled: bool,
+    /// Whether the CUDA `Import Offline Folder...` button is shown.
+    pub show_import_offline: bool,
+    /// Whether the CUDA `Import Offline Folder...` button is enabled.
+    pub import_offline_enabled: bool,
+    /// Whether the CUDA `Delete` button is shown.
+    pub show_delete: bool,
+    /// Whether the CUDA `Delete` button is enabled.
+    pub delete_enabled: bool,
+    /// Active download/extraction progress percentage (`0..=100`) while installing.
+    pub progress_percent: Option<u32>,
+    /// `true` when the CUDA runtime pack is in an error state.
+    pub is_error: bool,
+}
+
 /// Pure-Rust view model for the compact top `Auto-Listen VAD` status row in `Settings -> Models`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VadRowView {
@@ -432,6 +487,8 @@ pub struct SettingsFormState {
     pub subtitle_font_size: u16,
     pub enable_remote_diarization: bool,
     pub enable_overlap_separation: bool,
+    pub hardware: HardwareProbeResult,
+    pub provider_hint: Option<String>,
     pub model_statuses: HashMap<String, ModelInstallStatus>,
     pub audio_levels: AudioLevelsSnapshot,
     pub selected_installed_profile_id: Option<String>,
@@ -459,6 +516,8 @@ impl SettingsFormState {
             subtitle_font_size: config.subtitle_font_size,
             enable_remote_diarization: config.enable_remote_diarization,
             enable_overlap_separation: config.enable_overlap_separation,
+            hardware: HardwareProbeResult::cpu_only(),
+            provider_hint: None,
             model_statuses: HashMap::new(),
             audio_levels: AudioLevelsSnapshot::default(),
             selected_installed_profile_id: None,
@@ -486,6 +545,114 @@ impl SettingsFormState {
         self.subtitle_font_size = config.subtitle_font_size;
         self.enable_remote_diarization = config.enable_remote_diarization;
         self.enable_overlap_separation = config.enable_overlap_separation;
+        self.provider_hint = None;
+    }
+
+    /// Updates detected local GPU hardware, provider readiness, and CUDA runtime pack state
+    /// without mutating the underlying persisted `execution_provider` preference.
+    pub fn set_hardware_status(&mut self, hardware: HardwareProbeResult) {
+        self.hardware = hardware;
+        self.provider_hint = None;
+    }
+
+    /// Returns the four dynamic `Execution Provider` dropdown items (`Auto`, `DirectML`, `CUDA`,
+    /// `CPU`) reflecting current local hardware and isolated CUDA runtime pack readiness.
+    pub fn provider_options(&self) -> [ProviderOptionView; 4] {
+        self.hardware.provider_options()
+    }
+
+    /// Returns the execution provider displayed as selected in Settings without mutating a
+    /// portable/copied `config.toml` that requests `CUDA` on an unready machine.
+    pub const fn display_selected_execution_provider(&self) -> ExecutionProvider {
+        self.hardware
+            .display_selected_provider(self.execution_provider)
+    }
+
+    /// Attempts to select `ep` in Settings, rejecting any provider that is not currently
+    /// selectable on this machine while leaving the previous valid selection intact.
+    pub fn try_select_execution_provider(&mut self, ep: ExecutionProvider) -> Result<(), String> {
+        if self.hardware.is_provider_selectable(ep) {
+            self.execution_provider = ep;
+            self.provider_hint = None;
+            return Ok(());
+        }
+
+        let hint = if !self.hardware.has_nvidia_gpu {
+            "CUDA requires an NVIDIA GPU.".to_owned()
+        } else if !self.hardware.has_nvidia_driver {
+            format!(
+                "NVIDIA driver >= {CUDA_RUNTIME_MIN_NVIDIA_DRIVER} (nvcuda.dll) is required for CUDA."
+            )
+        } else if self.hardware.cuda_runtime.is_installing() {
+            "Wait for the CUDA Runtime Pack installation to finish before selecting CUDA."
+                .to_owned()
+        } else {
+            "Install the CUDA Runtime Pack below before selecting CUDA.".to_owned()
+        };
+        self.provider_hint = Some(hint.clone());
+        Err(hint)
+    }
+
+    /// Computes the pure-Rust view model for the Detected GPU banner and CUDA Runtime Pack row
+    /// from [`Self::hardware`].
+    pub fn cuda_pack_row_view(&self) -> CudaPackRowView {
+        let gpu_summary_line = format!("Detected GPU: {}", self.hardware.detected_gpu_summary());
+        let auto_label = &self.hardware.provider_options()[0].label;
+        let (directml_badge, cuda_badge, cuda_provider_status) =
+            compute_hardware_badges(&self.hardware);
+        let providers_status_line = format!(
+            "Providers: {auto_label} \u{00b7} {directml_badge} \u{00b7} {cuda_provider_status} \u{00b7} CPU Ready"
+        );
+
+        let mut view = CudaPackRowView {
+            gpu_summary_line,
+            providers_status_line,
+            directml_badge,
+            cuda_badge,
+            pack_status_line: String::new(),
+            license_or_hint_line: String::new(),
+            show_install: false,
+            install_label: "Install",
+            install_enabled: false,
+            show_cancel: false,
+            cancel_enabled: false,
+            show_import_offline: false,
+            import_offline_enabled: false,
+            show_delete: false,
+            delete_enabled: false,
+            progress_percent: None,
+            is_error: false,
+        };
+
+        if !self.hardware.has_nvidia_gpu {
+            "CUDA Runtime Pack \u{00b7} Unavailable on non-NVIDIA GPU"
+                .clone_into(&mut view.pack_status_line);
+            view.license_or_hint_line = if self.hardware.directml_available {
+                format!(
+                    "Requires an NVIDIA GPU (Turing / RTX 20-series or newer, driver >= {CUDA_RUNTIME_MIN_NVIDIA_DRIVER}). Bundled DirectML accelerates FP32 models on AMD & Intel GPUs."
+                )
+            } else {
+                format!(
+                    "Requires an NVIDIA GPU (Turing / RTX 20-series or newer, driver >= {CUDA_RUNTIME_MIN_NVIDIA_DRIVER}). Audex runs on CPU fallback when no GPU is available."
+                )
+            };
+            return view;
+        }
+
+        if !self.hardware.has_nvidia_driver {
+            view.pack_status_line = format!(
+                "CUDA Runtime Pack \u{00b7} NVIDIA driver >= {CUDA_RUNTIME_MIN_NVIDIA_DRIVER} required (nvcuda.dll not found)"
+            );
+            view.license_or_hint_line = format!(
+                "Install NVIDIA driver >= {CUDA_RUNTIME_MIN_NVIDIA_DRIVER} before installing the isolated CUDA runtime pack. Bundled DirectML + CPU remains available."
+            );
+            view.show_install = true;
+            view.show_import_offline = true;
+            return view;
+        }
+
+        apply_nvidia_cuda_runtime_state(&self.hardware.cuda_runtime, &mut view);
+        view
     }
 
     /// Updates only `active_model_profile` in draft state without modifying unsaved edits on
@@ -575,7 +742,9 @@ impl SettingsFormState {
         let mut cfg = AppConfig {
             listening_mode: self.listening_mode,
             output_dir,
-            execution_provider: self.execution_provider,
+            execution_provider: self
+                .hardware
+                .effective_runtime_provider(self.execution_provider),
             subtitle_font_size: self.subtitle_font_size,
             launch_at_signin: self.launch_at_signin,
             session_silence_timeout_secs: silence_secs,
@@ -873,6 +1042,119 @@ const fn is_activatable_asr(row: &CatalogRowView) -> bool {
     matches!(row.kind, ModelKind::Asr)
         && !row.is_active
         && matches!(row.status, ModelInstallStatus::Installed)
+}
+
+fn compute_hardware_badges(hardware: &HardwareProbeResult) -> (String, String, String) {
+    let directml_badge = if hardware.directml_available {
+        "DirectML Ready"
+    } else {
+        "DirectML Unavailable"
+    }
+    .to_owned();
+
+    let (cuda_badge, cuda_provider_status) = if !hardware.has_nvidia_gpu {
+        (
+            "CUDA Unavailable".to_owned(),
+            "CUDA Requires NVIDIA GPU".to_owned(),
+        )
+    } else if !hardware.has_nvidia_driver {
+        (
+            "Driver Required".to_owned(),
+            "CUDA Driver Required".to_owned(),
+        )
+    } else {
+        match &hardware.cuda_runtime {
+            CudaRuntimeState::Ready { .. } => ("CUDA Ready".to_owned(), "CUDA Ready".to_owned()),
+            CudaRuntimeState::Installing {
+                bytes_downloaded,
+                total_bytes,
+                ..
+            } => {
+                let pct = total_bytes.map_or(0, |t| progress_percent(*bytes_downloaded, t));
+                (
+                    "CUDA Installing".to_owned(),
+                    format!("CUDA Installing ({pct}%)"),
+                )
+            }
+            CudaRuntimeState::NotInstalled => (
+                "CUDA Not Installed".to_owned(),
+                "CUDA Not Installed".to_owned(),
+            ),
+            CudaRuntimeState::Error(_) => ("CUDA Error".to_owned(), "CUDA Error".to_owned()),
+        }
+    };
+
+    (directml_badge, cuda_badge, cuda_provider_status)
+}
+
+fn apply_nvidia_cuda_runtime_state(cuda_runtime: &CudaRuntimeState, view: &mut CudaPackRowView) {
+    match cuda_runtime {
+        CudaRuntimeState::NotInstalled => {
+            "CUDA Runtime Pack \u{00b7} Not installed (~1.54 GB download / 1.98 GB disk)"
+                .clone_into(&mut view.pack_status_line);
+            CUDA_RUNTIME_LICENSE_NOTICE.clone_into(&mut view.license_or_hint_line);
+            view.show_install = true;
+            view.install_enabled = true;
+            view.show_import_offline = true;
+            view.import_offline_enabled = true;
+        }
+        CudaRuntimeState::Installing {
+            stage,
+            archive_index,
+            archive_count,
+            bytes_downloaded,
+            total_bytes,
+        } => {
+            let pct = total_bytes.map_or(0, |t| progress_percent(*bytes_downloaded, t));
+            let dl_str = format_binary_size_bytes(*bytes_downloaded);
+            let progress_detail = match total_bytes {
+                Some(total) => format!(
+                    "{pct}% \u{00b7} {dl_str} / {}",
+                    format_binary_size_bytes(*total)
+                ),
+                None => format!("{dl_str} downloaded"),
+            };
+            let stage_text = if stage.trim().is_empty() {
+                format!("Downloading archive {archive_index}/{archive_count}")
+            } else {
+                stage.trim().to_owned()
+            };
+            view.pack_status_line =
+                format!("CUDA Runtime Pack \u{00b7} {stage_text} ({progress_detail})");
+            "Streaming SHA-256 verification into staging folder \u{00b7} Canceling deletes partial files cleanly."
+                .clone_into(&mut view.license_or_hint_line);
+            view.show_cancel = true;
+            view.cancel_enabled = true;
+            view.progress_percent = Some(pct);
+        }
+        CudaRuntimeState::Ready {
+            installed_bytes, ..
+        } => {
+            let size_bytes = if *installed_bytes > 0 {
+                *installed_bytes
+            } else {
+                CUDA_RUNTIME_TOTAL_EXTRACTED_BYTES
+            };
+            view.pack_status_line = format!(
+                "CUDA Runtime Pack \u{00b7} Ready ({} \u{00b7} ORT 1.24.4 + CUDA 12.8 / cuDNN 9)",
+                format_binary_size_bytes(size_bytes)
+            );
+            "Isolated in %LOCALAPPDATA%\\Audex\\runtimes\\cuda \u{00b7} Zero PATH changes \u{00b7} 0 MB idle VRAM on worker exit."
+                .clone_into(&mut view.license_or_hint_line);
+            view.show_delete = true;
+            view.delete_enabled = true;
+        }
+        CudaRuntimeState::Error(reason) => {
+            view.pack_status_line = format!("CUDA Runtime Pack \u{00b7} Error: {reason}");
+            CUDA_RUNTIME_LICENSE_NOTICE.clone_into(&mut view.license_or_hint_line);
+            view.show_install = true;
+            view.install_label = "Retry";
+            view.install_enabled = true;
+            view.show_import_offline = true;
+            view.import_offline_enabled = true;
+            view.is_error = true;
+        }
+    }
 }
 
 fn resolve_selection_index(rows: &[CatalogRowView], selected_id: Option<&str>) -> Option<usize> {
@@ -1704,7 +1986,16 @@ struct SettingsControls {
     launch_at_signin: HWND,
     silence_timeout_edit: HWND,
     worker_idle_edit: HWND,
+    gpu_summary: HWND,
+    providers_status: HWND,
     ep_combo: HWND,
+    cuda_pack_status: HWND,
+    cuda_hint: HWND,
+    cuda_install_btn: HWND,
+    cuda_import_offline_btn: HWND,
+    cuda_progress: HWND,
+    cuda_cancel_btn: HWND,
+    cuda_delete_btn: HWND,
     vad_status: HWND,
     vad_retry_btn: HWND,
     installed_model_list: HWND,
@@ -1900,7 +2191,10 @@ impl Win32SettingsWindow {
             let _ = SetForegroundWindow(self.hwnd);
         }
         match active_tab {
-            SettingsTab::Models => refresh_models_list_and_selection(&self.context),
+            SettingsTab::Models => {
+                refresh_hardware_ui(&self.context);
+                refresh_models_list_and_selection(&self.context);
+            }
             SettingsTab::AudioSubtitles => refresh_audio_meters_from_ctx(&self.context),
             SettingsTab::General => {}
         }
@@ -1929,6 +2223,20 @@ impl Win32SettingsWindow {
             .apply_active_model_profile(profile_id);
         refresh_models_list_and_selection(&self.context);
         refresh_validation_ui(&self.context);
+    }
+
+    /// Updates detected GPU hardware, provider readiness, and isolated CUDA runtime pack status
+    /// in `Settings -> Models`.
+    pub fn update_hardware_status(&mut self, hardware: HardwareProbeResult) {
+        let active_tab = {
+            let mut ctx = self.context.borrow_mut();
+            ctx.state.set_hardware_status(hardware);
+            ctx.state.active_tab
+        };
+        refresh_hardware_ui(&self.context);
+        if active_tab == SettingsTab::Models && self.is_visible() {
+            force_repaint_settings(self.hwnd);
+        }
     }
 
     /// Updates live dual-source WASAPI audio meters in the `Audio & Subtitles` tab, skipping
@@ -2323,7 +2631,7 @@ fn build_settings_controls(
         "",
         WS_TABSTOP,
         WINDOW_EX_STYLE(0),
-        [16, 12, 712, 528],
+        [16, 12, 712, 548],
         IDC_TAB_CONTROL,
         ControlLayoutRole::TabFrame,
     )?;
@@ -2337,20 +2645,20 @@ fn build_settings_controls(
 
     let footer_status = f.label_with_role(
         "Settings valid",
-        [18, 556, 512, 22],
+        [18, 576, 512, 22],
         IDC_FOOTER_STATUS,
         ControlLayoutRole::FooterStatus,
     )?;
     let save_btn = f.button_with_role(
         "Save",
-        [540, 552, 90, 30],
+        [540, 572, 90, 30],
         IDC_SAVE_BTN,
         u32::try_from(BS_DEFPUSHBUTTON).unwrap_or(1),
         ControlLayoutRole::FooterButton,
     )?;
     let close_btn = f.button_with_role(
         "Close",
-        [638, 552, 90, 30],
+        [638, 572, 90, 30],
         IDC_CLOSE_BTN,
         u32::try_from(BS_PUSHBUTTON).unwrap_or(0),
         ControlLayoutRole::FooterButton,
@@ -2370,7 +2678,16 @@ fn build_settings_controls(
         launch_at_signin: general.launch_at_signin,
         silence_timeout_edit: general.silence_timeout_edit,
         worker_idle_edit: general.worker_idle_edit,
-        ep_combo: models.ep_combo,
+        gpu_summary: models.hw.gpu_summary,
+        providers_status: models.hw.providers_status,
+        ep_combo: models.hw.ep_combo,
+        cuda_pack_status: models.hw.cuda_pack_status,
+        cuda_hint: models.hw.cuda_hint,
+        cuda_install_btn: models.hw.cuda_install_btn,
+        cuda_import_offline_btn: models.hw.cuda_import_offline_btn,
+        cuda_progress: models.hw.cuda_progress,
+        cuda_cancel_btn: models.hw.cuda_cancel_btn,
+        cuda_delete_btn: models.hw.cuda_delete_btn,
         vad_status: models.vad_status,
         vad_retry_btn: models.vad_retry_btn,
         installed_model_list: models.installed_model_list,
@@ -2492,7 +2809,7 @@ fn build_general_tab(f: &mut ControlFactory) -> Result<GeneralTabHandles, UiErro
 
 struct ModelsTabHandles {
     all: Vec<HWND>,
-    ep_combo: HWND,
+    hw: EpAndCudaHandles,
     vad_status: HWND,
     vad_retry_btn: HWND,
     installed_model_list: HWND,
@@ -2538,24 +2855,34 @@ fn create_model_listbox(
     Ok(list)
 }
 
-fn build_ep_row(f: &mut ControlFactory) -> Result<(HWND, HWND), UiError> {
-    let lbl_ep = f.label(
-        "Execution Provider (INT8 runs on CPU; DirectML/CUDA accelerate FP32/FP16):",
-        [36, 48, 460, 20],
-        0,
-    )?;
-    let ep_combo = f.child(
-        w!("COMBOBOX"),
-        "",
-        WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(u32::try_from(CBS_DROPDOWNLIST).unwrap_or(3)),
-        WINDOW_EX_STYLE(0),
-        [504, 44, 200, 160],
-        IDC_EP_COMBO,
-    )?;
-    for label in ["Auto (DirectML + CPU)", "DirectML", "CUDA (Opt-in)", "CPU"] {
-        let wide = to_wide_null(label);
-        // SAFETY: `ep_combo` is a valid Win32 `COMBOBOX` and `wide` is null-terminated UTF-16.
-        unsafe {
+const fn ep_to_combo_index(ep: ExecutionProvider) -> usize {
+    match ep {
+        ExecutionProvider::Auto => 0,
+        ExecutionProvider::DirectMl => 1,
+        ExecutionProvider::Cuda => 2,
+        ExecutionProvider::Cpu => 3,
+    }
+}
+
+const fn combo_index_to_ep(idx: isize) -> ExecutionProvider {
+    match idx {
+        1 => ExecutionProvider::DirectMl,
+        2 => ExecutionProvider::Cuda,
+        3 => ExecutionProvider::Cpu,
+        _ => ExecutionProvider::Auto,
+    }
+}
+
+fn populate_ep_combo(
+    ep_combo: HWND,
+    options: &[ProviderOptionView; 4],
+    selected: ExecutionProvider,
+) {
+    // SAFETY: `ep_combo` is a valid Win32 `COMBOBOX` child control and each label is UTF-16 NUL-terminated.
+    unsafe {
+        SendMessageW(ep_combo, CB_RESETCONTENT, None, None);
+        for opt in options {
+            let wide = to_wide_null(&opt.label);
             SendMessageW(
                 ep_combo,
                 CB_ADDSTRING,
@@ -2563,8 +2890,138 @@ fn build_ep_row(f: &mut ControlFactory) -> Result<(HWND, HWND), UiError> {
                 Some(LPARAM(wide.as_ptr() as isize)),
             );
         }
+        SendMessageW(
+            ep_combo,
+            CB_SETCURSEL,
+            Some(WPARAM(ep_to_combo_index(selected))),
+            None,
+        );
     }
-    Ok((lbl_ep, ep_combo))
+}
+
+struct EpAndCudaHandles {
+    gpu_summary: HWND,
+    providers_status: HWND,
+    lbl_ep: HWND,
+    ep_combo: HWND,
+    cuda_pack_status: HWND,
+    cuda_hint: HWND,
+    cuda_install_btn: HWND,
+    cuda_import_offline_btn: HWND,
+    cuda_progress: HWND,
+    cuda_cancel_btn: HWND,
+    cuda_delete_btn: HWND,
+}
+
+impl EpAndCudaHandles {
+    const fn always_shown_handles(&self) -> [HWND; 6] {
+        [
+            self.gpu_summary,
+            self.providers_status,
+            self.lbl_ep,
+            self.ep_combo,
+            self.cuda_pack_status,
+            self.cuda_hint,
+        ]
+    }
+}
+
+fn build_ep_and_cuda_rows(
+    f: &mut ControlFactory,
+    state: &SettingsFormState,
+) -> Result<EpAndCudaHandles, UiError> {
+    let cuda_view = state.cuda_pack_row_view();
+    let gpu_summary = f.label(
+        &cuda_view.gpu_summary_line,
+        [36, 44, 668, 18],
+        IDC_GPU_SUMMARY,
+    )?;
+    let providers_status = f.label(
+        &cuda_view.providers_status_line,
+        [36, 62, 668, 18],
+        IDC_PROVIDERS_STATUS,
+    )?;
+
+    let lbl_ep = f.label(
+        "Execution Provider (INT8 -> CPU; DirectML/CUDA -> FP32/FP16):",
+        [36, 86, 404, 20],
+        0,
+    )?;
+    let ep_combo = f.child(
+        w!("COMBOBOX"),
+        "",
+        WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(u32::try_from(CBS_DROPDOWNLIST).unwrap_or(3)),
+        WINDOW_EX_STYLE(0),
+        [444, 83, 260, 160],
+        IDC_EP_COMBO,
+    )?;
+    populate_ep_combo(
+        ep_combo,
+        &state.provider_options(),
+        state.display_selected_execution_provider(),
+    );
+
+    let cuda_pack_status = f.label(
+        &cuda_view.pack_status_line,
+        [36, 112, 424, 18],
+        IDC_CUDA_PACK_STATUS,
+    )?;
+    let cuda_install_btn = f.push_button(
+        cuda_view.install_label,
+        [466, 109, 76, 24],
+        IDC_CUDA_INSTALL,
+        ControlLayoutRole::Static,
+    )?;
+    let cuda_import_offline_btn = f.push_button(
+        "Import Offline Folder...",
+        [548, 109, 156, 24],
+        IDC_CUDA_IMPORT_OFFLINE,
+        ControlLayoutRole::Static,
+    )?;
+    let cuda_progress = f.progress([466, 113, 152, 16], IDC_CUDA_PROGRESS)?;
+    let cuda_cancel_btn = f.push_button(
+        "Cancel",
+        [624, 109, 80, 24],
+        IDC_CUDA_CANCEL,
+        ControlLayoutRole::Static,
+    )?;
+    let cuda_delete_btn = f.push_button(
+        "Delete",
+        [624, 109, 80, 24],
+        IDC_CUDA_DELETE,
+        ControlLayoutRole::Static,
+    )?;
+    let cuda_hint = f.label(
+        &cuda_view.license_or_hint_line,
+        [36, 134, 668, 18],
+        IDC_CUDA_HINT,
+    )?;
+
+    // Start conditional CUDA action controls hidden; `refresh_hardware_ui` shows only active ones.
+    for ctrl in [
+        cuda_install_btn,
+        cuda_import_offline_btn,
+        cuda_progress,
+        cuda_cancel_btn,
+        cuda_delete_btn,
+    ] {
+        // SAFETY: Valid child control created above.
+        let _ = unsafe { ShowWindow(ctrl, SW_HIDE) };
+    }
+
+    Ok(EpAndCudaHandles {
+        gpu_summary,
+        providers_status,
+        lbl_ep,
+        ep_combo,
+        cuda_pack_status,
+        cuda_hint,
+        cuda_install_btn,
+        cuda_import_offline_btn,
+        cuda_progress,
+        cuda_cancel_btn,
+        cuda_delete_btn,
+    })
 }
 
 fn build_models_tab(
@@ -2575,113 +3032,112 @@ fn build_models_tab(
         AvailableList, BelowAvailableList, BetweenLists, InstalledList, ModelsAttributions,
     };
 
-    let (lbl_ep, ep_combo) = build_ep_row(f)?;
-
+    let hw = build_ep_and_cuda_rows(f, state)?;
     let vad_row = state.vad_row_view();
-    let vad_status = f.label(&vad_row.full_text, [36, 76, 586, 20], IDC_VAD_STATUS)?;
+    let vad_status = f.label(&vad_row.full_text, [36, 158, 586, 18], IDC_VAD_STATUS)?;
     let vad_retry_btn = f.push_button(
         "Retry",
-        [630, 73, 74, 24],
+        [630, 155, 74, 24],
         IDC_VAD_RETRY,
         ControlLayoutRole::Static,
     )?;
 
     let lbl_installed = f.label(
         "Installed Models (Set Active for ASR \u{00b7} Add-ons are Auto-used):",
-        [36, 103, 668, 18],
+        [36, 184, 668, 18],
         0,
     )?;
     let installed_model_list = create_model_listbox(
         f,
-        [36, 123, 668, INSTALLED_LIST_LOGICAL_HEIGHT],
+        [36, 204, 668, INSTALLED_LIST_LOGICAL_HEIGHT],
         IDC_INSTALLED_MODEL_LIST,
         InstalledList,
     )?;
-
     let set_active_btn = f.push_button(
         "Set Active",
-        [36, 219, 96, 26],
+        [36, 293, 96, 25],
         IDC_MODEL_SET_ACTIVE,
         BetweenLists,
     )?;
-    let delete_btn = f.push_button("Delete", [140, 219, 84, 26], IDC_MODEL_DELETE, BetweenLists)?;
+    let delete_btn = f.push_button("Delete", [140, 293, 84, 25], IDC_MODEL_DELETE, BetweenLists)?;
     let import_btn = f.push_button(
         "Import Offline Folder...",
-        [416, 219, 174, 26],
+        [416, 293, 174, 25],
         IDC_IMPORT_OFFLINE,
         BetweenLists,
     )?;
     let rebuild_btn = f.push_button(
         "Rebuild Cache",
-        [598, 219, 106, 26],
+        [598, 293, 106, 25],
         IDC_REBUILD_CACHE,
         BetweenLists,
     )?;
 
     let lbl_available = f.label_with_role(
         "Available Models Catalog (Explicit User Download Only):",
-        [36, 253, 668, 18],
+        [36, 324, 668, 18],
         0,
         BetweenLists,
     )?;
     let available_model_list = create_model_listbox(
         f,
-        [36, 273, 668, AVAILABLE_LIST_LOGICAL_HEIGHT],
+        [36, 344, 668, AVAILABLE_LIST_LOGICAL_HEIGHT],
         IDC_AVAILABLE_MODEL_LIST,
         AvailableList,
     )?;
-
     let download_btn = f.push_button(
         "Download",
-        [36, 391, 96, 26],
+        [36, 447, 96, 25],
         IDC_MODEL_DOWNLOAD,
         BelowAvailableList,
     )?;
     let cancel_btn = f.push_button(
         "Cancel",
-        [140, 391, 84, 26],
+        [140, 447, 84, 25],
         IDC_MODEL_CANCEL,
         BelowAvailableList,
     )?;
     let download_progress = f.progress_with_role(
-        [236, 395, 468, 18],
+        [236, 451, 468, 16],
         IDC_DOWNLOAD_PROGRESS,
         BelowAvailableList,
     )?;
     let download_status = f.label_with_role(
         IDLE_DOWNLOAD_STATUS,
-        [36, 423, 668, 28],
+        [36, 476, 668, 22],
         IDC_DOWNLOAD_STATUS,
         BelowAvailableList,
     )?;
     let attributions_label = f.label_with_role(
         &format!("License Attributions: {}", state.attributions_summary()),
-        [36, 455, 668, ATTRIBUTIONS_LOGICAL_HEIGHT],
+        [36, 502, 668, ATTRIBUTIONS_LOGICAL_HEIGHT],
         IDC_ATTRIBUTIONS_LABEL,
         ModelsAttributions,
     )?;
 
+    let mut all = Vec::with_capacity(21);
+    all.extend(hw.always_shown_handles());
+    all.extend([
+        vad_status,
+        vad_retry_btn,
+        lbl_installed,
+        installed_model_list,
+        set_active_btn,
+        delete_btn,
+        import_btn,
+        rebuild_btn,
+        lbl_available,
+        available_model_list,
+        download_btn,
+        cancel_btn,
+        download_progress,
+        download_status,
+        attributions_label,
+    ]);
+
     Ok(ModelsTabHandles {
-        all: vec![
-            lbl_ep,
-            ep_combo,
-            vad_status,
-            vad_retry_btn,
-            lbl_installed,
-            installed_model_list,
-            set_active_btn,
-            delete_btn,
-            import_btn,
-            rebuild_btn,
-            lbl_available,
-            available_model_list,
-            download_btn,
-            cancel_btn,
-            download_progress,
-            download_status,
-            attributions_label,
-        ],
-        ep_combo,
+        all,
+        hw,
         vad_status,
         vad_retry_btn,
         installed_model_list,
@@ -2814,7 +3270,101 @@ fn switch_visible_tab(controls: &SettingsControls, tab: SettingsTab) {
     show_tab(&controls.general_controls, tab == SettingsTab::General);
     show_tab(&controls.models_controls, tab == SettingsTab::Models);
     show_tab(&controls.audio_controls, tab == SettingsTab::AudioSubtitles);
+    if tab != SettingsTab::Models {
+        for ctrl in [
+            controls.cuda_install_btn,
+            controls.cuda_import_offline_btn,
+            controls.cuda_progress,
+            controls.cuda_cancel_btn,
+            controls.cuda_delete_btn,
+        ] {
+            // SAFETY: Conditional CUDA controls are always hidden on non-Models tabs.
+            let _ = unsafe { ShowWindow(ctrl, SW_HIDE) };
+        }
+    }
     enforce_tab_z_order(controls.tab);
+}
+
+fn refresh_hardware_ui(ctx_rc: &Rc<RefCell<SettingsWindowContext>>) {
+    let _suppress = SuppressChangeEventsGuard::enter(ctx_rc);
+
+    let snapshot = {
+        let Ok(ctx) = ctx_rc.try_borrow() else {
+            return;
+        };
+        (
+            Rc::clone(&ctx.controls),
+            ctx.state.provider_options(),
+            ctx.state.display_selected_execution_provider(),
+            ctx.state.cuda_pack_row_view(),
+            ctx.state.provider_hint.clone(),
+            ctx.state.active_tab == SettingsTab::Models,
+        )
+    };
+
+    let (controls, options, display_ep, view, provider_hint, on_models_tab) = snapshot;
+
+    set_window_text(controls.gpu_summary, &view.gpu_summary_line);
+    set_window_text(controls.providers_status, &view.providers_status_line);
+    populate_ep_combo(controls.ep_combo, &options, display_ep);
+    set_window_text(controls.cuda_pack_status, &view.pack_status_line);
+    let hint_text = provider_hint
+        .as_deref()
+        .unwrap_or(&view.license_or_hint_line);
+    set_window_text(controls.cuda_hint, hint_text);
+    set_window_text(controls.cuda_install_btn, view.install_label);
+
+    set_button_enabled_preserving_focus(
+        controls.cuda_install_btn,
+        view.show_install && view.install_enabled,
+        controls.tab,
+    );
+    set_button_enabled_preserving_focus(
+        controls.cuda_import_offline_btn,
+        view.show_import_offline && view.import_offline_enabled,
+        controls.tab,
+    );
+    set_button_enabled_preserving_focus(
+        controls.cuda_cancel_btn,
+        view.show_cancel && view.cancel_enabled,
+        controls.tab,
+    );
+    set_button_enabled_preserving_focus(
+        controls.cuda_delete_btn,
+        view.show_delete && view.delete_enabled,
+        controls.tab,
+    );
+
+    let show_if = |ctrl: HWND, visible: bool| {
+        // SAFETY: `ctrl` is a valid child control handle owned by `Win32SettingsWindow`.
+        let _ = unsafe {
+            ShowWindow(
+                ctrl,
+                if on_models_tab && visible {
+                    SW_SHOW
+                } else {
+                    SW_HIDE
+                },
+            )
+        };
+    };
+    show_if(controls.cuda_install_btn, view.show_install);
+    show_if(controls.cuda_import_offline_btn, view.show_import_offline);
+    show_if(controls.cuda_progress, view.progress_percent.is_some());
+    show_if(controls.cuda_cancel_btn, view.show_cancel);
+    show_if(controls.cuda_delete_btn, view.show_delete);
+
+    // SAFETY: `cuda_progress`, `cuda_pack_status`, and `cuda_hint` are valid child controls.
+    unsafe {
+        SendMessageW(
+            controls.cuda_progress,
+            PBM_SETPOS,
+            Some(WPARAM(view.progress_percent.unwrap_or(0) as usize)),
+            None,
+        );
+        let _ = InvalidateRect(Some(controls.cuda_pack_status), None, true);
+        let _ = InvalidateRect(Some(controls.cuda_hint), None, true);
+    }
 }
 
 fn sync_controls_from_state(ctx_rc: &Rc<RefCell<SettingsWindowContext>>) {
@@ -2911,12 +3461,7 @@ fn sync_controls_from_state(ctx_rc: &Rc<RefCell<SettingsWindowContext>>) {
             })),
             None,
         );
-        let ep_idx = match execution_provider {
-            ExecutionProvider::Auto => 0,
-            ExecutionProvider::DirectMl => 1,
-            ExecutionProvider::Cuda => 2,
-            ExecutionProvider::Cpu => 3,
-        };
+        let ep_idx = ep_to_combo_index(execution_provider);
         SendMessageW(c.ep_combo, CB_SETCURSEL, Some(WPARAM(ep_idx)), None);
         SendMessageW(
             c.font_slider,
@@ -2931,6 +3476,7 @@ fn sync_controls_from_state(ctx_rc: &Rc<RefCell<SettingsWindowContext>>) {
         c.attributions_label,
         &format!("License Attributions: {attributions}"),
     );
+    refresh_hardware_ui(ctx_rc);
     refresh_models_list_and_selection(ctx_rc);
     refresh_audio_meters_from_ctx(ctx_rc);
     refresh_validation_ui(ctx_rc);
@@ -3373,7 +3919,7 @@ fn handle_model_list_selchange(
     refresh_models_selection_ui(ctx_rc);
 }
 
-fn handle_models_command(
+fn handle_cuda_and_ep_command(
     hwnd: HWND,
     cmd_id: isize,
     notify_code: u32,
@@ -3385,15 +3931,96 @@ fn handle_models_command(
         (IDC_EP_COMBO, code) if code == CBN_SELCHANGE => {
             // SAFETY: `ep_combo` is a valid `COMBOBOX`; no `RefCell` borrow held.
             let idx = unsafe { SendMessageW(controls.ep_combo, CB_GETCURSEL, None, None) }.0;
-            if let Ok(mut ctx) = ctx_rc.try_borrow_mut() {
-                ctx.state.execution_provider = match idx {
-                    1 => ExecutionProvider::DirectMl,
-                    2 => ExecutionProvider::Cuda,
-                    3 => ExecutionProvider::Cpu,
-                    _ => ExecutionProvider::Auto,
-                };
+            let chosen = combo_index_to_ep(idx);
+            let outcome = ctx_rc.try_borrow_mut().ok().map(|mut ctx| {
+                let res = ctx.state.try_select_execution_provider(chosen);
+                let display_ep = ctx.state.display_selected_execution_provider();
+                let default_hint = ctx.state.cuda_pack_row_view().license_or_hint_line;
+                (res, display_ep, default_hint)
+            });
+            if let Some((res, display_ep, default_hint)) = outcome {
+                match res {
+                    Ok(()) => set_window_text(controls.cuda_hint, &default_hint),
+                    Err(hint) => {
+                        let _suppress = SuppressChangeEventsGuard::enter(ctx_rc);
+                        // SAFETY: Restore previous valid EP selection immediately on `ep_combo`.
+                        unsafe {
+                            SendMessageW(
+                                controls.ep_combo,
+                                CB_SETCURSEL,
+                                Some(WPARAM(ep_to_combo_index(display_ep))),
+                                None,
+                            );
+                        }
+                        set_window_text(controls.cuda_hint, &hint);
+                    }
+                }
+                // SAFETY: Repaint `cuda_hint` so crimson/normal text color matches rejection state.
+                let _ = unsafe { InvalidateRect(Some(controls.cuda_hint), None, true) };
             }
         }
+        (IDC_CUDA_INSTALL, code) if code == BN_CLICKED => {
+            let allowed = ctx_rc.try_borrow().is_ok_and(|ctx| {
+                let view = ctx.state.cuda_pack_row_view();
+                view.show_install && view.install_enabled
+            });
+            if allowed {
+                emit_settings_event(event_tx, UiEvent::InstallCudaRuntime);
+            }
+        }
+        (IDC_CUDA_CANCEL, code) if code == BN_CLICKED => {
+            let allowed = ctx_rc.try_borrow().is_ok_and(|ctx| {
+                let view = ctx.state.cuda_pack_row_view();
+                view.show_cancel && view.cancel_enabled
+            });
+            if allowed {
+                emit_settings_event(event_tx, UiEvent::CancelCudaRuntimeInstall);
+            }
+        }
+        (IDC_CUDA_DELETE, code) if code == BN_CLICKED => {
+            let allowed = ctx_rc.try_borrow().is_ok_and(|ctx| {
+                let view = ctx.state.cuda_pack_row_view();
+                view.show_delete && view.delete_enabled
+            });
+            if allowed {
+                emit_settings_event(event_tx, UiEvent::DeleteCudaRuntime);
+            }
+        }
+        (IDC_CUDA_IMPORT_OFFLINE, code) if code == BN_CLICKED => {
+            let allowed = ctx_rc.try_borrow().is_ok_and(|ctx| {
+                let view = ctx.state.cuda_pack_row_view();
+                view.show_import_offline && view.import_offline_enabled
+            });
+            if allowed {
+                match pick_folder_dialog(hwnd, "Select Offline CUDA Runtime Folder") {
+                    Ok(Some(folder)) => {
+                        emit_settings_event(event_tx, UiEvent::ImportCudaRuntimeOffline(folder));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        warn!(error = %err, "failed to open offline CUDA runtime folder picker");
+                        set_window_text(controls.cuda_hint, &format!("Folder picker error: {err}"));
+                    }
+                }
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn handle_models_command(
+    hwnd: HWND,
+    cmd_id: isize,
+    notify_code: u32,
+    controls: &SettingsControls,
+    event_tx: &Sender<UiEvent>,
+    ctx_rc: &Rc<RefCell<SettingsWindowContext>>,
+) -> bool {
+    if handle_cuda_and_ep_command(hwnd, cmd_id, notify_code, controls, event_tx, ctx_rc) {
+        return true;
+    }
+    match (cmd_id, notify_code) {
         (IDC_VAD_RETRY, code) if code == BN_CLICKED => {
             let can_retry = ctx_rc
                 .try_borrow()
@@ -3713,7 +4340,10 @@ fn handle_settings_notify(
         switch_visible_tab(&controls, new_tab);
         refresh_validation_ui(ctx_rc);
         match new_tab {
-            SettingsTab::Models => refresh_models_list_and_selection(ctx_rc),
+            SettingsTab::Models => {
+                refresh_hardware_ui(ctx_rc);
+                refresh_models_list_and_selection(ctx_rc);
+            }
             SettingsTab::AudioSubtitles => refresh_audio_meters_from_ctx(ctx_rc),
             SettingsTab::General => {}
         }
@@ -3793,8 +4423,12 @@ unsafe extern "system" fn settings_wnd_proc(
                     ctx.controls.error_banner,
                     ctx.controls.footer_status,
                     ctx.controls.vad_status,
+                    ctx.controls.cuda_pack_status,
+                    ctx.controls.cuda_hint,
                     ctx.is_valid,
                     ctx.state.is_vad_error(),
+                    ctx.state.cuda_pack_row_view().is_error,
+                    ctx.state.provider_hint.is_some(),
                     ctx.error_bg_brush.0,
                 )
             });
@@ -3802,8 +4436,12 @@ unsafe extern "system" fn settings_wnd_proc(
                 error_banner,
                 footer_status,
                 vad_status,
+                cuda_pack_status,
+                cuda_hint,
                 is_valid,
                 vad_is_error,
+                cuda_is_error,
+                has_provider_hint,
                 error_bg_brush,
             )) = style_info
             {
@@ -3817,7 +4455,11 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                     return LRESULT(error_bg_brush.0 as isize);
                 }
-                if (ctrl == footer_status && !is_valid) || (ctrl == vad_status && vad_is_error) {
+                if (ctrl == footer_status && !is_valid)
+                    || (ctrl == vad_status && vad_is_error)
+                    || (ctrl == cuda_pack_status && cuda_is_error)
+                    || (ctrl == cuda_hint && has_provider_hint)
+                {
                     // SAFETY: `hdc` is provided by Windows for `WM_CTLCOLORSTATIC`; returning
                     // `GetSysColorBrush(COLOR_BTNFACE)` directly preserves the crimson text color
                     // instead of letting `DefWindowProcW` reset it to black.
@@ -5812,5 +6454,414 @@ mod tests {
             assert_eq!(deleted_row.id, profile_id);
             assert_eq!(deleted_row.status_tag(), "Active \u{00b7} Not installed");
         }
+    }
+
+    fn nvidia_probe(has_driver: bool, cuda_runtime: CudaRuntimeState) -> HardwareProbeResult {
+        use audex_core::hardware::{GpuAdapterInfo, GpuVendor};
+
+        HardwareProbeResult::from_probe(
+            vec![GpuAdapterInfo {
+                name: "NVIDIA GeForce RTX 4080 Laptop GPU".to_owned(),
+                vendor: GpuVendor::Nvidia,
+                dedicated_vram_bytes: 12 * 1024 * 1024 * 1024,
+            }],
+            has_driver,
+            true,
+            cuda_runtime,
+        )
+    }
+
+    fn non_nvidia_probe(
+        name: &str,
+        vendor: audex_core::hardware::GpuVendor,
+        vram_gb: u64,
+    ) -> HardwareProbeResult {
+        use audex_core::hardware::GpuAdapterInfo;
+
+        HardwareProbeResult::from_probe(
+            vec![GpuAdapterInfo {
+                name: name.to_owned(),
+                vendor,
+                dedicated_vram_bytes: vram_gb * 1024 * 1024 * 1024,
+            }],
+            false,
+            true,
+            CudaRuntimeState::NotInstalled,
+        )
+    }
+
+    #[test]
+    fn cuda_pack_row_view_covers_non_nvidia_and_driver_missing_states() {
+        use audex_core::hardware::GpuVendor;
+
+        let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
+
+        // 1. CPU-only default
+        let cpu = form.cuda_pack_row_view();
+        assert_eq!(
+            cpu.gpu_summary_line,
+            "Detected GPU: No discrete GPU detected (CPU fallback)"
+        );
+        assert!(cpu.providers_status_line.contains("Auto (CPU only)"));
+        assert!(cpu.providers_status_line.contains("DirectML Unavailable"));
+        assert!(
+            cpu.providers_status_line
+                .contains("CUDA Requires NVIDIA GPU")
+        );
+        assert!(
+            cpu.pack_status_line
+                .contains("Unavailable on non-NVIDIA GPU")
+        );
+        assert!(
+            !cpu.show_install && !cpu.show_cancel && !cpu.show_import_offline && !cpu.show_delete
+        );
+        assert_eq!(cpu.progress_percent, None);
+        assert!(!cpu.is_error);
+
+        // 2. Non-NVIDIA AMD
+        form.set_hardware_status(non_nvidia_probe(
+            "AMD Radeon RX 7800 XT",
+            GpuVendor::Amd,
+            16,
+        ));
+        let amd = form.cuda_pack_row_view();
+        assert_eq!(
+            amd.gpu_summary_line,
+            "Detected GPU: AMD Radeon RX 7800 XT (16.0 GB VRAM)"
+        );
+        assert!(amd.providers_status_line.contains("Auto (DirectML + CPU)"));
+        assert!(amd.providers_status_line.contains("DirectML Ready"));
+        assert!(amd.license_or_hint_line.contains("DirectML"));
+        assert!(
+            !amd.show_install && !amd.show_cancel && !amd.show_import_offline && !amd.show_delete
+        );
+
+        // 3. Non-NVIDIA Intel
+        form.set_hardware_status(non_nvidia_probe("Intel Arc A770", GpuVendor::Intel, 16));
+        let intel = form.cuda_pack_row_view();
+        assert_eq!(
+            intel.gpu_summary_line,
+            "Detected GPU: Intel Arc A770 (16.0 GB VRAM)"
+        );
+        assert!(
+            !intel.show_install
+                && !intel.show_cancel
+                && !intel.show_import_offline
+                && !intel.show_delete
+        );
+
+        // 4. NVIDIA driver missing
+        form.set_hardware_status(nvidia_probe(false, CudaRuntimeState::NotInstalled));
+        let no_drv = form.cuda_pack_row_view();
+        assert!(no_drv.pack_status_line.contains("nvcuda.dll not found"));
+        assert!(
+            no_drv
+                .pack_status_line
+                .contains(CUDA_RUNTIME_MIN_NVIDIA_DRIVER)
+        );
+        assert!(no_drv.show_install && !no_drv.install_enabled);
+        assert!(no_drv.show_import_offline && !no_drv.import_offline_enabled);
+        assert!(!no_drv.show_cancel && !no_drv.show_delete);
+    }
+
+    #[test]
+    fn cuda_pack_row_view_covers_nvidia_pack_lifecycle_states() {
+        use audex_core::hardware::{CUDA_RUNTIME_PACK_VERSION, CUDA_RUNTIME_TOTAL_ARCHIVE_BYTES};
+
+        let mut form = SettingsFormState::from_config(&AppConfig::default(), default_docs());
+
+        // 1. NVIDIA NotInstalled
+        form.set_hardware_status(nvidia_probe(true, CudaRuntimeState::NotInstalled));
+        let not_inst = form.cuda_pack_row_view();
+        assert!(
+            not_inst
+                .pack_status_line
+                .contains("~1.54 GB download / 1.98 GB disk")
+        );
+        assert_eq!(not_inst.license_or_hint_line, CUDA_RUNTIME_LICENSE_NOTICE);
+        assert!(
+            not_inst.show_install
+                && not_inst.install_enabled
+                && not_inst.install_label == "Install"
+        );
+        assert!(not_inst.show_import_offline && not_inst.import_offline_enabled);
+        assert!(!not_inst.show_cancel && !not_inst.show_delete);
+
+        // 2. NVIDIA Installing
+        form.set_hardware_status(nvidia_probe(
+            true,
+            CudaRuntimeState::Installing {
+                stage: "Downloading archive 3/5 (libcublas 12.8.4.1)".to_owned(),
+                archive_index: 3,
+                archive_count: 5,
+                bytes_downloaded: 775_946_240,
+                total_bytes: Some(CUDA_RUNTIME_TOTAL_ARCHIVE_BYTES),
+            },
+        ));
+        let installing = form.cuda_pack_row_view();
+        assert!(
+            installing
+                .providers_status_line
+                .contains("CUDA Installing (48%)")
+        );
+        assert!(
+            installing
+                .pack_status_line
+                .contains("Downloading archive 3/5")
+        );
+        assert!(installing.pack_status_line.contains("48%"));
+        assert!(
+            !installing.show_install && !installing.show_import_offline && !installing.show_delete
+        );
+        assert!(installing.show_cancel && installing.cancel_enabled);
+        assert_eq!(installing.progress_percent, Some(48));
+
+        // 3. NVIDIA Ready
+        form.set_hardware_status(nvidia_probe(
+            true,
+            CudaRuntimeState::Ready {
+                version: CUDA_RUNTIME_PACK_VERSION.to_owned(),
+                installed_bytes: CUDA_RUNTIME_TOTAL_EXTRACTED_BYTES,
+            },
+        ));
+        let ready = form.cuda_pack_row_view();
+        assert!(ready.providers_status_line.contains("Auto (CUDA + CPU)"));
+        assert!(ready.providers_status_line.contains("CUDA Ready"));
+        assert!(
+            ready
+                .pack_status_line
+                .contains("ORT 1.24.4 + CUDA 12.8 / cuDNN 9")
+        );
+        assert!(ready.license_or_hint_line.contains("Zero PATH changes"));
+        assert!(!ready.show_install && !ready.show_cancel && !ready.show_import_offline);
+        assert!(ready.show_delete && ready.delete_enabled);
+        assert_eq!(ready.progress_percent, None);
+
+        // 4. NVIDIA Error
+        form.set_hardware_status(nvidia_probe(
+            true,
+            CudaRuntimeState::Error("SHA-256 mismatch on cublas64_12.dll".to_owned()),
+        ));
+        let errored = form.cuda_pack_row_view();
+        assert!(errored.is_error);
+        assert!(
+            errored
+                .pack_status_line
+                .contains("SHA-256 mismatch on cublas64_12.dll")
+        );
+        assert_eq!(errored.license_or_hint_line, CUDA_RUNTIME_LICENSE_NOTICE);
+        assert!(
+            errored.show_install && errored.install_enabled && errored.install_label == "Retry"
+        );
+        assert!(errored.show_import_offline && errored.import_offline_enabled);
+        assert!(!errored.show_cancel && !errored.show_delete);
+    }
+
+    #[test]
+    fn execution_provider_selection_gating_blocks_unready_cuda_and_never_persists_it() {
+        use audex_core::hardware::{CUDA_RUNTIME_PACK_VERSION, GpuVendor};
+
+        let copied_cuda_cfg = AppConfig {
+            execution_provider: ExecutionProvider::Cuda,
+            ..AppConfig::default()
+        };
+        let mut form = SettingsFormState::from_config(&copied_cuda_cfg, default_docs());
+        form.set_hardware_status(non_nvidia_probe(
+            "AMD Radeon RX 7800 XT",
+            GpuVendor::Amd,
+            16,
+        ));
+
+        // Copied config.toml with CUDA displays Auto on non-NVIDIA without mutating stored field
+        // and to_app_config() never persists Cuda.
+        assert_eq!(
+            form.display_selected_execution_provider(),
+            ExecutionProvider::Auto
+        );
+        assert_eq!(
+            form.to_app_config().expect("valid").execution_provider,
+            ExecutionProvider::Auto
+        );
+
+        // Selecting Auto, DirectMl, CPU always succeeds; selecting Cuda fails with hint.
+        assert!(
+            form.try_select_execution_provider(ExecutionProvider::DirectMl)
+                .is_ok()
+        );
+        assert_eq!(form.execution_provider, ExecutionProvider::DirectMl);
+        let err = form
+            .try_select_execution_provider(ExecutionProvider::Cuda)
+            .expect_err("CUDA must be blocked on non-NVIDIA");
+        assert!(err.contains("NVIDIA GPU"));
+        assert_eq!(form.execution_provider, ExecutionProvider::DirectMl);
+        assert!(
+            form.try_select_execution_provider(ExecutionProvider::Cpu)
+                .is_ok()
+        );
+
+        // NVIDIA driver missing blocks CUDA with driver hint.
+        form.set_hardware_status(nvidia_probe(false, CudaRuntimeState::NotInstalled));
+        let drv_err = form
+            .try_select_execution_provider(ExecutionProvider::Cuda)
+            .expect_err("CUDA must be blocked when driver is missing");
+        assert!(drv_err.contains("nvcuda.dll"));
+        assert_eq!(form.execution_provider, ExecutionProvider::Cpu);
+
+        // NVIDIA pack not installed blocks CUDA with pack hint.
+        form.set_hardware_status(nvidia_probe(true, CudaRuntimeState::NotInstalled));
+        let pack_err = form
+            .try_select_execution_provider(ExecutionProvider::Cuda)
+            .expect_err("CUDA must be blocked when pack is not installed");
+        assert!(pack_err.contains("Install the CUDA Runtime Pack"));
+        assert_eq!(form.execution_provider, ExecutionProvider::Cpu);
+
+        // NVIDIA pack Ready allows CUDA and persists ExecutionProvider::Cuda.
+        form.set_hardware_status(nvidia_probe(
+            true,
+            CudaRuntimeState::Ready {
+                version: CUDA_RUNTIME_PACK_VERSION.to_owned(),
+                installed_bytes: CUDA_RUNTIME_TOTAL_EXTRACTED_BYTES,
+            },
+        ));
+        assert!(
+            form.try_select_execution_provider(ExecutionProvider::Cuda)
+                .is_ok()
+        );
+        assert_eq!(
+            form.display_selected_execution_provider(),
+            ExecutionProvider::Cuda
+        );
+        assert_eq!(
+            form.to_app_config().expect("valid").execution_provider,
+            ExecutionProvider::Cuda
+        );
+    }
+
+    #[test]
+    fn win32_ep_combo_reverts_blocked_cuda_and_cuda_buttons_emit_exact_events() {
+        use audex_core::hardware::{CUDA_RUNTIME_PACK_VERSION, GpuVendor};
+        use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+        use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongPtrW};
+
+        let is_shown = |ctrl: HWND| -> bool {
+            // SAFETY: `ctrl` is a valid child window handle owned by the hidden Settings window.
+            (unsafe { GetWindowLongPtrW(ctrl, GWL_STYLE) }.cast_unsigned()
+                & (WS_VISIBLE.0 as usize))
+                != 0
+        };
+
+        let (event_tx, event_rx) = crossbeam_channel::bounded::<UiEvent>(16);
+        let mut window =
+            Win32SettingsWindow::create(&AppConfig::default(), default_docs(), event_tx)
+                .expect("create hidden Win32SettingsWindow");
+        let controls = Rc::clone(&window.context.borrow().controls);
+        switch_tab_via_notify(window.hwnd(), controls.tab, SettingsTab::Models);
+
+        // 1. Non-NVIDIA GPU: selecting CUDA (index 2) immediately reverts combobox to DirectML (index 1).
+        window.update_hardware_status(non_nvidia_probe(
+            "AMD Radeon RX 7800 XT",
+            GpuVendor::Amd,
+            16,
+        ));
+        assert!(!is_shown(controls.cuda_install_btn));
+        assert!(!is_shown(controls.cuda_import_offline_btn));
+        assert!(!is_shown(controls.cuda_cancel_btn));
+        assert!(!is_shown(controls.cuda_delete_btn));
+        // SAFETY: Valid Win32 combobox handle owned by `window`.
+        unsafe {
+            SendMessageW(controls.ep_combo, CB_SETCURSEL, Some(WPARAM(1)), None);
+            let sel_change = WPARAM(
+                (usize::try_from(IDC_EP_COMBO).unwrap_or(0)) | ((CBN_SELCHANGE as usize) << 16),
+            );
+            SendMessageW(window.hwnd(), WM_COMMAND, Some(sel_change), None);
+            assert_eq!(
+                SendMessageW(controls.ep_combo, CB_GETCURSEL, None, None).0,
+                1
+            );
+
+            // Attempt to pick CUDA (index 2) -> must revert immediately to index 1 (DirectML).
+            SendMessageW(controls.ep_combo, CB_SETCURSEL, Some(WPARAM(2)), None);
+            SendMessageW(window.hwnd(), WM_COMMAND, Some(sel_change), None);
+            assert_eq!(
+                SendMessageW(controls.ep_combo, CB_GETCURSEL, None, None).0,
+                1,
+                "blocked CUDA selection on non-NVIDIA must revert CB_SETCURSEL to previous valid EP"
+            );
+        }
+        assert!(get_window_text(controls.cuda_hint).contains("NVIDIA GPU"));
+
+        // Clicking hidden/disabled CUDA buttons emits nothing on non-NVIDIA.
+        send_button_click(window.hwnd(), IDC_CUDA_INSTALL);
+        send_button_click(window.hwnd(), IDC_CUDA_CANCEL);
+        send_button_click(window.hwnd(), IDC_CUDA_DELETE);
+        assert!(event_rx.try_recv().is_err());
+
+        // 2. NVIDIA NotInstalled: Install & Import Offline visible/enabled; Install emits InstallCudaRuntime.
+        window.update_hardware_status(nvidia_probe(true, CudaRuntimeState::NotInstalled));
+        assert!(is_shown(controls.cuda_install_btn));
+        assert!(is_shown(controls.cuda_import_offline_btn));
+        assert!(!is_shown(controls.cuda_cancel_btn));
+        assert!(!is_shown(controls.cuda_delete_btn));
+        // SAFETY: Valid Win32 button handles owned by `window`.
+        unsafe {
+            assert!(IsWindowEnabled(controls.cuda_install_btn).as_bool());
+            assert!(IsWindowEnabled(controls.cuda_import_offline_btn).as_bool());
+        }
+        send_button_click(window.hwnd(), IDC_CUDA_INSTALL);
+        assert_eq!(event_rx.try_recv().ok(), Some(UiEvent::InstallCudaRuntime));
+
+        // 3. NVIDIA Installing: Cancel & progress bar visible; Cancel emits CancelCudaRuntimeInstall.
+        window.update_hardware_status(nvidia_probe(
+            true,
+            CudaRuntimeState::Installing {
+                stage: "Downloading archive 2/5".to_owned(),
+                archive_index: 2,
+                archive_count: 5,
+                bytes_downloaded: 500,
+                total_bytes: Some(1000),
+            },
+        ));
+        assert!(is_shown(controls.cuda_cancel_btn));
+        assert!(is_shown(controls.cuda_progress));
+        assert!(!is_shown(controls.cuda_install_btn));
+        assert!(!is_shown(controls.cuda_delete_btn));
+        // SAFETY: Valid Win32 button handle owned by `window`.
+        unsafe {
+            assert!(IsWindowEnabled(controls.cuda_cancel_btn).as_bool());
+        }
+        send_button_click(window.hwnd(), IDC_CUDA_CANCEL);
+        assert_eq!(
+            event_rx.try_recv().ok(),
+            Some(UiEvent::CancelCudaRuntimeInstall)
+        );
+
+        // 4. NVIDIA Ready: Delete visible/enabled, CUDA selectable in combobox, Delete emits DeleteCudaRuntime.
+        window.update_hardware_status(nvidia_probe(
+            true,
+            CudaRuntimeState::Ready {
+                version: CUDA_RUNTIME_PACK_VERSION.to_owned(),
+                installed_bytes: CUDA_RUNTIME_TOTAL_EXTRACTED_BYTES,
+            },
+        ));
+        assert!(is_shown(controls.cuda_delete_btn));
+        assert!(!is_shown(controls.cuda_install_btn));
+        assert!(!is_shown(controls.cuda_cancel_btn));
+        // SAFETY: Valid Win32 button and combobox handles owned by `window`.
+        unsafe {
+            assert!(IsWindowEnabled(controls.cuda_delete_btn).as_bool());
+
+            let sel_change = WPARAM(
+                (usize::try_from(IDC_EP_COMBO).unwrap_or(0)) | ((CBN_SELCHANGE as usize) << 16),
+            );
+            SendMessageW(controls.ep_combo, CB_SETCURSEL, Some(WPARAM(2)), None);
+            SendMessageW(window.hwnd(), WM_COMMAND, Some(sel_change), None);
+            assert_eq!(
+                SendMessageW(controls.ep_combo, CB_GETCURSEL, None, None).0,
+                2,
+                "CUDA must stay selected when runtime pack is Ready"
+            );
+        }
+        send_button_click(window.hwnd(), IDC_CUDA_DELETE);
+        assert_eq!(event_rx.try_recv().ok(), Some(UiEvent::DeleteCudaRuntime));
     }
 }

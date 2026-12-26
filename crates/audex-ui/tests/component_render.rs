@@ -4,15 +4,22 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 
+use audex_core::catalog::SILERO_VAD_PROFILE_ID;
 use audex_core::config::AppConfig;
+use audex_core::hardware::{
+    CUDA_RUNTIME_PACK_VERSION, CUDA_RUNTIME_TOTAL_ARCHIVE_BYTES,
+    CUDA_RUNTIME_TOTAL_EXTRACTED_BYTES, CudaRuntimeState, GpuAdapterInfo, GpuVendor,
+    HardwareProbeResult,
+};
 use audex_core::ports::{OverlayPresenter, SpeakerLabel, SubtitleLine, SubtitleSnapshot};
 use audex_ui::{
-    ALL_TRAY_STATES, OVERLAY_BASE_MAX_HEIGHT_DIP, OVERLAY_BASE_WIDTH_DIP, OwnedIcon, PNG_MAGIC,
-    SETTINGS_LOGICAL_CLIENT_HEIGHT, SETTINGS_LOGICAL_CLIENT_WIDTH, UiError, UiEvent,
-    WarpOverlayPresenter, Win32SettingsWindow, compute_settings_outer_size,
-    compute_settings_outer_size_for_work_area, create_tray_hicon, decode_png_rgba,
-    render_subtitle_snapshot_fitted_png, render_subtitle_snapshot_png, render_subtitle_surface_png,
-    render_tray_icon_rgba, render_tray_states_strip_png, scale_logical_px,
+    ALL_TRAY_STATES, ModelInstallStatus, OVERLAY_BASE_MAX_HEIGHT_DIP, OVERLAY_BASE_WIDTH_DIP,
+    OwnedIcon, PNG_MAGIC, SETTINGS_LOGICAL_CLIENT_HEIGHT, SETTINGS_LOGICAL_CLIENT_WIDTH,
+    SettingsFormState, UiError, UiEvent, WarpOverlayPresenter, Win32SettingsWindow,
+    compute_settings_outer_size, compute_settings_outer_size_for_work_area, create_tray_hicon,
+    decode_png_rgba, render_settings_models_gpu_panel_png, render_subtitle_snapshot_fitted_png,
+    render_subtitle_snapshot_png, render_subtitle_surface_png, render_tray_icon_rgba,
+    render_tray_states_strip_png, scale_logical_px,
 };
 use crossbeam_channel::bounded;
 use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
@@ -38,6 +45,9 @@ const OVERLAY_18PT_HEIGHT: u32 = 210;
 
 const OVERLAY_24PT_HIDPI_WIDTH: u32 = 1120;
 const OVERLAY_24PT_HIDPI_HEIGHT: u32 = 520;
+
+const SETTINGS_MODELS_PANEL_WIDTH: u32 = 760;
+const SETTINGS_MODELS_PANEL_HEIGHT: u32 = 580;
 
 fn baseline_path(file_name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -724,4 +734,157 @@ fn settings_window_hidpi_client_sizing_and_clipping_flags() {
             }
         }
     }
+}
+
+fn sample_settings_form_for_gpu_baseline(
+    hardware: HardwareProbeResult,
+    active_profile: &str,
+    installed_profiles: &[&str],
+) -> SettingsFormState {
+    let mut cfg = AppConfig::default();
+    cfg.set_active_model_profile(active_profile.to_owned())
+        .expect("valid active model profile");
+    let mut form = SettingsFormState::from_config(
+        &cfg,
+        PathBuf::from(r"C:\Users\Alex\Documents\Audex Transcripts"),
+    );
+    form.set_hardware_status(hardware);
+    form.model_statuses.insert(
+        SILERO_VAD_PROFILE_ID.to_owned(),
+        ModelInstallStatus::Installed,
+    );
+    for profile_id in installed_profiles {
+        form.model_statuses
+            .insert((*profile_id).to_owned(), ModelInstallStatus::Installed);
+    }
+    form
+}
+
+fn sample_rtx_4080_adapter() -> GpuAdapterInfo {
+    GpuAdapterInfo {
+        name: "NVIDIA GeForce RTX 4080 Laptop GPU".to_owned(),
+        vendor: GpuVendor::Nvidia,
+        dedicated_vram_bytes: 12 * 1024 * 1024 * 1024,
+    }
+}
+
+#[test]
+fn settings_models_nvidia_cuda_ready_matches_baseline() {
+    let hardware = HardwareProbeResult::from_probe(
+        vec![sample_rtx_4080_adapter()],
+        true,
+        true,
+        CudaRuntimeState::Ready {
+            version: CUDA_RUNTIME_PACK_VERSION.to_owned(),
+            installed_bytes: CUDA_RUNTIME_TOTAL_EXTRACTED_BYTES,
+        },
+    );
+    let form = sample_settings_form_for_gpu_baseline(
+        hardware,
+        "whisper-large-v3-fp32-gpu",
+        &[
+            "whisper-large-v3-fp32-gpu",
+            "streaming-bilingual-zh-en",
+            "remote-diarization-pack",
+        ],
+    );
+    let png = render_settings_models_gpu_panel_png(
+        &form,
+        SETTINGS_MODELS_PANEL_WIDTH,
+        SETTINGS_MODELS_PANEL_HEIGHT,
+    )
+    .expect("render NVIDIA CUDA Ready panel");
+    assert_png_matches_baseline(
+        &png,
+        "settings_models_nvidia_cuda_ready.png",
+        Some((SETTINGS_MODELS_PANEL_WIDTH, SETTINGS_MODELS_PANEL_HEIGHT)),
+    );
+}
+
+#[test]
+fn settings_models_nvidia_cuda_not_installed_matches_baseline() {
+    let hardware = HardwareProbeResult::from_probe(
+        vec![sample_rtx_4080_adapter()],
+        true,
+        true,
+        CudaRuntimeState::NotInstalled,
+    );
+    let form = sample_settings_form_for_gpu_baseline(
+        hardware,
+        "streaming-bilingual-zh-en",
+        &["streaming-bilingual-zh-en", "whisper-base-fp32-gpu"],
+    );
+    let png = render_settings_models_gpu_panel_png(
+        &form,
+        SETTINGS_MODELS_PANEL_WIDTH,
+        SETTINGS_MODELS_PANEL_HEIGHT,
+    )
+    .expect("render NVIDIA CUDA Not Installed panel");
+    assert_png_matches_baseline(
+        &png,
+        "settings_models_nvidia_cuda_not_installed.png",
+        Some((SETTINGS_MODELS_PANEL_WIDTH, SETTINGS_MODELS_PANEL_HEIGHT)),
+    );
+}
+
+#[test]
+fn settings_models_nvidia_cuda_installing_matches_baseline() {
+    let hardware = HardwareProbeResult::from_probe(
+        vec![sample_rtx_4080_adapter()],
+        true,
+        true,
+        CudaRuntimeState::Installing {
+            stage: "Downloading archive 3/5 (libcublas 12.8.4.1)".to_owned(),
+            archive_index: 3,
+            archive_count: 5,
+            bytes_downloaded: 775_946_240,
+            total_bytes: Some(CUDA_RUNTIME_TOTAL_ARCHIVE_BYTES),
+        },
+    );
+    let form = sample_settings_form_for_gpu_baseline(
+        hardware,
+        "streaming-bilingual-zh-en",
+        &["streaming-bilingual-zh-en", "whisper-large-v3-fp32-gpu"],
+    );
+    let png = render_settings_models_gpu_panel_png(
+        &form,
+        SETTINGS_MODELS_PANEL_WIDTH,
+        SETTINGS_MODELS_PANEL_HEIGHT,
+    )
+    .expect("render NVIDIA CUDA Installing panel");
+    assert_png_matches_baseline(
+        &png,
+        "settings_models_nvidia_cuda_installing.png",
+        Some((SETTINGS_MODELS_PANEL_WIDTH, SETTINGS_MODELS_PANEL_HEIGHT)),
+    );
+}
+
+#[test]
+fn settings_models_non_nvidia_matches_baseline() {
+    let hardware = HardwareProbeResult::from_probe(
+        vec![GpuAdapterInfo {
+            name: "AMD Radeon RX 7800 XT".to_owned(),
+            vendor: GpuVendor::Amd,
+            dedicated_vram_bytes: 16 * 1024 * 1024 * 1024,
+        }],
+        false,
+        true,
+        CudaRuntimeState::NotInstalled,
+    );
+    let form = sample_settings_form_for_gpu_baseline(
+        hardware,
+        "streaming-bilingual-zh-en",
+        &["streaming-bilingual-zh-en", "whisper-base-fp32-gpu"],
+    );
+    let png = render_settings_models_gpu_panel_png(
+        &form,
+        SETTINGS_MODELS_PANEL_WIDTH,
+        SETTINGS_MODELS_PANEL_HEIGHT,
+    )
+    .expect("render Non-NVIDIA GPU panel");
+    assert_png_matches_baseline(
+        &png,
+        "settings_models_non_nvidia.png",
+        Some((SETTINGS_MODELS_PANEL_WIDTH, SETTINGS_MODELS_PANEL_HEIGHT)),
+    );
 }

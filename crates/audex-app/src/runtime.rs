@@ -713,7 +713,11 @@ where
             UiEvent::SystemSuspended => self.capture.notify_power_event(true),
             UiEvent::SystemResumed => self.capture.notify_power_event(false),
             UiEvent::SetActiveModel(profile_id) => self.handle_set_active_model(profile_id),
-            UiEvent::ExitRequested => {}
+            UiEvent::InstallCudaRuntime
+            | UiEvent::CancelCudaRuntimeInstall
+            | UiEvent::ImportCudaRuntimeOffline(_)
+            | UiEvent::DeleteCudaRuntime
+            | UiEvent::ExitRequested => {}
         }
     }
 
