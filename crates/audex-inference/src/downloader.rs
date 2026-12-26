@@ -415,9 +415,38 @@ impl ModelDownloader {
         })
     }
 
+    /// Returns `true` only for test instances constructed to permit loopback HTTP mock servers.
+    pub(crate) const fn allows_insecure_http_for_tests(&self) -> bool {
+        self.allow_insecure_http_for_tests
+    }
+
     /// Returns the configured connection timeout.
     pub fn connect_timeout(&self) -> Duration {
         self.connect_timeout
+    }
+
+    /// Streams a single URL into `dest_part` using the shared TLS/proxy stack, enforcing
+    /// `max_bytes`, checking `cancel` on every chunk, and verifying `expected_sha256`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn download_file_to_part(
+        &self,
+        url: &str,
+        dest_part: &Path,
+        file_label: &str,
+        expected_sha256: &str,
+        max_bytes: u64,
+        cancel: &AtomicBool,
+        on_chunk: &mut dyn FnMut(u64, Option<u64>),
+    ) -> Result<(String, u64), DownloadError> {
+        self.download_file_with_label(
+            url,
+            dest_part,
+            file_label,
+            expected_sha256,
+            max_bytes,
+            cancel,
+            on_chunk,
+        )
     }
 
     /// Exposes the underlying configured `ureq` agent for explicit user-triggered fetches.
@@ -828,7 +857,7 @@ fn max_bytes_for_spec(spec: &ModelFileSpec) -> u64 {
     }
 }
 
-fn validate_expected_sha256(
+pub(crate) fn validate_expected_sha256(
     file_label: &str,
     expected_sha256: &str,
 ) -> Result<String, DownloadError> {
@@ -847,7 +876,7 @@ fn validate_expected_sha256(
     Ok(normalized)
 }
 
-fn starts_with_https(url: &str) -> bool {
+pub(crate) fn starts_with_https(url: &str) -> bool {
     url.get(..8)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
 }
@@ -948,11 +977,11 @@ fn normalize_url_path(path: &str) -> String {
     out
 }
 
-fn is_regular_non_symlink_file(path: &Path) -> bool {
+pub(crate) fn is_regular_non_symlink_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
 }
 
-fn is_regular_non_symlink_dir(path: &Path) -> bool {
+pub(crate) fn is_regular_non_symlink_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
 }
 
@@ -994,7 +1023,7 @@ fn validate_profile_and_cache(
     Ok(())
 }
 
-fn validate_relative_filename(name: &str) -> Result<(), DownloadError> {
+pub(crate) fn validate_relative_filename(name: &str) -> Result<(), DownloadError> {
     if name.is_empty()
         || name == "."
         || name == ".."
@@ -1150,7 +1179,7 @@ fn unique_part_path_for(final_path: &Path) -> PathBuf {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stream_reader_to_part<E>(
+pub(crate) fn stream_reader_to_part<E>(
     reader: &mut dyn Read,
     dest_part: &Path,
     file_label: &str,
@@ -1304,7 +1333,7 @@ fn cleanup_part_files(staged: &[(PathBuf, PathBuf)]) {
     }
 }
 
-fn encode_hex_lower(bytes: &[u8]) -> String {
+pub(crate) fn encode_hex_lower(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         let _ = write!(&mut out, "{byte:02x}");
