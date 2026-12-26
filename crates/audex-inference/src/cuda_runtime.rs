@@ -38,6 +38,10 @@ const BACKUP_DIR_PREFIX: &str = ".backup-cuda-";
 const NVCUDA_DLL_NAME: &str = "nvcuda.dll";
 const DIRECTML_DLL_NAME: &str = "DirectML.dll";
 const STREAM_VERIFY_BUFFER_BYTES: usize = 64 * 1024;
+const DXGI_ADAPTER_FLAG_REMOTE_BIT: u32 = 1;
+const DXGI_ADAPTER_FLAG_SOFTWARE_BIT: u32 = 2;
+const MICROSOFT_VENDOR_ID: u32 = 0x1414;
+const BASIC_RENDER_DRIVER_DEVICE_ID: u32 = 0x008C;
 
 static STAGING_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -192,16 +196,35 @@ pub fn open_runtime_archive<R: Read + Seek>(reader: R) -> Result<ZipArchive<R>, 
     Ok(ZipArchive::new(reader)?)
 }
 
+/// Returns `true` when a DXGI adapter represents a software/WARP, remote, or Microsoft Basic
+/// Render Driver adapter that must be excluded from hardware GPU detection.
+///
+/// Headless Windows VMs, Hyper-V, RDP sessions, and CI runners (such as `windows-2025`) can
+/// expose `"Microsoft Basic Render Driver"` (`VendorId == 0x1414`, `DeviceId == 0x008C`) with
+/// `DXGI_ADAPTER_FLAG_SOFTWARE` unset, so all four indicators are checked.
+pub(crate) fn is_software_or_remote_dxgi_adapter(
+    flags: u32,
+    vendor_id: u32,
+    device_id: u32,
+    name: &str,
+) -> bool {
+    (flags & DXGI_ADAPTER_FLAG_SOFTWARE_BIT) != 0
+        || (flags & DXGI_ADAPTER_FLAG_REMOTE_BIT) != 0
+        || (vendor_id == MICROSOFT_VENDOR_ID && device_id == BASIC_RENDER_DRIVER_DEVICE_ID)
+        || name
+            .to_ascii_lowercase()
+            .contains("microsoft basic render driver")
+}
+
 /// Enumerates local hardware Windows GPU adapters via native Win32 DXGI (`CreateDXGIFactory1` /
-/// `EnumAdapters1`), excluding software / WARP adapters such as Microsoft Basic Render Driver.
+/// `EnumAdapters1`), excluding software / WARP / remote adapters such as Microsoft Basic Render
+/// Driver.
 ///
 /// Never panics; returns an empty `Vec` on non-Windows platforms or headless environments without
 /// DXGI hardware adapters.
 #[cfg(windows)]
 pub fn enumerate_dxgi_adapters() -> Vec<GpuAdapterInfo> {
-    use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND, IDXGIFactory1,
-    };
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, IDXGIFactory1};
 
     // SAFETY: `CreateDXGIFactory1::<IDXGIFactory1>()` takes no raw pointer arguments and returns
     // an owned COM interface pointer managed by the `windows` crate's reference-counted wrapper.
@@ -213,7 +236,6 @@ pub fn enumerate_dxgi_adapters() -> Vec<GpuAdapterInfo> {
         }
     };
 
-    let software_flag = DXGI_ADAPTER_FLAG_SOFTWARE.0.cast_unsigned();
     let mut adapters = Vec::new();
     let mut index = 0_u32;
 
@@ -238,15 +260,20 @@ pub fn enumerate_dxgi_adapters() -> Vec<GpuAdapterInfo> {
         // initializes and returns a plain `DXGI_ADAPTER_DESC1` value by value.
         match unsafe { adapter.GetDesc1() } {
             Ok(desc) => {
-                if (desc.Flags & software_flag) == 0 {
-                    let nul_pos = desc
-                        .Description
-                        .iter()
-                        .position(|&ch| ch == 0)
-                        .unwrap_or(desc.Description.len());
-                    let name = String::from_utf16_lossy(&desc.Description[..nul_pos])
-                        .trim()
-                        .to_owned();
+                let nul_pos = desc
+                    .Description
+                    .iter()
+                    .position(|&ch| ch == 0)
+                    .unwrap_or(desc.Description.len());
+                let name = String::from_utf16_lossy(&desc.Description[..nul_pos])
+                    .trim()
+                    .to_owned();
+                if !is_software_or_remote_dxgi_adapter(
+                    desc.Flags,
+                    desc.VendorId,
+                    desc.DeviceId,
+                    &name,
+                ) {
                     let vendor = GpuVendor::from_pci_vendor_id(desc.VendorId);
                     let dedicated_vram_bytes =
                         u64::try_from(desc.DedicatedVideoMemory).unwrap_or(u64::MAX);
@@ -2497,6 +2524,92 @@ mod tests {
                 version: "synthetic-cuda-pack-1.0".to_owned(),
                 installed_bytes: fixture.spec().total_extracted_bytes(),
             }
+        );
+    }
+
+    #[test]
+    fn software_or_remote_dxgi_adapter_filters_all_four_conditions() {
+        // 1. DXGI_ADAPTER_FLAG_SOFTWARE bit set.
+        assert!(is_software_or_remote_dxgi_adapter(
+            DXGI_ADAPTER_FLAG_SOFTWARE_BIT,
+            0x10DE,
+            0x2704,
+            "NVIDIA GeForce RTX 4080"
+        ));
+
+        // 2. DXGI_ADAPTER_FLAG_REMOTE bit set.
+        assert!(is_software_or_remote_dxgi_adapter(
+            DXGI_ADAPTER_FLAG_REMOTE_BIT,
+            0x10DE,
+            0x2704,
+            "Remote Display Adapter"
+        ));
+
+        // 3. Microsoft Basic Render Driver PCI IDs (0x1414 / 0x008C) even with flags == 0.
+        assert!(is_software_or_remote_dxgi_adapter(
+            0,
+            MICROSOFT_VENDOR_ID,
+            BASIC_RENDER_DRIVER_DEVICE_ID,
+            "Generic Virtual GPU"
+        ));
+
+        // 4. Adapter description containing "Microsoft Basic Render Driver" (case-insensitive)
+        //    even with flags == 0 and non-Microsoft PCI IDs.
+        assert!(is_software_or_remote_dxgi_adapter(
+            0,
+            0x0000,
+            0x0000,
+            "Microsoft Basic Render Driver"
+        ));
+        assert!(is_software_or_remote_dxgi_adapter(
+            0,
+            0x0000,
+            0x0000,
+            "  MICROSOFT BASIC RENDER DRIVER (WARP)  "
+        ));
+
+        // Genuine NVIDIA, AMD, and Intel hardware adapters are not filtered.
+        assert!(!is_software_or_remote_dxgi_adapter(
+            0,
+            0x10DE,
+            0x2684,
+            "NVIDIA GeForce RTX 4090"
+        ));
+        assert!(!is_software_or_remote_dxgi_adapter(
+            0,
+            0x1002,
+            0x744C,
+            "AMD Radeon RX 7900 XTX"
+        ));
+        assert!(!is_software_or_remote_dxgi_adapter(
+            0,
+            0x8086,
+            0x56A0,
+            "Intel(R) Arc(TM) A770 Graphics"
+        ));
+        // Microsoft vendor ID with a different device ID and non-Basic Render Driver name passes.
+        assert!(!is_software_or_remote_dxgi_adapter(
+            0,
+            MICROSOFT_VENDOR_ID,
+            0x008D,
+            "Microsoft Hyper-V GPU-P"
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dxgi_flag_constants_match_windows_sdk_values() {
+        use windows::Win32::Graphics::Dxgi::{
+            DXGI_ADAPTER_FLAG_REMOTE, DXGI_ADAPTER_FLAG_SOFTWARE,
+        };
+
+        assert_eq!(
+            DXGI_ADAPTER_FLAG_REMOTE.0.cast_unsigned(),
+            DXGI_ADAPTER_FLAG_REMOTE_BIT
+        );
+        assert_eq!(
+            DXGI_ADAPTER_FLAG_SOFTWARE.0.cast_unsigned(),
+            DXGI_ADAPTER_FLAG_SOFTWARE_BIT
         );
     }
 }

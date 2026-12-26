@@ -12,9 +12,9 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE, DWRITE_FONT_STYLE_ITALIC,
     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_NATURAL,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, IDWriteFactory, IDWriteTextFormat,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_WORD_WRAPPING, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP, IDWriteFactory,
+    IDWriteTextFormat,
 };
 use windows::core::w;
 
@@ -270,23 +270,6 @@ pub fn render_settings_models_gpu_panel_png(
     let _com = ComGuard::init_mta()?;
     let (wic_factory, wic_bitmap, rt) = create_software_render_target(width, height, 96.0)?;
     let dw = create_dwrite_factory()?;
-    // Pin explicit grayscale DirectWrite rendering params so glyph coverage is 100% deterministic
-    // across Windows display/ClearType configurations and parallel test processes.
-    // SAFETY: `dw` is a valid `IDWriteFactory` and `rt` is a valid software `ID2D1RenderTarget`.
-    let rendering_params = unsafe {
-        dw.CreateCustomRenderingParams(
-            1.8,
-            0.5,
-            0.0,
-            DWRITE_PIXEL_GEOMETRY_FLAT,
-            DWRITE_RENDERING_MODE_NATURAL,
-        )
-    }
-    .map_err(win_err("IDWriteFactory::CreateCustomRenderingParams"))?;
-    // SAFETY: `rendering_params` is a valid `IDWriteRenderingParams` applied to `rt`.
-    unsafe {
-        rt.SetTextRenderingParams(&rendering_params);
-    }
 
     let pal = PanelPalette::new(&rt)?;
     let fmt = PanelFormats::new(&dw)?;
