@@ -425,30 +425,6 @@ impl ModelDownloader {
         self.connect_timeout
     }
 
-    /// Streams a single URL into `dest_part` using the shared TLS/proxy stack, enforcing
-    /// `max_bytes`, checking `cancel` on every chunk, and verifying `expected_sha256`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn download_file_to_part(
-        &self,
-        url: &str,
-        dest_part: &Path,
-        file_label: &str,
-        expected_sha256: &str,
-        max_bytes: u64,
-        cancel: &AtomicBool,
-        on_chunk: &mut dyn FnMut(u64, Option<u64>),
-    ) -> Result<(String, u64), DownloadError> {
-        self.download_file_with_label(
-            url,
-            dest_part,
-            file_label,
-            expected_sha256,
-            max_bytes,
-            cancel,
-            on_chunk,
-        )
-    }
-
     /// Exposes the underlying configured `ureq` agent for explicit user-triggered fetches.
     pub fn agent(&self) -> &Agent {
         &self.agent
@@ -468,7 +444,7 @@ impl ModelDownloader {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("model.part");
-        self.download_file_with_label(
+        self.download_file_to_part(
             url,
             dest_part,
             file_label,
@@ -479,8 +455,10 @@ impl ModelDownloader {
         )
     }
 
+    /// Streams a single URL into `dest_part` using the shared TLS/proxy stack, enforcing
+    /// `max_bytes`, checking `cancel` on every chunk, and verifying `expected_sha256`.
     #[allow(clippy::too_many_arguments)]
-    fn download_file_with_label(
+    pub(crate) fn download_file_to_part(
         &self,
         url: &str,
         dest_part: &Path,
@@ -576,7 +554,7 @@ impl ModelDownloader {
                 });
             };
 
-            self.download_file_with_label(
+            self.download_file_to_part(
                 &url,
                 part_path,
                 file_spec.relative_path,
@@ -619,7 +597,7 @@ pub fn import_offline_profile(
                 }
             }
         })?;
-        if meta.file_type().is_symlink() {
+        if is_symlink_or_reparse_point(&meta) {
             return Err(DownloadError::UnsafePath { path: src_path });
         }
         if !meta.is_file() {
@@ -739,7 +717,7 @@ pub fn verify_installed_profile_dir(
             path: file_path.clone(),
             source,
         })?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
             return Err(DownloadError::UnsafePath { path: file_path });
         }
 
@@ -794,7 +772,7 @@ pub fn delete_installed_profile(cache_dir: &Path, profile_id: &str) -> Result<()
     let target = cache_dir.join(profile_id);
     match fs::symlink_metadata(&target) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
+            if is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
                 return Err(DownloadError::UnsafePath { path: target });
             }
             fs::remove_dir_all(&target).map_err(|source| DownloadError::Io {
@@ -977,12 +955,34 @@ fn normalize_url_path(path: &str) -> String {
     out
 }
 
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// Returns `true` when `meta` describes a symlink or (on Windows) an NTFS reparse point /
+/// junction (`FILE_ATTRIBUTE_REPARSE_POINT`, `0x0400`), preventing unprivileged `mklink /J`
+/// redirection bypasses.
+pub(crate) fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn is_regular_non_symlink_file(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.is_file() && !is_symlink_or_reparse_point(&meta))
 }
 
 pub(crate) fn is_regular_non_symlink_dir(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.is_dir() && !is_symlink_or_reparse_point(&meta))
 }
 
 fn hash_file_sha256(path: &Path) -> Result<String, DownloadError> {
@@ -1121,7 +1121,7 @@ fn ensure_cache_marker(cache_dir: &Path) -> Result<(), DownloadError> {
 
     let marker_path = cache_dir.join(CACHE_MARKER_FILE);
     match fs::symlink_metadata(&marker_path) {
-        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => Ok(()),
+        Ok(meta) if meta.is_file() && !is_symlink_or_reparse_point(&meta) => Ok(()),
         Ok(_) => Err(DownloadError::UnsafePath { path: marker_path }),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             match OpenOptions::new()
@@ -1159,7 +1159,7 @@ fn ensure_cache_marker(cache_dir: &Path) -> Result<(), DownloadError> {
 fn ensure_profile_dir(cache_dir: &Path, profile_id: &str) -> Result<PathBuf, DownloadError> {
     let profile_dir = cache_dir.join(profile_id);
     if let Ok(meta) = fs::symlink_metadata(&profile_dir)
-        && (meta.file_type().is_symlink() || !meta.is_dir())
+        && (is_symlink_or_reparse_point(&meta) || !meta.is_dir())
     {
         return Err(DownloadError::UnsafePath { path: profile_dir });
     }
@@ -1299,7 +1299,7 @@ fn commit_staged_profile(
 
     for (_, final_path) in staged {
         if let Ok(meta) = fs::symlink_metadata(final_path)
-            && meta.file_type().is_symlink()
+            && is_symlink_or_reparse_point(&meta)
         {
             cleanup_part_files(staged);
             return Err(DownloadError::UnsafePath {

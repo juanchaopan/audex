@@ -599,18 +599,29 @@ impl InstalledCudaRuntimeManifest {
     /// set of all 14 pinned DLLs with matching `size_bytes`, case-insensitive 64-char hex `sha256`,
     /// safe filenames, and consistent `installed_bytes`.
     pub fn validate_manifest(&self) -> Result<(), String> {
-        if self.version != CUDA_RUNTIME_PACK_VERSION {
+        self.validate_against(CUDA_RUNTIME_PACK_VERSION, CUDA_RUNTIME_DLLS)
+    }
+
+    /// Validates that this manifest matches `expected_version` and contains the exact set of
+    /// allowlisted DLLs in `expected_dlls` with matching `size_bytes`, case-insensitive 64-char
+    /// hex `sha256`, safe filenames, and consistent `installed_bytes`.
+    pub fn validate_against(
+        &self,
+        expected_version: &str,
+        expected_dlls: &[CudaRuntimeDllSpec],
+    ) -> Result<(), String> {
+        if self.version != expected_version {
             return Err(format!(
-                "CUDA runtime manifest version '{}' does not match required version '{CUDA_RUNTIME_PACK_VERSION}'.",
+                "CUDA runtime manifest version '{}' does not match required version '{expected_version}'.",
                 self.version
             ));
         }
 
-        if self.files.len() != CUDA_RUNTIME_DLLS.len() {
+        if self.files.len() != expected_dlls.len() {
             return Err(format!(
                 "CUDA runtime manifest lists {} DLLs; expected exactly {}.",
                 self.files.len(),
-                CUDA_RUNTIME_DLLS.len()
+                expected_dlls.len()
             ));
         }
 
@@ -633,7 +644,10 @@ impl InstalledCudaRuntimeManifest {
                 ));
             }
 
-            let Some(expected) = find_cuda_dll(&record.file_name) else {
+            let Some(expected) = expected_dlls
+                .iter()
+                .find(|dll| dll.file_name.eq_ignore_ascii_case(&record.file_name))
+            else {
                 return Err(format!(
                     "CUDA runtime manifest contains unexpected DLL '{}'.",
                     record.file_name
@@ -659,10 +673,12 @@ impl InstalledCudaRuntimeManifest {
             total_bytes = total_bytes.saturating_add(record.size_bytes);
         }
 
-        if self.installed_bytes != total_bytes || total_bytes != CUDA_RUNTIME_TOTAL_EXTRACTED_BYTES
-        {
+        let expected_total_bytes = expected_dlls
+            .iter()
+            .fold(0_u64, |acc, dll| acc.saturating_add(dll.size_bytes));
+        if self.installed_bytes != total_bytes || total_bytes != expected_total_bytes {
             return Err(format!(
-                "CUDA runtime manifest installed_bytes ({}) does not match pinned total ({CUDA_RUNTIME_TOTAL_EXTRACTED_BYTES}).",
+                "CUDA runtime manifest installed_bytes ({}) does not match expected total ({expected_total_bytes}).",
                 self.installed_bytes
             ));
         }
@@ -670,35 +686,76 @@ impl InstalledCudaRuntimeManifest {
         Ok(())
     }
 
-    /// Parses and validates an [`InstalledCudaRuntimeManifest`] from JSON.
+    /// Parses and validates an [`InstalledCudaRuntimeManifest`] from JSON against the pinned spec.
     pub fn from_json(input: &str) -> Result<Self, String> {
+        Self::from_json_with_spec(input, CUDA_RUNTIME_PACK_VERSION, CUDA_RUNTIME_DLLS)
+    }
+
+    /// Parses and validates an [`InstalledCudaRuntimeManifest`] from JSON against an explicit
+    /// pack version and DLL allowlist.
+    pub fn from_json_with_spec(
+        input: &str,
+        expected_version: &str,
+        expected_dlls: &[CudaRuntimeDllSpec],
+    ) -> Result<Self, String> {
         let manifest: Self = serde_json::from_str(input)
             .map_err(|err| format!("Invalid CUDA runtime manifest JSON: {err}"))?;
-        manifest.validate_manifest()?;
+        manifest.validate_against(expected_version, expected_dlls)?;
         Ok(manifest)
     }
 
-    /// Validates and serializes this manifest as pretty-printed JSON.
+    /// Validates against the pinned spec and serializes this manifest as pretty-printed JSON.
     pub fn to_json_pretty(&self) -> Result<String, String> {
-        self.validate_manifest()?;
+        self.to_json_pretty_with_spec(CUDA_RUNTIME_PACK_VERSION, CUDA_RUNTIME_DLLS)
+    }
+
+    /// Validates against an explicit pack version and DLL allowlist, then serializes as
+    /// pretty-printed JSON.
+    pub fn to_json_pretty_with_spec(
+        &self,
+        expected_version: &str,
+        expected_dlls: &[CudaRuntimeDllSpec],
+    ) -> Result<String, String> {
+        self.validate_against(expected_version, expected_dlls)?;
         serde_json::to_string_pretty(self)
             .map_err(|err| format!("Failed to serialize CUDA runtime manifest JSON: {err}"))
     }
 
-    /// Loads and validates an [`InstalledCudaRuntimeManifest`] from disk.
+    /// Loads and validates an [`InstalledCudaRuntimeManifest`] from disk against the pinned spec.
     pub fn load_from_file(path: &Path) -> Result<Self, String> {
+        Self::load_from_file_with_spec(path, CUDA_RUNTIME_PACK_VERSION, CUDA_RUNTIME_DLLS)
+    }
+
+    /// Loads and validates an [`InstalledCudaRuntimeManifest`] from disk against an explicit
+    /// pack version and DLL allowlist.
+    pub fn load_from_file_with_spec(
+        path: &Path,
+        expected_version: &str,
+        expected_dlls: &[CudaRuntimeDllSpec],
+    ) -> Result<Self, String> {
         let raw = fs::read_to_string(path).map_err(|err| {
             format!(
                 "Failed to read CUDA runtime manifest '{}': {err}",
                 path.display()
             )
         })?;
-        Self::from_json(&raw)
+        Self::from_json_with_spec(&raw, expected_version, expected_dlls)
     }
 
-    /// Validates and atomically persists this manifest to disk.
+    /// Validates against the pinned spec and atomically persists this manifest to disk.
     pub fn save_to_file(&self, path: &Path) -> Result<(), String> {
-        let serialized = self.to_json_pretty()?;
+        self.save_to_file_with_spec(path, CUDA_RUNTIME_PACK_VERSION, CUDA_RUNTIME_DLLS)
+    }
+
+    /// Validates against an explicit pack version and DLL allowlist, then atomically persists
+    /// this manifest to disk.
+    pub fn save_to_file_with_spec(
+        &self,
+        path: &Path,
+        expected_version: &str,
+        expected_dlls: &[CudaRuntimeDllSpec],
+    ) -> Result<(), String> {
+        let serialized = self.to_json_pretty_with_spec(expected_version, expected_dlls)?;
         write_file_atomic(path, serialized.as_bytes()).map_err(|(err_path, err)| {
             format!(
                 "Failed to write CUDA runtime manifest '{}': {err}",
@@ -713,12 +770,21 @@ impl InstalledCudaRuntimeManifest {
 /// Rejects empty paths, relative paths, UNC or device prefixes, parent traversal (`..`),
 /// `.` segments, filesystem roots, NUL/control bytes, and Windows reserved device names.
 pub fn validate_cuda_runtime_dir(path: &Path) -> Result<(), String> {
-    let invalid = |reason: &str| {
-        format!(
-            "Unsafe CUDA runtime directory path '{}': {reason}",
-            path.display()
-        )
-    };
+    validate_local_dir_path(path, false, "CUDA runtime directory")
+}
+
+/// Validates that `path` is a safe local absolute directory path for read-only offline CUDA
+/// runtime pack import.
+///
+/// Permits local drive roots (such as `E:\`) while still rejecting empty paths, relative paths,
+/// UNC or device prefixes, parent traversal (`..`), `.` segments, NUL/control bytes, and Windows
+/// reserved device names.
+pub fn validate_cuda_offline_source_dir(path: &Path) -> Result<(), String> {
+    validate_local_dir_path(path, true, "CUDA offline source directory")
+}
+
+fn validate_local_dir_path(path: &Path, allow_root: bool, label: &str) -> Result<(), String> {
+    let invalid = |reason: &str| format!("Unsafe {label} path '{}': {reason}", path.display());
 
     if path.as_os_str().is_empty() {
         return Err(invalid("path cannot be empty."));
@@ -753,7 +819,7 @@ pub fn validate_cuda_runtime_dir(path: &Path) -> Result<(), String> {
         }
     }
 
-    if path.parent().is_none() {
+    if !allow_root && path.parent().is_none() {
         return Err(invalid("path cannot be a filesystem root."));
     }
 
@@ -788,7 +854,7 @@ pub fn validate_cuda_runtime_dir(path: &Path) -> Result<(), String> {
         }
     }
 
-    if !has_normal {
+    if !allow_root && !has_normal {
         return Err(invalid("path cannot be a filesystem root."));
     }
 
@@ -801,6 +867,46 @@ pub fn validate_cuda_runtime_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Validates a ZIP archive entry path against zip-slip traversal attacks and returns its safe
+/// file basename (or `Ok(None)` for safe directory entries).
+///
+/// Rejects empty entries, leading path separators (`/` or `\`), `..` or `.` segments, empty
+/// interior segments, drive/stream colons (`:`), NUL (`\0`), and control characters.
+pub fn parse_safe_zip_entry_basename(
+    zip_entry_name: &str,
+    is_dir: bool,
+) -> Result<Option<&str>, &'static str> {
+    if zip_entry_name.is_empty()
+        || zip_entry_name.starts_with(['/', '\\'])
+        || zip_entry_name.contains("..")
+        || zip_entry_name.contains(':')
+        || zip_entry_name
+            .chars()
+            .any(|ch| ch == '\0' || ch.is_control())
+    {
+        return Err("ZIP entry path contains unsafe traversal, prefix, or control characters.");
+    }
+
+    let trimmed = zip_entry_name.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return Err("ZIP entry path cannot be empty.");
+    }
+
+    let mut basename = None;
+    for segment in trimmed.split(['/', '\\']) {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err("ZIP entry path contains an empty, '.', or '..' segment.");
+        }
+        basename = Some(segment);
+    }
+
+    if is_dir || zip_entry_name.ends_with(['/', '\\']) {
+        return Ok(None);
+    }
+
+    basename.ok_or("ZIP entry path has no filename.").map(Some)
+}
+
 /// Validates a ZIP archive entry path against zip-slip attacks and matches its basename against
 /// the 14 pinned allowlisted DLLs in [`CUDA_RUNTIME_DLLS`].
 ///
@@ -808,27 +914,7 @@ pub fn validate_cuda_runtime_dir(path: &Path) -> Result<(), String> {
 /// leading or trailing path separators (`/` or `\`), or `.`/`..` segments. Returns `None` for any
 /// non-allowlisted file (including `cudnn_adv64_9.dll`, SDK headers, and license files).
 pub fn extract_allowlisted_dll_name(zip_entry_name: &str) -> Option<&'static CudaRuntimeDllSpec> {
-    if zip_entry_name.is_empty()
-        || zip_entry_name.starts_with(['/', '\\'])
-        || zip_entry_name.ends_with(['/', '\\'])
-        || zip_entry_name.contains("..")
-        || zip_entry_name.contains(':')
-        || zip_entry_name
-            .chars()
-            .any(|ch| ch == '\0' || ch.is_control())
-    {
-        return None;
-    }
-
-    let mut basename = None;
-    for segment in zip_entry_name.split(['/', '\\']) {
-        if segment.is_empty() || segment == "." || segment == ".." {
-            return None;
-        }
-        basename = Some(segment);
-    }
-
-    let file_name = basename?;
+    let file_name = parse_safe_zip_entry_basename(zip_entry_name, false).ok()??;
     if validate_filename(file_name).is_err() {
         return None;
     }
@@ -1411,6 +1497,84 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let runtime_dir = temp.path().join("runtimes").join("cuda");
         validate_cuda_runtime_dir(&runtime_dir).expect("safe local runtime dir");
+    }
+
+    #[test]
+    fn validate_cuda_offline_source_dir_allows_local_drive_roots_and_rejects_unsafe_paths() {
+        #[cfg(windows)]
+        {
+            validate_cuda_offline_source_dir(Path::new(r"E:\")).expect("drive root E:\\ allowed");
+            validate_cuda_offline_source_dir(Path::new(r"C:\")).expect("drive root C:\\ allowed");
+            assert!(
+                validate_cuda_runtime_dir(Path::new(r"E:\")).is_err(),
+                "writable runtimes_dir must still reject drive root E:\\"
+            );
+        }
+
+        for unsafe_path in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "E:",
+            "runtimes/cuda",
+            r"E:\..\cuda",
+            r"E:\.\cuda",
+            r"\\server\share",
+            r"\\?\UNC\server\share\cuda",
+            r"\\?\E:\cuda",
+            r"\\.\PhysicalDrive0",
+            "//server/share/cuda",
+            "E:\\cuda\0evil",
+            r"E:\CON",
+        ] {
+            assert!(
+                validate_cuda_offline_source_dir(Path::new(unsafe_path)).is_err(),
+                "unsafe offline source path '{unsafe_path}' must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_safe_zip_entry_basename_and_custom_spec_manifest_round_trip() {
+        assert_eq!(
+            parse_safe_zip_entry_basename("bin/12.8/cudnn64_9.dll", false),
+            Ok(Some("cudnn64_9.dll"))
+        );
+        assert_eq!(parse_safe_zip_entry_basename("bin/12.8/", false), Ok(None));
+        assert_eq!(parse_safe_zip_entry_basename("bin/12.8", true), Ok(None));
+        assert!(parse_safe_zip_entry_basename("../evil.dll", false).is_err());
+        assert!(parse_safe_zip_entry_basename("a//b.dll", false).is_err());
+        assert!(parse_safe_zip_entry_basename("C:/evil.dll", false).is_err());
+
+        let custom_dlls = [CudaRuntimeDllSpec {
+            file_name: "custom.dll",
+            archive_id: "custom",
+            size_bytes: 128,
+            sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        }];
+        let manifest = InstalledCudaRuntimeManifest {
+            version: "custom-v1".to_owned(),
+            installed_bytes: 128,
+            files: vec![InstalledCudaDllRecord {
+                file_name: "custom.dll".to_owned(),
+                size_bytes: 128,
+                sha256: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                    .to_owned(),
+            }],
+        };
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join(CUDA_RUNTIME_MANIFEST_FILE_NAME);
+        manifest
+            .save_to_file_with_spec(&path, "custom-v1", &custom_dlls)
+            .expect("save custom manifest");
+        let loaded = InstalledCudaRuntimeManifest::load_from_file_with_spec(
+            &path,
+            "custom-v1",
+            &custom_dlls,
+        )
+        .expect("load custom manifest");
+        assert_eq!(loaded, manifest);
     }
 
     proptest! {

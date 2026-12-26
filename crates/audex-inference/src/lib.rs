@@ -37,7 +37,7 @@ pub use cuda_runtime::{
     cuda_runtime_dir, delete_cuda_runtime, detect_directml_available, detect_nvidia_driver,
     enumerate_dxgi_adapters, inspect_cuda_runtime_state, inspect_cuda_runtime_state_with_spec,
     is_cuda_runtime_installed, open_runtime_archive, probe_hardware_from_parts,
-    probe_local_hardware,
+    probe_local_hardware, verify_cuda_runtime_dir_full, verify_cuda_runtime_dir_full_with_spec,
 };
 pub use diarization::{
     CONVTASNET_CHUNK_SAMPLES, CONVTASNET_OVERLAP_SAMPLES, DEFAULT_SPEAKER_SIMILARITY_THRESHOLD,
@@ -64,9 +64,10 @@ pub use runtime::{
     PARAKEET_TDT_V3_PROFILE_ID, ResolvedEpPlan, SessionBuildResult, WHISPER_FP32_PROFILE_ID,
     WHISPER_LARGE_V3_FP32_PROFILE_ID, WhisperFp32EpPlan, build_session,
     build_session_with_fallback_chain, cuda_preflight_status, ensure_ort_initialized,
-    init_ort_for_worker, resolve_execution_provider, resolve_whisper_fp32_ep_plan,
-    resolve_whisper_fp32_ep_plan_live, resolve_worker_ort_runtime_path,
-    resolve_worker_ort_runtime_path_with_spec, sanitize_ort_error_summary,
+    init_ort_for_worker, resolve_convtasnet_ep_plan, resolve_convtasnet_ep_plan_live,
+    resolve_execution_provider, resolve_whisper_fp32_ep_plan, resolve_whisper_fp32_ep_plan_live,
+    resolve_worker_ort_runtime_path, resolve_worker_ort_runtime_path_with_spec,
+    sanitize_ort_error_summary,
 };
 pub use vad::{EnergyVad, RuntimeVad, SILERO_CONTEXT_SAMPLES, SILERO_FRAME_SAMPLES, SileroVad};
 pub use worker_client::{

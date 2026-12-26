@@ -9,8 +9,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::env;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, Write};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -18,7 +18,8 @@ use audex_core::hardware::{
     CUDA_RUNTIME_ARCHIVES, CUDA_RUNTIME_DLLS, CUDA_RUNTIME_MANIFEST_FILE_NAME,
     CUDA_RUNTIME_PACK_VERSION, CudaRuntimeArchiveSpec, CudaRuntimeDllSpec, CudaRuntimeState,
     GpuAdapterInfo, GpuVendor, HardwareProbeResult, InstalledCudaDllRecord,
-    InstalledCudaRuntimeManifest, extract_allowlisted_dll_name, validate_cuda_runtime_dir,
+    InstalledCudaRuntimeManifest, parse_safe_zip_entry_basename, validate_cuda_offline_source_dir,
+    validate_cuda_runtime_dir,
 };
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -27,8 +28,8 @@ use zip::ZipArchive;
 
 use crate::downloader::{
     DownloadError, ModelDownloader, encode_hex_lower, is_regular_non_symlink_dir,
-    is_regular_non_symlink_file, starts_with_https, stream_reader_to_part,
-    validate_expected_sha256, validate_relative_filename,
+    is_regular_non_symlink_file, is_symlink_or_reparse_point, starts_with_https,
+    stream_reader_to_part, validate_expected_sha256, validate_relative_filename,
 };
 
 const CUDA_DIR_NAME: &str = "cuda";
@@ -276,8 +277,8 @@ pub fn enumerate_dxgi_adapters() -> Vec<GpuAdapterInfo> {
     Vec::new()
 }
 
-/// Checks whether the Windows NVIDIA CUDA driver (`nvcuda.dll`) exists in `System32` or the
-/// standard DLL search path without loading the DLL or executing `DllMain`.
+/// Checks whether the Windows NVIDIA CUDA driver (`nvcuda.dll`) exists in `%SystemRoot%\System32`
+/// without loading the DLL or executing `DllMain`.
 pub fn detect_nvidia_driver() -> bool {
     let dirs = collect_driver_search_dirs();
     detect_nvidia_driver_in_dirs(&dirs)
@@ -290,21 +291,12 @@ fn detect_nvidia_driver_in_dirs(dirs: &[PathBuf]) -> bool {
 
 fn collect_driver_search_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    let mut push_unique = |dir: PathBuf| {
-        if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
-            dirs.push(dir);
-        }
-    };
-
     if let Some(sys_root) = env::var_os("SystemRoot").or_else(|| env::var_os("WINDIR")) {
-        push_unique(PathBuf::from(sys_root).join("System32"));
-    }
-    if let Some(path_var) = env::var_os("PATH") {
-        for dir in env::split_paths(&path_var) {
-            push_unique(dir);
+        let sys32 = PathBuf::from(sys_root).join("System32");
+        if !sys32.as_os_str().is_empty() {
+            dirs.push(sys32);
         }
     }
-
     dirs
 }
 
@@ -353,12 +345,172 @@ fn collect_directml_search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+enum CudaDirMetadataCheck {
+    NotInstalled,
+    Ready {
+        cuda_dir: PathBuf,
+        manifest: InstalledCudaRuntimeManifest,
+    },
+    Invalid(CudaRuntimeError),
+}
+
+fn check_cuda_dir_metadata(
+    runtimes_dir: &Path,
+    spec: CudaRuntimePackSpec<'_>,
+) -> CudaDirMetadataCheck {
+    if let Err(err) = validate_runtimes_dir(runtimes_dir) {
+        return CudaDirMetadataCheck::Invalid(err);
+    }
+
+    match verify_regular_dir_if_exists(
+        runtimes_dir,
+        "CUDA runtimes root path is not a regular directory.",
+    ) {
+        Ok(false) => return CudaDirMetadataCheck::NotInstalled,
+        Ok(true) => {}
+        Err(err) => return CudaDirMetadataCheck::Invalid(err),
+    }
+
+    let cuda_dir = cuda_runtime_dir(runtimes_dir);
+    match verify_regular_dir_if_exists(&cuda_dir, "CUDA runtime path is not a regular directory.") {
+        Ok(false) => return CudaDirMetadataCheck::NotInstalled,
+        Ok(true) => {}
+        Err(err) => return CudaDirMetadataCheck::Invalid(err),
+    }
+
+    let manifest_path = cuda_dir.join(CUDA_RUNTIME_MANIFEST_FILE_NAME);
+    if !is_regular_non_symlink_file(&manifest_path) {
+        return CudaDirMetadataCheck::Invalid(CudaRuntimeError::Manifest(
+            "CUDA runtime pack is incomplete: missing manifest.json.".to_owned(),
+        ));
+    }
+
+    let manifest = match InstalledCudaRuntimeManifest::load_from_file_with_spec(
+        &manifest_path,
+        spec.version,
+        spec.dlls,
+    ) {
+        Ok(manifest) => manifest,
+        Err(reason) => return CudaDirMetadataCheck::Invalid(CudaRuntimeError::Manifest(reason)),
+    };
+
+    if let Err(err) = verify_cuda_dir_entries_and_sizes(&cuda_dir, spec) {
+        return CudaDirMetadataCheck::Invalid(err);
+    }
+
+    CudaDirMetadataCheck::Ready { cuda_dir, manifest }
+}
+
+fn verify_regular_dir_if_exists(dir: &Path, invalid_msg: &str) -> Result<bool, CudaRuntimeError> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
+                return Err(CudaRuntimeError::UnsafePath {
+                    reason: invalid_msg.to_owned(),
+                });
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(CudaRuntimeError::Io {
+            path: dir.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+fn verify_cuda_dir_entries_and_sizes(
+    cuda_dir: &Path,
+    spec: CudaRuntimePackSpec<'_>,
+) -> Result<(), CudaRuntimeError> {
+    let allowed_names: HashSet<String> = spec
+        .dlls
+        .iter()
+        .map(|dll| dll.file_name.to_ascii_lowercase())
+        .chain(std::iter::once(
+            CUDA_RUNTIME_MANIFEST_FILE_NAME.to_ascii_lowercase(),
+        ))
+        .collect();
+
+    let entries = fs::read_dir(cuda_dir).map_err(|source| CudaRuntimeError::Io {
+        path: cuda_dir.to_path_buf(),
+        source,
+    })?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|source| CudaRuntimeError::Io {
+            path: cuda_dir.to_path_buf(),
+            source,
+        })?;
+        let entry_path = entry.path();
+        let entry_name = entry.file_name();
+        let Some(name_str) = entry_name.to_str() else {
+            return Err(CudaRuntimeError::UnsafePath {
+                reason: "CUDA runtime directory contains an unexpected non-UTF-8 entry.".to_owned(),
+            });
+        };
+        if !allowed_names.contains(&name_str.to_ascii_lowercase()) {
+            return Err(CudaRuntimeError::UnsafePath {
+                reason: format!(
+                    "CUDA runtime directory contains unexpected file or folder '{name_str}'."
+                ),
+            });
+        }
+        let meta = fs::symlink_metadata(&entry_path).map_err(|source| CudaRuntimeError::Io {
+            path: entry_path,
+            source,
+        })?;
+        if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+            return Err(CudaRuntimeError::UnsafePath {
+                reason: format!("CUDA runtime entry '{name_str}' is not a regular file."),
+            });
+        }
+    }
+
+    for dll in spec.dlls {
+        let dll_path = cuda_dir.join(dll.file_name);
+        match fs::symlink_metadata(&dll_path) {
+            Ok(meta) => {
+                if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+                    return Err(CudaRuntimeError::UnsafePath {
+                        reason: format!(
+                            "CUDA runtime file '{}' is not a regular file.",
+                            dll.file_name
+                        ),
+                    });
+                }
+                if meta.len() != dll.size_bytes {
+                    return Err(CudaRuntimeError::SizeMismatch {
+                        file: dll.file_name.to_owned(),
+                        expected_bytes: dll.size_bytes,
+                        actual_bytes: meta.len(),
+                    });
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(CudaRuntimeError::Manifest(format!(
+                    "CUDA runtime pack is incomplete: missing '{}'.",
+                    dll.file_name
+                )));
+            }
+            Err(source) => {
+                return Err(CudaRuntimeError::Io {
+                    path: dll_path,
+                    source,
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Inspects `<runtimes_dir>/cuda/` for a complete, manifest-validated isolated CUDA runtime pack.
 ///
 /// Returns:
 /// - [`CudaRuntimeState::NotInstalled`] when `<runtimes_dir>/cuda` does not exist.
-/// - [`CudaRuntimeState::Ready`] when `manifest.json` validates against the 14 pinned DLLs and
-///   every pinned DLL file exists as a regular non-symlink file with exact expected `size_bytes`.
+/// - [`CudaRuntimeState::Ready`] when `manifest.json` validates against the 14 pinned DLLs,
+///   no extra files/directories exist inside `<runtimes_dir>/cuda/`, and every pinned DLL exists
+///   as a regular non-reparse-point file with exact expected `size_bytes`.
 /// - [`CudaRuntimeState::Error`] when `runtimes_dir` is unsafe or the installed pack is corrupt
 ///   or incomplete.
 pub fn inspect_cuda_runtime_state(runtimes_dir: &Path) -> CudaRuntimeState {
@@ -371,79 +523,95 @@ pub fn inspect_cuda_runtime_state_with_spec(
     runtimes_dir: &Path,
     spec: CudaRuntimePackSpec<'_>,
 ) -> CudaRuntimeState {
-    if let Err(err) = validate_cuda_runtime_dir(runtimes_dir) {
-        return CudaRuntimeState::Error(err);
+    match check_cuda_dir_metadata(runtimes_dir, spec) {
+        CudaDirMetadataCheck::NotInstalled => CudaRuntimeState::NotInstalled,
+        CudaDirMetadataCheck::Ready { manifest, .. } => CudaRuntimeState::Ready {
+            version: manifest.version,
+            installed_bytes: manifest.installed_bytes,
+        },
+        CudaDirMetadataCheck::Invalid(err) => CudaRuntimeState::Error(err.to_string()),
     }
+}
 
-    let cuda_dir = cuda_runtime_dir(runtimes_dir);
-    match fs::symlink_metadata(&cuda_dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return CudaRuntimeState::Error(
-                    "CUDA runtime path is not a regular directory.".to_owned(),
-                );
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return CudaRuntimeState::NotInstalled;
-        }
-        Err(err) => {
-            return CudaRuntimeState::Error(format!(
-                "Failed to inspect CUDA runtime directory: {err}"
-            ));
-        }
-    }
+/// Performs full cryptographic verification of `<runtimes_dir>/cuda/` before loading native
+/// DLLs into `--inference-worker`:
+/// - Validates `runtimes_dir` and `<runtimes_dir>/cuda/` are regular non-reparse-point directories.
+/// - Validates `manifest.json` against the pinned pack specification.
+/// - Rejects any unexpected extra files or subdirectories inside `<runtimes_dir>/cuda/`.
+/// - Streams every allowlisted DLL on disk to verify exact byte length AND pinned SHA-256 digest.
+pub fn verify_cuda_runtime_dir_full(
+    runtimes_dir: &Path,
+) -> Result<InstalledCudaRuntimeManifest, CudaRuntimeError> {
+    verify_cuda_runtime_dir_full_with_spec(runtimes_dir, CudaRuntimePackSpec::pinned())
+}
 
-    let manifest_path = cuda_dir.join(CUDA_RUNTIME_MANIFEST_FILE_NAME);
-    if !is_regular_non_symlink_file(&manifest_path) {
-        return CudaRuntimeState::Error(
-            "CUDA runtime pack is incomplete: missing manifest.json.".to_owned(),
-        );
-    }
-
-    let manifest = match load_and_validate_manifest(&manifest_path, spec) {
-        Ok(manifest) => manifest,
-        Err(reason) => return CudaRuntimeState::Error(reason),
+/// Performs full cryptographic verification of `<runtimes_dir>/cuda/` against `spec`.
+pub fn verify_cuda_runtime_dir_full_with_spec(
+    runtimes_dir: &Path,
+    spec: CudaRuntimePackSpec<'_>,
+) -> Result<InstalledCudaRuntimeManifest, CudaRuntimeError> {
+    let (cuda_dir, manifest) = match check_cuda_dir_metadata(runtimes_dir, spec) {
+        CudaDirMetadataCheck::NotInstalled => {
+            return Err(CudaRuntimeError::Io {
+                path: cuda_runtime_dir(runtimes_dir),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "CUDA runtime pack is not installed",
+                ),
+            });
+        }
+        CudaDirMetadataCheck::Invalid(err) => return Err(err),
+        CudaDirMetadataCheck::Ready { cuda_dir, manifest } => (cuda_dir, manifest),
     };
 
+    let mut buf = vec![0_u8; STREAM_VERIFY_BUFFER_BYTES];
     for dll in spec.dlls {
         let dll_path = cuda_dir.join(dll.file_name);
-        match fs::symlink_metadata(&dll_path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_file() {
-                    return CudaRuntimeState::Error(format!(
-                        "CUDA runtime file '{}' is not a regular file.",
-                        dll.file_name
-                    ));
-                }
-                if meta.len() != dll.size_bytes {
-                    return CudaRuntimeState::Error(format!(
-                        "CUDA runtime file '{}' size mismatch (expected {} bytes, found {} bytes).",
-                        dll.file_name,
-                        dll.size_bytes,
-                        meta.len()
-                    ));
-                }
+        let expected_sha =
+            validate_expected_sha256(dll.file_name, dll.sha256).map_err(map_download_error)?;
+        let mut file = File::open(&dll_path).map_err(|source| CudaRuntimeError::Io {
+            path: dll_path.clone(),
+            source,
+        })?;
+        let mut hasher = Sha256::new();
+        let mut total_read = 0_u64;
+        loop {
+            let n = file.read(&mut buf).map_err(|source| CudaRuntimeError::Io {
+                path: dll_path.clone(),
+                source,
+            })?;
+            if n == 0 {
+                break;
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return CudaRuntimeState::Error(format!(
-                    "CUDA runtime pack is incomplete: missing '{}'.",
-                    dll.file_name
-                ));
+            let next_total = total_read.saturating_add(n as u64);
+            if next_total > dll.size_bytes {
+                return Err(CudaRuntimeError::SizeMismatch {
+                    file: dll.file_name.to_owned(),
+                    expected_bytes: dll.size_bytes,
+                    actual_bytes: next_total,
+                });
             }
-            Err(err) => {
-                return CudaRuntimeState::Error(format!(
-                    "Failed to inspect CUDA runtime file '{}': {err}",
-                    dll.file_name
-                ));
-            }
+            hasher.update(&buf[..n]);
+            total_read = next_total;
+        }
+        if total_read != dll.size_bytes {
+            return Err(CudaRuntimeError::SizeMismatch {
+                file: dll.file_name.to_owned(),
+                expected_bytes: dll.size_bytes,
+                actual_bytes: total_read,
+            });
+        }
+        let actual_sha = encode_hex_lower(&hasher.finalize());
+        if actual_sha != expected_sha {
+            return Err(CudaRuntimeError::ChecksumMismatch {
+                file: dll.file_name.to_owned(),
+                expected: expected_sha,
+                actual: actual_sha,
+            });
         }
     }
 
-    CudaRuntimeState::Ready {
-        version: manifest.version,
-        installed_bytes: manifest.installed_bytes,
-    }
+    Ok(manifest)
 }
 
 /// Returns `true` when `<runtimes_dir>/cuda/` holds a valid installed CUDA runtime pack.
@@ -490,10 +658,30 @@ struct StagingDirGuard {
 
 impl StagingDirGuard {
     fn create(runtimes_dir: &Path) -> Result<Self, CudaRuntimeError> {
-        fs::create_dir_all(runtimes_dir).map_err(|source| CudaRuntimeError::Io {
-            path: runtimes_dir.to_path_buf(),
-            source,
-        })?;
+        match fs::symlink_metadata(runtimes_dir) {
+            Ok(meta) => {
+                if is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
+                    return Err(CudaRuntimeError::UnsafePath {
+                        reason: format!(
+                            "Refusing to stage CUDA runtime inside non-directory or symlink '{}'.",
+                            runtimes_dir.display()
+                        ),
+                    });
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(runtimes_dir).map_err(|source| CudaRuntimeError::Io {
+                    path: runtimes_dir.to_path_buf(),
+                    source,
+                })?;
+            }
+            Err(source) => {
+                return Err(CudaRuntimeError::Io {
+                    path: runtimes_dir.to_path_buf(),
+                    source,
+                });
+            }
+        }
 
         let pid = std::process::id();
         for _ in 0..64 {
@@ -731,7 +919,7 @@ impl<'a> CudaRuntimeInstaller<'a> {
         cancel: &AtomicBool,
         mut on_progress: impl FnMut(CudaInstallProgress),
     ) -> Result<InstalledCudaRuntimeManifest, CudaRuntimeError> {
-        validate_runtimes_dir(source_dir)?;
+        validate_offline_source_dir(source_dir)?;
         validate_runtimes_dir(runtimes_dir)?;
         check_cancelled(cancel)?;
         self.validate_spec_common()?;
@@ -829,7 +1017,7 @@ impl<'a> CudaRuntimeInstaller<'a> {
                 path: src_path.clone(),
                 source,
             })?;
-            if meta.file_type().is_symlink() || !meta.is_file() {
+            if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
                 return Err(CudaRuntimeError::UnsafePath {
                     reason: format!("'{}' is not a regular file.", src_path.display()),
                 });
@@ -922,7 +1110,7 @@ impl<'a> CudaRuntimeInstaller<'a> {
             );
             let base_bytes = cumulative_bytes;
 
-            let verified_bytes =
+            let (verified_file, verified_bytes) =
                 verify_local_archive_file(&archive_path, archive, cancel, &mut |chunk_bytes| {
                     on_progress(CudaInstallProgress {
                         stage: verify_stage.clone(),
@@ -945,8 +1133,9 @@ impl<'a> CudaRuntimeInstaller<'a> {
                 total_bytes: Some(total_bytes),
             });
 
-            extract_archive_file_to_staging(
-                &archive_path,
+            let mut zip_archive = open_runtime_archive(verified_file)?;
+            extract_verified_archive_dlls(
+                &mut zip_archive,
                 archive,
                 self.spec,
                 staging.path(),
@@ -1023,10 +1212,30 @@ impl<'a> CudaRuntimeInstaller<'a> {
 pub fn delete_cuda_runtime(runtimes_dir: &Path) -> Result<bool, CudaRuntimeError> {
     validate_runtimes_dir(runtimes_dir)?;
 
+    match fs::symlink_metadata(runtimes_dir) {
+        Ok(meta) => {
+            if is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
+                return Err(CudaRuntimeError::UnsafePath {
+                    reason: format!(
+                        "Refusing to delete inside non-directory or symlink '{}'.",
+                        runtimes_dir.display()
+                    ),
+                });
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => {
+            return Err(CudaRuntimeError::Io {
+                path: runtimes_dir.to_path_buf(),
+                source,
+            });
+        }
+    }
+
     let cuda_dir = cuda_runtime_dir(runtimes_dir);
     let removed = match fs::symlink_metadata(&cuda_dir) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
+            if is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
                 return Err(CudaRuntimeError::UnsafePath {
                     reason: format!(
                         "Refusing to delete non-directory or symlink '{}'.",
@@ -1053,17 +1262,14 @@ pub fn delete_cuda_runtime(runtimes_dir: &Path) -> Result<bool, CudaRuntimeError
         && let Ok(entries) = fs::read_dir(runtimes_dir)
     {
         for entry in entries.flatten() {
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            if file_type.is_symlink() || !file_type.is_dir() {
-                continue;
-            }
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
             if name.starts_with(STAGING_DIR_PREFIX) || name.starts_with(BACKUP_DIR_PREFIX) {
                 let path = entry.path();
+                if !is_regular_non_symlink_dir(&path) {
+                    continue;
+                }
                 if let Err(err) = fs::remove_dir_all(&path) {
                     warn!(
                         path = %path.display(),
@@ -1082,6 +1288,10 @@ fn validate_runtimes_dir(path: &Path) -> Result<(), CudaRuntimeError> {
     validate_cuda_runtime_dir(path).map_err(|reason| CudaRuntimeError::UnsafePath { reason })
 }
 
+fn validate_offline_source_dir(path: &Path) -> Result<(), CudaRuntimeError> {
+    validate_cuda_offline_source_dir(path).map_err(|reason| CudaRuntimeError::UnsafePath { reason })
+}
+
 fn check_cancelled(cancel: &AtomicBool) -> Result<(), CudaRuntimeError> {
     if cancel.load(Ordering::Acquire) {
         Err(CudaRuntimeError::Cancelled)
@@ -1095,12 +1305,12 @@ fn verify_local_archive_file(
     archive: &CudaRuntimeArchiveSpec,
     cancel: &AtomicBool,
     on_chunk: &mut dyn FnMut(u64),
-) -> Result<u64, CudaRuntimeError> {
+) -> Result<(File, u64), CudaRuntimeError> {
     let meta = fs::symlink_metadata(path).map_err(|source| CudaRuntimeError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
         return Err(CudaRuntimeError::UnsafePath {
             reason: format!("'{}' is not a regular archive file.", path.display()),
         });
@@ -1163,7 +1373,13 @@ fn verify_local_archive_file(
         });
     }
 
-    Ok(total_read)
+    file.seek(SeekFrom::Start(0))
+        .map_err(|source| CudaRuntimeError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+
+    Ok((file, total_read))
 }
 
 fn extract_archive_file_to_staging(
@@ -1218,8 +1434,7 @@ fn extract_verified_archive_dlls<R: Read + Seek>(
             continue;
         }
 
-        let Some(dll_spec) = match_allowlisted_dll(pack_spec, &raw_name, basename, archive_spec.id)
-        else {
+        let Some(dll_spec) = match_allowlisted_dll(pack_spec, basename, archive_spec.id) else {
             continue;
         };
 
@@ -1289,65 +1504,21 @@ fn extract_verified_archive_dlls<R: Read + Seek>(
     Ok(())
 }
 
-/// Validates a raw ZIP entry path against zip-slip traversal attacks.
-///
-/// Returns:
-/// - `Err(UnsafeArchiveEntry)` if the path contains traversal (`..`, `.`), drive/stream colons
-///   (`:`), leading `/` or `\`, NUL, or control characters.
-/// - `Ok(None)` for safe directory entries.
-/// - `Ok(Some(basename))` for safe regular file entries.
 fn validate_zip_entry_name(raw_name: &str, is_dir: bool) -> Result<Option<&str>, CudaRuntimeError> {
-    if raw_name.is_empty()
-        || raw_name.starts_with(['/', '\\'])
-        || raw_name.contains("..")
-        || raw_name.contains(':')
-        || raw_name.chars().any(|ch| ch == '\0' || ch.is_control())
-    {
-        return Err(CudaRuntimeError::UnsafeArchiveEntry {
+    parse_safe_zip_entry_basename(raw_name, is_dir).map_err(|_| {
+        CudaRuntimeError::UnsafeArchiveEntry {
             entry: raw_name.to_owned(),
-        });
-    }
-
-    let trimmed_dir = raw_name.trim_end_matches(['/', '\\']);
-    if trimmed_dir.is_empty() {
-        return Err(CudaRuntimeError::UnsafeArchiveEntry {
-            entry: raw_name.to_owned(),
-        });
-    }
-
-    let mut last_segment = None;
-    for segment in trimmed_dir.split(['/', '\\']) {
-        if segment.is_empty() || segment == "." || segment == ".." {
-            return Err(CudaRuntimeError::UnsafeArchiveEntry {
-                entry: raw_name.to_owned(),
-            });
         }
-        last_segment = Some(segment);
-    }
-
-    if is_dir || raw_name.ends_with(['/', '\\']) {
-        return Ok(None);
-    }
-
-    Ok(last_segment)
+    })
 }
 
 fn match_allowlisted_dll<'a>(
     pack_spec: CudaRuntimePackSpec<'a>,
-    raw_entry_name: &str,
     basename: &str,
     archive_id: &str,
 ) -> Option<&'a CudaRuntimeDllSpec> {
     if validate_relative_filename(basename).is_err() {
         return None;
-    }
-
-    if pack_spec.is_pinned() {
-        let matched = extract_allowlisted_dll_name(raw_entry_name)?;
-        if matched.archive_id != archive_id {
-            return None;
-        }
-        return pack_spec.find_dll(matched.file_name);
     }
 
     pack_spec
@@ -1383,10 +1554,14 @@ fn finalize_and_promote(
         installed_bytes: total_installed_bytes,
         files: ordered_files,
     };
-    validate_manifest_against_spec(&manifest, spec).map_err(CudaRuntimeError::Manifest)?;
+    manifest
+        .validate_against(spec.version, spec.dlls)
+        .map_err(CudaRuntimeError::Manifest)?;
 
     let manifest_path = staging.path().join(CUDA_RUNTIME_MANIFEST_FILE_NAME);
-    save_manifest_to_file(&manifest, &manifest_path, spec)?;
+    manifest
+        .save_to_file_with_spec(&manifest_path, spec.version, spec.dlls)
+        .map_err(CudaRuntimeError::Manifest)?;
 
     promote_staging_dir(staging, &cuda_runtime_dir(runtimes_dir), runtimes_dir)?;
     Ok(manifest)
@@ -1399,7 +1574,7 @@ fn promote_staging_dir(
 ) -> Result<(), CudaRuntimeError> {
     let backup_dir = match fs::symlink_metadata(target_cuda_dir) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
+            if is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
                 return Err(CudaRuntimeError::UnsafePath {
                     reason: format!(
                         "Refusing to overwrite non-directory or symlink '{}'.",
@@ -1452,130 +1627,6 @@ fn promote_staging_dir(
             error = %err,
             "failed to remove previous CUDA runtime backup directory after upgrade"
         );
-    }
-
-    Ok(())
-}
-
-fn load_and_validate_manifest(
-    path: &Path,
-    spec: CudaRuntimePackSpec<'_>,
-) -> Result<InstalledCudaRuntimeManifest, String> {
-    if spec.is_pinned() {
-        return InstalledCudaRuntimeManifest::load_from_file(path);
-    }
-
-    let raw = fs::read_to_string(path).map_err(|err| {
-        format!(
-            "Failed to read CUDA runtime manifest '{}': {err}",
-            path.display()
-        )
-    })?;
-    let manifest: InstalledCudaRuntimeManifest = serde_json::from_str(&raw)
-        .map_err(|err| format!("Invalid CUDA runtime manifest JSON: {err}"))?;
-    validate_manifest_against_spec(&manifest, spec)?;
-    Ok(manifest)
-}
-
-fn save_manifest_to_file(
-    manifest: &InstalledCudaRuntimeManifest,
-    path: &Path,
-    spec: CudaRuntimePackSpec<'_>,
-) -> Result<(), CudaRuntimeError> {
-    if spec.is_pinned() {
-        return manifest
-            .save_to_file(path)
-            .map_err(CudaRuntimeError::Manifest);
-    }
-
-    validate_manifest_against_spec(manifest, spec).map_err(CudaRuntimeError::Manifest)?;
-    let serialized = serde_json::to_string_pretty(manifest)
-        .map_err(|err| CudaRuntimeError::Manifest(err.to_string()))?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|source| CudaRuntimeError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    file.write_all(serialized.as_bytes())
-        .and_then(|()| file.sync_all())
-        .map_err(|source| CudaRuntimeError::Io {
-            path: path.to_path_buf(),
-            source,
-        })
-}
-
-fn validate_manifest_against_spec(
-    manifest: &InstalledCudaRuntimeManifest,
-    spec: CudaRuntimePackSpec<'_>,
-) -> Result<(), String> {
-    if spec.is_pinned() {
-        return manifest.validate_manifest();
-    }
-
-    if manifest.version != spec.version {
-        return Err(format!(
-            "CUDA runtime manifest version '{}' does not match required version '{}'.",
-            manifest.version, spec.version
-        ));
-    }
-
-    if manifest.files.len() != spec.dlls.len() {
-        return Err(format!(
-            "CUDA runtime manifest lists {} DLLs; expected exactly {}.",
-            manifest.files.len(),
-            spec.dlls.len()
-        ));
-    }
-
-    let mut seen = HashSet::with_capacity(manifest.files.len());
-    let mut total_bytes = 0_u64;
-    for record in &manifest.files {
-        validate_relative_filename(&record.file_name).map_err(|err| {
-            format!(
-                "CUDA runtime manifest contains unsafe filename '{}': {err}",
-                record.file_name
-            )
-        })?;
-        let lower = record.file_name.to_ascii_lowercase();
-        if !seen.insert(lower) {
-            return Err(format!(
-                "CUDA runtime manifest contains duplicate DLL entry '{}'.",
-                record.file_name
-            ));
-        }
-        let Some(expected) = spec.find_dll(&record.file_name) else {
-            return Err(format!(
-                "CUDA runtime manifest contains unexpected DLL '{}'.",
-                record.file_name
-            ));
-        };
-        if record.size_bytes != expected.size_bytes {
-            return Err(format!(
-                "CUDA runtime DLL '{}' size mismatch: expected {} bytes, found {}.",
-                expected.file_name, expected.size_bytes, record.size_bytes
-            ));
-        }
-        if record.sha256.len() != 64
-            || !record.sha256.bytes().all(|b| b.is_ascii_hexdigit())
-            || !record.sha256.eq_ignore_ascii_case(expected.sha256)
-        {
-            return Err(format!(
-                "CUDA runtime DLL '{}' SHA-256 mismatch.",
-                expected.file_name
-            ));
-        }
-        total_bytes = total_bytes.saturating_add(record.size_bytes);
-    }
-
-    if manifest.installed_bytes != total_bytes || total_bytes != spec.total_extracted_bytes() {
-        return Err(format!(
-            "CUDA runtime manifest installed_bytes ({}) does not match expected total ({}).",
-            manifest.installed_bytes,
-            spec.total_extracted_bytes()
-        ));
     }
 
     Ok(())
@@ -2123,7 +2174,9 @@ mod tests {
         fs::write(&dll_path, b"short").expect("corrupt dll");
         assert!(matches!(
             inspect_cuda_runtime_state_with_spec(&runtimes_dir, fixture.spec()),
-            CudaRuntimeState::Error(msg) if msg.contains("cudnn_ops64_9.dll") && msg.contains("size mismatch")
+            CudaRuntimeState::Error(msg)
+                if msg.contains("cudnn_ops64_9.dll")
+                    && msg.to_ascii_lowercase().contains("size mismatch")
         ));
 
         // Remove one DLL -> Error.
@@ -2132,6 +2185,204 @@ mod tests {
             inspect_cuda_runtime_state_with_spec(&runtimes_dir, fixture.spec()),
             CudaRuntimeState::Error(msg) if msg.contains("missing 'cudnn_ops64_9.dll'")
         ));
+    }
+
+    #[test]
+    fn rejects_extra_files_and_same_size_tampered_dlls_in_cuda_dir() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let source_dir = temp.path().join("src");
+        let runtimes_dir = temp.path().join("runtimes");
+        fs::create_dir_all(&source_dir).expect("mkdir");
+
+        let fixture =
+            SyntheticPackFixture::new("https://example.invalid/1", "https://example.invalid/2");
+        fs::write(source_dir.join("ort-gpu.nupkg"), &fixture.archive1_bytes).expect("write a1");
+        fs::write(source_dir.join("cudnn.zip"), &fixture.archive2_bytes).expect("write a2");
+
+        let installer = CudaRuntimeInstaller::with_spec(fixture.spec());
+        installer
+            .import_offline_folder(&source_dir, &runtimes_dir, &AtomicBool::new(false), |_| {})
+            .expect("install");
+
+        // Full verification succeeds on clean install.
+        verify_cuda_runtime_dir_full_with_spec(&runtimes_dir, fixture.spec())
+            .expect("full SHA-256 verification succeeds");
+
+        // 1. Extra unexpected file (e.g. rogue DirectML.dll) rejected by BOTH inspect and full verify.
+        let rogue_file = cuda_runtime_dir(&runtimes_dir).join("DirectML.dll");
+        fs::write(&rogue_file, b"rogue").expect("write rogue dll");
+        assert!(matches!(
+            inspect_cuda_runtime_state_with_spec(&runtimes_dir, fixture.spec()),
+            CudaRuntimeState::Error(msg) if msg.contains("DirectML.dll")
+        ));
+        assert!(matches!(
+            verify_cuda_runtime_dir_full_with_spec(&runtimes_dir, fixture.spec()),
+            Err(CudaRuntimeError::UnsafePath { ref reason }) if reason.contains("DirectML.dll")
+        ));
+        fs::remove_file(&rogue_file).expect("remove rogue dll");
+
+        // 2. Unexpected subdirectory inside cuda/ rejected by BOTH inspect and full verify.
+        let rogue_dir = cuda_runtime_dir(&runtimes_dir).join("extra_subdir");
+        fs::create_dir(&rogue_dir).expect("mkdir rogue dir");
+        assert!(matches!(
+            inspect_cuda_runtime_state_with_spec(&runtimes_dir, fixture.spec()),
+            CudaRuntimeState::Error(msg) if msg.contains("extra_subdir")
+        ));
+        assert!(matches!(
+            verify_cuda_runtime_dir_full_with_spec(&runtimes_dir, fixture.spec()),
+            Err(CudaRuntimeError::UnsafePath { ref reason }) if reason.contains("extra_subdir")
+        ));
+        fs::remove_dir(&rogue_dir).expect("remove rogue dir");
+
+        // 3. Same-size byte-tampered DLL rejected by full SHA-256 verification.
+        let mut tampered_dll = fixture.dll1_bytes.clone();
+        tampered_dll[0] ^= 0xFF;
+        assert_eq!(tampered_dll.len(), fixture.dll1_bytes.len());
+        fs::write(
+            cuda_runtime_dir(&runtimes_dir).join("onnxruntime.dll"),
+            &tampered_dll,
+        )
+        .expect("tamper dll");
+        assert!(matches!(
+            verify_cuda_runtime_dir_full_with_spec(&runtimes_dir, fixture.spec()),
+            Err(CudaRuntimeError::ChecksumMismatch { ref file, .. }) if file == "onnxruntime.dll"
+        ));
+    }
+
+    #[test]
+    fn verify_local_archive_file_returns_rewound_verified_handle_without_reopen() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fixture =
+            SyntheticPackFixture::new("https://example.invalid/1", "https://example.invalid/2");
+        let archive_path = temp.path().join("ort-gpu.nupkg");
+        fs::write(&archive_path, &fixture.archive1_bytes).expect("write archive");
+
+        let cancel = AtomicBool::new(false);
+        let (mut handle, bytes) =
+            verify_local_archive_file(&archive_path, &fixture.archives[0], &cancel, &mut |_| {})
+                .expect("verify local archive");
+        assert_eq!(bytes, fixture.archive1_bytes.len() as u64);
+        assert_eq!(
+            handle.stream_position().expect("stream position"),
+            0,
+            "verified archive handle must be rewound to byte 0 for direct extraction"
+        );
+        let zip_archive = open_runtime_archive(handle).expect("open verified handle");
+        assert!(zip_archive.len() >= 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ntfs_junction_is_rejected_for_runtimes_root_cuda_dir_and_delete() {
+        use std::process::Command;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let real_target = temp.path().join("real_target");
+        let real_cuda = real_target.join("cuda");
+        fs::create_dir_all(&real_cuda).expect("mkdir target");
+        let sentinel = real_cuda.join("keep.txt");
+        fs::write(&sentinel, b"must-not-be-deleted").expect("write sentinel");
+
+        let junction_runtimes = temp.path().join("runtimes_junction");
+        let status = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction_runtimes.to_string_lossy(),
+                &real_target.to_string_lossy(),
+            ])
+            .status()
+            .expect("spawn mklink /J");
+        assert!(
+            status.success(),
+            "mklink /J should succeed without elevation"
+        );
+
+        let fixture =
+            SyntheticPackFixture::new("https://example.invalid/1", "https://example.invalid/2");
+        // 1. Reparse-point check detects NTFS junction.
+        assert!(!is_regular_non_symlink_dir(&junction_runtimes));
+        // 2. inspect_cuda_runtime_state_with_spec rejects junction runtimes_dir.
+        assert!(matches!(
+            inspect_cuda_runtime_state_with_spec(&junction_runtimes, fixture.spec()),
+            CudaRuntimeState::Error(_)
+        ));
+        // 3. verify_cuda_runtime_dir_full_with_spec rejects junction runtimes_dir.
+        assert!(matches!(
+            verify_cuda_runtime_dir_full_with_spec(&junction_runtimes, fixture.spec()),
+            Err(CudaRuntimeError::UnsafePath { .. })
+        ));
+        // 4. StagingDirGuard::create rejects junction runtimes_dir.
+        assert!(matches!(
+            StagingDirGuard::create(&junction_runtimes),
+            Err(CudaRuntimeError::UnsafePath { .. })
+        ));
+        // 5. delete_cuda_runtime rejects junction runtimes_dir BEFORE touching cuda_dir!
+        assert!(matches!(
+            delete_cuda_runtime(&junction_runtimes),
+            Err(CudaRuntimeError::UnsafePath { .. })
+        ));
+        assert!(
+            sentinel.is_file(),
+            "delete_cuda_runtime must never traverse or delete through a junction runtimes_dir"
+        );
+
+        // 6. Regular runtimes_dir with a junction `cuda` child is also rejected by delete_cuda_runtime.
+        let safe_runtimes = temp.path().join("safe_runtimes");
+        fs::create_dir_all(&safe_runtimes).expect("mkdir safe runtimes");
+        let cuda_junction = safe_runtimes.join("cuda");
+        let status2 = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &cuda_junction.to_string_lossy(),
+                &real_cuda.to_string_lossy(),
+            ])
+            .status()
+            .expect("spawn mklink /J cuda");
+        assert!(status2.success());
+        assert!(matches!(
+            delete_cuda_runtime(&safe_runtimes),
+            Err(CudaRuntimeError::UnsafePath { .. })
+        ));
+        assert!(sentinel.is_file());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn offline_import_accepts_local_drive_root_as_read_only_source_dir() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let runtimes_dir = temp.path().join("runtimes");
+        let fixture =
+            SyntheticPackFixture::new("https://example.invalid/1", "https://example.invalid/2");
+        let installer = CudaRuntimeInstaller::with_spec(fixture.spec());
+
+        // Drive root C:\ must pass read-only source path validation (failing with MissingOfflineFile,
+        // NOT UnsafePath), while writable runtimes_dir at E:\ is still rejected with UnsafePath.
+        let err = installer
+            .import_offline_folder(
+                Path::new(r"C:\"),
+                &runtimes_dir,
+                &AtomicBool::new(false),
+                |_| {},
+            )
+            .expect_err("C:\\ does not contain synthetic DLLs");
+        assert!(
+            matches!(err, CudaRuntimeError::MissingOfflineFile { .. }),
+            "expected MissingOfflineFile for drive root source_dir, got {err:?}"
+        );
+
+        let err_dest = installer
+            .import_offline_folder(
+                temp.path(),
+                Path::new(r"E:\"),
+                &AtomicBool::new(false),
+                |_| {},
+            )
+            .expect_err("drive root runtimes_dir must still be rejected");
+        assert!(matches!(err_dest, CudaRuntimeError::UnsafePath { .. }));
     }
 
     #[test]

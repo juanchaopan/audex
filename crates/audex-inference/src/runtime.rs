@@ -33,6 +33,7 @@ use audex_core::catalog::{
     DEFAULT_ASR_PROFILE_ID, ExecutionProvider, OVERLAP_SEPARATION_PROFILE_ID,
     REMOTE_DIARIZATION_PROFILE_ID, SILERO_VAD_PROFILE_ID,
 };
+use audex_core::hardware::validate_cuda_runtime_dir;
 use audex_core::pipeline::{is_ort_cpp_diagnostic_noise, strip_onnxruntime_error_tags};
 use audex_core::ports::PortError;
 use ort::environment::Environment;
@@ -42,7 +43,12 @@ use ort::session::Session;
 use thiserror::Error;
 use tracing::{debug, info, warn};
 
-use crate::cuda_runtime::{cuda_runtime_dir, is_cuda_runtime_installed};
+use crate::cuda_runtime::{
+    CudaRuntimeError, CudaRuntimePackSpec, cuda_runtime_dir, verify_cuda_runtime_dir_full_with_spec,
+};
+use crate::downloader::{
+    is_regular_non_symlink_dir, is_regular_non_symlink_file, is_symlink_or_reparse_point,
+};
 
 /// Summary of the ONNX Runtime dynamic library loaded by the current process.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -394,6 +400,70 @@ pub(crate) fn is_directml_available() -> Result<bool, InferenceError> {
     Ok(DirectML::is_available().unwrap_or(false))
 }
 
+/// Pure, deterministic execution provider router for `Conv-TasNet` (`overlap-convtasnet`).
+///
+/// Returns `(primary_plan, optional_secondary_ep)`:
+/// - `Auto`: selects `CUDA` (with optional `DirectML` secondary fallback) when CUDA pre-flight
+///   passes; else `DirectML` when `directml_available`; else `CPU`. This prevents spurious
+///   `"DirectML unavailable"` notices when `onnxruntime-gpu` is loaded in `Auto` mode.
+/// - `Cuda`: selects `CUDA` (with optional `DirectML` secondary fallback when `directml_available`)
+///   falling back to `CPU`.
+/// - `DirectMl`: selects `DirectML` falling back to `CPU`.
+/// - `Cpu`: selects `CPU`.
+pub fn resolve_convtasnet_ep_plan(
+    requested: ExecutionProvider,
+    cuda_preflight_ok: bool,
+    directml_available: bool,
+) -> (ResolvedEpPlan, Option<ExecutionProvider>) {
+    match requested {
+        ExecutionProvider::Auto => {
+            if cuda_preflight_ok {
+                (
+                    ResolvedEpPlan::cuda_with_cpu_fallback(OVERLAP_SEPARATION_PROFILE_ID),
+                    directml_available.then_some(ExecutionProvider::DirectMl),
+                )
+            } else if directml_available {
+                (
+                    ResolvedEpPlan::directml_with_cpu_fallback(OVERLAP_SEPARATION_PROFILE_ID),
+                    None,
+                )
+            } else {
+                (
+                    ResolvedEpPlan::cpu_default(OVERLAP_SEPARATION_PROFILE_ID),
+                    None,
+                )
+            }
+        }
+        ExecutionProvider::Cuda => (
+            ResolvedEpPlan::cuda_with_cpu_fallback(OVERLAP_SEPARATION_PROFILE_ID),
+            directml_available.then_some(ExecutionProvider::DirectMl),
+        ),
+        ExecutionProvider::DirectMl => (
+            ResolvedEpPlan::directml_with_cpu_fallback(OVERLAP_SEPARATION_PROFILE_ID),
+            None,
+        ),
+        ExecutionProvider::Cpu => (
+            ResolvedEpPlan::cpu_default(OVERLAP_SEPARATION_PROFILE_ID),
+            None,
+        ),
+    }
+}
+
+/// Resolves the live execution provider plan for `Conv-TasNet` (`overlap-convtasnet`) using the
+/// cached 5-step CUDA pre-flight check and `DirectML::is_available()`.
+pub fn resolve_convtasnet_ep_plan_live(
+    requested: ExecutionProvider,
+) -> Result<(ResolvedEpPlan, Option<ExecutionProvider>), InferenceError> {
+    let rt = ensure_ort_runtime(&[])?;
+    let cuda_ok = cuda_preflight_for_runtime(rt).is_ok();
+    let directml_available = DirectML::is_available().unwrap_or(false);
+    Ok(resolve_convtasnet_ep_plan(
+        requested,
+        cuda_ok,
+        directml_available,
+    ))
+}
+
 /// Resolves the live [`WhisperFp32EpPlan`] for `profile_id` using the cached 5-step CUDA
 /// pre-flight check and `DirectML::is_available()`.
 pub fn resolve_whisper_fp32_ep_plan_live(
@@ -460,7 +530,11 @@ fn ensure_ort_runtime_from_candidates(
         return Ok(rt);
     }
 
-    let Some(dll_path) = candidates.iter().find(|p| p.is_file()).cloned() else {
+    let Some(dll_path) = candidates
+        .iter()
+        .find(|p| is_regular_non_symlink_file(p))
+        .cloned()
+    else {
         let searched_summary = format_searched_paths(candidates);
         return Err(InferenceError::OrtRuntimeMissing {
             searched: candidates.to_vec(),
@@ -478,14 +552,11 @@ fn ensure_ort_runtime_from_candidates(
     #[cfg(windows)]
     configure_dll_search_order(active_isolated_cuda_dir);
 
-    if let Some(dir) = dll_path.parent() {
-        let dml_path = dir.join(DIRECTML_DLL_NAME);
-        if dml_path.is_file() {
-            match ort::util::preload_dylib(&dml_path) {
-                Ok(()) => debug!(path = %dml_path.display(), "preloaded DirectML runtime"),
-                Err(err) => {
-                    warn!(path = %dml_path.display(), error = %err, "failed to preload sibling DirectML.dll");
-                }
+    if let Some(dml_path) = sibling_directml_preload_path(&dll_path, isolated_cuda_runtime) {
+        match ort::util::preload_dylib(&dml_path) {
+            Ok(()) => debug!(path = %dml_path.display(), "preloaded DirectML runtime"),
+            Err(err) => {
+                warn!(path = %dml_path.display(), error = %err, "failed to preload sibling DirectML.dll");
             }
         }
     }
@@ -518,6 +589,14 @@ fn ensure_ort_runtime_from_candidates(
     })
 }
 
+fn sibling_directml_preload_path(dll_path: &Path, isolated_cuda_runtime: bool) -> Option<PathBuf> {
+    if isolated_cuda_runtime {
+        return None;
+    }
+    let dml_path = dll_path.parent()?.join(DIRECTML_DLL_NAME);
+    is_regular_non_symlink_file(&dml_path).then_some(dml_path)
+}
+
 /// Idempotently initializes the dynamic ONNX Runtime library (`onnxruntime.dll`) for the
 /// resident parent process (Silero VAD) or general callers.
 ///
@@ -544,8 +623,9 @@ pub fn ensure_ort_initialized(dll_search_dirs: &[PathBuf]) -> Result<PathBuf, In
 /// `SetDllDirectoryW(canonical_cuda_dir)` so cuDNN 9 resolves its sub-libraries without mutating
 /// system `PATH` or affecting the resident parent process) **only** when:
 /// - `requested_ep` is [`ExecutionProvider::Auto`] or [`ExecutionProvider::Cuda`], AND
-/// - `runtimes_dir` contains a verified installed CUDA runtime pack
-///   ([`is_cuda_runtime_installed`]).
+/// - `runtimes_dir` passes full cryptographic verification
+///   ([`crate::cuda_runtime::verify_cuda_runtime_dir_full`]: non-reparse-point directories, zero
+///   extra files, valid `manifest.json`, and full SHA-256 + exact byte length of all 14 DLLs).
 ///
 /// When `requested_ep` is [`ExecutionProvider::DirectMl`] or [`ExecutionProvider::Cpu`], or when
 /// no verified CUDA pack is installed, loads bundled `exe_dir\onnxruntime.dll` without calling
@@ -568,7 +648,7 @@ pub(crate) fn init_ort_for_worker_with_search_dirs(
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
     let path_dirs: Vec<PathBuf> =
         env::var_os("PATH").map_or_default(|raw| env::split_paths(&raw).collect());
-    let cuda_dir = resolve_eligible_worker_cuda_dir(requested_ep, runtimes_dir);
+    let cuda_dir = resolve_verified_worker_cuda_dir(requested_ep, runtimes_dir);
     let candidates = collect_worker_ort_dylib_candidates_from(
         env::var_os(ENV_AUDEX_ORT_DYLIB_PATH).map(PathBuf::from),
         env::var_os(ENV_ORT_DYLIB_PATH).map(PathBuf::from),
@@ -640,11 +720,40 @@ pub fn resolve_worker_ort_runtime_path(
     )
 }
 
-fn resolve_eligible_worker_cuda_dir(
+fn resolve_verified_worker_cuda_dir(
     requested_ep: ExecutionProvider,
     runtimes_dir: Option<&Path>,
 ) -> Option<PathBuf> {
-    resolve_eligible_worker_cuda_dir_with(requested_ep, runtimes_dir, is_cuda_runtime_installed)
+    resolve_verified_worker_cuda_dir_with_spec(
+        requested_ep,
+        runtimes_dir,
+        CudaRuntimePackSpec::pinned(),
+    )
+}
+
+fn resolve_verified_worker_cuda_dir_with_spec(
+    requested_ep: ExecutionProvider,
+    runtimes_dir: Option<&Path>,
+    spec: CudaRuntimePackSpec<'_>,
+) -> Option<PathBuf> {
+    resolve_eligible_worker_cuda_dir_with(requested_ep, runtimes_dir, |root| {
+        match verify_cuda_runtime_dir_full_with_spec(root, spec) {
+            Ok(_) => true,
+            Err(CudaRuntimeError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                false
+            }
+            Err(err) => {
+                warn!(
+                    path = %root.display(),
+                    error = %err,
+                    "isolated CUDA runtime pack failed full cryptographic verification; refusing to load isolated CUDA runtime"
+                );
+                false
+            }
+        }
+    })
 }
 
 fn resolve_eligible_worker_cuda_dir_with(
@@ -673,17 +782,22 @@ pub fn cuda_preflight_status() -> Result<(), String> {
 }
 
 fn cuda_preflight_for_runtime(rt: &InitializedOrtRuntime) -> &'static Result<(), String> {
-    CUDA_PREFLIGHT.get_or_init(|| run_cuda_preflight_live(&rt.dll_path))
+    CUDA_PREFLIGHT.get_or_init(|| run_cuda_preflight_live(&rt.dll_path, rt.isolated_cuda_runtime))
 }
 
-fn run_cuda_preflight_live(ort_dll_path: &Path) -> Result<(), String> {
+fn run_cuda_preflight_live(ort_dll_path: &Path, isolated_cuda_runtime: bool) -> Result<(), String> {
     let cuda_available = CUDA::is_available().unwrap_or(false);
     let ort_dir = ort_dll_path.parent().unwrap_or_else(|| Path::new("."));
-    let search_dirs = collect_cuda_dll_search_dirs(ort_dir);
+    let system_root = env::var_os("SystemRoot")
+        .or_else(|| env::var_os("WINDIR"))
+        .map(PathBuf::from);
+    let sys32_dir = system32_dir(system_root.as_deref());
+    let dep_search_dirs = collect_cuda_dep_search_dirs(ort_dir, isolated_cuda_runtime);
     run_cuda_preflight_with(
         ort_dll_path,
         cuda_available,
-        &search_dirs,
+        sys32_dir.as_deref(),
+        &dep_search_dirs,
         probe_cuda_dependency_dll,
     )
 }
@@ -691,7 +805,8 @@ fn run_cuda_preflight_live(ort_dll_path: &Path) -> Result<(), String> {
 fn run_cuda_preflight_with<F>(
     ort_dll_path: &Path,
     cuda_compiled_available: bool,
-    search_dirs: &[PathBuf],
+    system32_dir: Option<&Path>,
+    dep_search_dirs: &[PathBuf],
     mut loader_probe: F,
 ) -> Result<(), String>
 where
@@ -707,10 +822,10 @@ where
     let shared_dll = ort_dir.join(ORT_PROVIDERS_SHARED_DLL_NAME);
     let cuda_dll = ort_dir.join(ORT_PROVIDERS_CUDA_DLL_NAME);
     let mut missing_siblings = Vec::new();
-    if !shared_dll.is_file() {
+    if !is_regular_non_symlink_file(&shared_dll) {
         missing_siblings.push(ORT_PROVIDERS_SHARED_DLL_NAME);
     }
-    if !cuda_dll.is_file() {
+    if !is_regular_non_symlink_file(&cuda_dll) {
         missing_siblings.push(ORT_PROVIDERS_CUDA_DLL_NAME);
     }
     if !missing_siblings.is_empty() {
@@ -720,46 +835,49 @@ where
         ));
     }
 
-    // Step 3: Verify NVIDIA CUDA driver (nvcuda.dll) is present in standard search paths.
-    if find_dll_in_dirs(NVCUDA_DLL_NAME, search_dirs).is_none() {
+    // Step 3: Verify NVIDIA CUDA driver (`nvcuda.dll`) exists EXCLUSIVELY in
+    // `%SystemRoot%\System32\nvcuda.dll` (never searching `ort_dir`, `%CUDA_PATH%\bin`, or `%PATH%`).
+    let Some(nvcuda_path) = find_system32_nvcuda(system32_dir) else {
         return Err("NVIDIA CUDA driver (nvcuda.dll) not found".to_owned());
-    }
+    };
 
     // Step 4: Seek-based (~4 KB) PE Import Directory check for CUDA/cuDNN runtime libraries.
-    let mut resolved_cuda_deps: Vec<PathBuf> = Vec::new();
-    match read_pe_imported_dlls(&cuda_dll) {
-        Ok(imports) => {
-            let (resolved, missing) = resolve_cuda_imports(&imports, search_dirs);
-            if !missing.is_empty() {
-                return Err(format!(
-                    "CUDA provider requires missing runtime libraries: {}",
-                    missing.join(", ")
-                ));
-            }
-            resolved_cuda_deps = resolved;
-        }
-        Err(err) => {
-            warn!(
-                path = %cuda_dll.display(),
-                error = %err,
-                "failed to inspect PE imports of CUDA provider DLL; continuing to dependency loader probe"
-            );
-        }
+    // Fail closed if `onnxruntime_providers_cuda.dll` cannot be parsed as a valid PE image.
+    let imports = read_pe_imported_dlls(&cuda_dll)
+        .map_err(|err| format!("Failed to inspect {ORT_PROVIDERS_CUDA_DLL_NAME}: {err}"))?;
+    let (resolved_cuda_deps, missing) = resolve_cuda_imports(&imports, dep_search_dirs);
+    if !missing.is_empty() {
+        return Err(format!(
+            "CUDA provider requires missing runtime libraries: {}",
+            missing.join(", ")
+        ));
     }
 
     // Step 5: Final OS loader verification (Spike #37 / ADR 0020).
     // Never call `LoadLibraryExW(onnxruntime_providers_cuda.dll)` directly before ORT initializes
     // `Provider_SetHost()` inside `onnxruntime_providers_shared.dll`, because its static C++
     // initializer fails unconditionally with `ERROR_DLL_INIT_FAILED` (1114). Instead, probe
-    // `nvcuda.dll` and each resolved Step 4 CUDA/cuDNN runtime dependency DLL.
-    for target in collect_step5_probe_targets(search_dirs, &resolved_cuda_deps) {
+    // `%SystemRoot%\System32\nvcuda.dll` and each resolved Step 4 CUDA/cuDNN dependency DLL.
+    for target in collect_step5_probe_targets(Some(&nvcuda_path), &resolved_cuda_deps) {
         loader_probe(&target)?;
     }
     Ok(())
 }
 
+fn system32_dir(system_root: Option<&Path>) -> Option<PathBuf> {
+    system_root
+        .filter(|root| !is_blank_path(root))
+        .map(|root| root.join("System32"))
+}
+
+fn find_system32_nvcuda(system32_dir: Option<&Path>) -> Option<PathBuf> {
+    let dir = system32_dir.filter(|d| !is_blank_path(d))?;
+    let candidate = dir.join(NVCUDA_DLL_NAME);
+    is_regular_non_symlink_file(&candidate).then_some(candidate)
+}
+
 fn collect_step5_probe_targets(
-    search_dirs: &[PathBuf],
+    nvcuda_path: Option<&Path>,
     resolved_cuda_deps: &[PathBuf],
 ) -> Vec<PathBuf> {
     let mut targets = Vec::new();
@@ -773,8 +891,8 @@ fn collect_step5_probe_targets(
         }
     };
 
-    if let Some(nvcuda_path) = find_dll_in_dirs(NVCUDA_DLL_NAME, search_dirs) {
-        push_unique(nvcuda_path);
+    if let Some(nvcuda) = nvcuda_path {
+        push_unique(nvcuda.to_path_buf());
     }
     for dep_path in resolved_cuda_deps {
         push_unique(dep_path.clone());
@@ -782,21 +900,28 @@ fn collect_step5_probe_targets(
     targets
 }
 
-fn collect_cuda_dll_search_dirs(ort_dir: &Path) -> Vec<PathBuf> {
+fn collect_cuda_dep_search_dirs(ort_dir: &Path, isolated_cuda_runtime: bool) -> Vec<PathBuf> {
+    if isolated_cuda_runtime {
+        return collect_cuda_dep_search_dirs_from(ort_dir, true, None, &[], None);
+    }
     let cuda_path = env::var_os("CUDA_PATH").map(PathBuf::from);
     let path_dirs: Vec<PathBuf> =
         env::var_os("PATH").map_or_default(|raw| env::split_paths(&raw).collect());
-    let system_root = env::var_os("SystemRoot").map(PathBuf::from);
-    collect_cuda_dll_search_dirs_from(
+    let system_root = env::var_os("SystemRoot")
+        .or_else(|| env::var_os("WINDIR"))
+        .map(PathBuf::from);
+    collect_cuda_dep_search_dirs_from(
         ort_dir,
+        false,
         cuda_path.as_deref(),
         &path_dirs,
         system_root.as_deref(),
     )
 }
 
-fn collect_cuda_dll_search_dirs_from(
+fn collect_cuda_dep_search_dirs_from(
     ort_dir: &Path,
+    isolated_cuda_runtime: bool,
     cuda_path: Option<&Path>,
     path_dirs: &[PathBuf],
     system_root: Option<&Path>,
@@ -809,6 +934,9 @@ fn collect_cuda_dll_search_dirs_from(
     };
 
     push_unique(ort_dir.to_path_buf());
+    if isolated_cuda_runtime {
+        return dirs;
+    }
     if let Some(cuda_root) = cuda_path
         && !is_blank_path(cuda_root)
     {
@@ -829,7 +957,7 @@ fn collect_cuda_dll_search_dirs_from(
 fn find_dll_in_dirs(dll_name: &str, search_dirs: &[PathBuf]) -> Option<PathBuf> {
     for dir in search_dirs {
         let candidate = dir.join(dll_name);
-        if candidate.is_file() {
+        if is_regular_non_symlink_file(&candidate) {
             return Some(candidate);
         }
     }
@@ -1048,6 +1176,84 @@ fn same_dir_path(a: &Path, b: &Path) -> bool {
         .eq_ignore_ascii_case(&strip_verbatim_local_drive_prefix(&cb).to_string_lossy())
 }
 
+/// Validates a canonicalized path (after [`strip_verbatim_local_drive_prefix`]) as a strict
+/// local-drive path, rejecting `\\?\UNC\`, `\\?\Volume{`, Windows device namespaces (`\\.\`),
+/// relative paths, traversal segments, and filesystem roots.
+fn validate_canonical_local_drive_path(canonical: &Path, label: &str) -> Result<PathBuf, String> {
+    let abs = strip_verbatim_local_drive_prefix(canonical);
+    validate_cuda_runtime_dir(&abs).map_err(|reason| {
+        format!(
+            "Refusing to use {label} at unsafe path '{}': {reason}",
+            abs.display()
+        )
+    })?;
+    Ok(abs)
+}
+
+fn resolve_verified_dll_directory(dir: &Path) -> Result<PathBuf, String> {
+    let meta = fs::symlink_metadata(dir).map_err(|err| {
+        format!(
+            "Failed to inspect isolated CUDA runtime directory '{}': {err}",
+            dir.display()
+        )
+    })?;
+    if is_symlink_or_reparse_point(&meta) || !meta.is_dir() {
+        return Err(format!(
+            "Refusing to register non-directory or reparse point '{}' with SetDllDirectoryW",
+            dir.display()
+        ));
+    }
+    let canonical = fs::canonicalize(dir).map_err(|err| {
+        format!(
+            "Failed to canonicalize isolated CUDA runtime directory '{}': {err}",
+            dir.display()
+        )
+    })?;
+    let abs = validate_canonical_local_drive_path(&canonical, "isolated CUDA runtime directory")?;
+    if !is_regular_non_symlink_dir(&abs) {
+        return Err(format!(
+            "Resolved isolated CUDA runtime directory '{}' is not a regular directory",
+            abs.display()
+        ));
+    }
+    Ok(abs)
+}
+
+fn resolve_verified_probe_dll_path(path: &Path) -> Result<PathBuf, String> {
+    let dll_label = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("CUDA runtime DLL");
+
+    let meta = fs::symlink_metadata(path).map_err(|err| {
+        format!(
+            "Failed to inspect {dll_label} at '{}': {err}",
+            path.display()
+        )
+    })?;
+    if is_symlink_or_reparse_point(&meta) || !meta.is_file() {
+        return Err(format!(
+            "Refusing to probe {dll_label} at symlink/reparse point or non-file '{}'",
+            path.display()
+        ));
+    }
+
+    let canonical = fs::canonicalize(path).map_err(|err| {
+        format!(
+            "Failed to resolve {dll_label} path '{}': {err}",
+            path.display()
+        )
+    })?;
+    let abs = validate_canonical_local_drive_path(&canonical, dll_label)?;
+    if !is_regular_non_symlink_file(&abs) {
+        return Err(format!(
+            "Refusing to probe {dll_label} at non-regular file '{}'",
+            abs.display()
+        ));
+    }
+    Ok(abs)
+}
+
 #[cfg(windows)]
 fn configure_dll_search_order(isolated_cuda_dir: Option<&Path>) {
     use std::os::windows::ffi::OsStrExt;
@@ -1057,36 +1263,43 @@ fn configure_dll_search_order(isolated_cuda_dir: Option<&Path>) {
 
     static CONFIGURED: Once = Once::new();
     CONFIGURED.call_once(|| {
-        if let Some(dir) = isolated_cuda_dir
-            && let Ok(canonical) = fs::canonicalize(dir)
-        {
-            let abs = strip_verbatim_local_drive_prefix(&canonical);
-            if abs.is_absolute() {
-                let wide: Vec<u16> = abs
-                    .as_os_str()
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
-                // SAFETY: `wide` is a valid NUL-terminated UTF-16 absolute directory path that
-                // remains alive across `SetDllDirectoryW`. Registering `abs` simultaneously removes
-                // the Current Working Directory (CWD) from the Win32 DLL search order (preventing
-                // CWD DLL hijacking) and allows `cudnn64_9.dll` to resolve its cuDNN 9 sub-libraries
-                // inside this worker process only without modifying system `PATH`.
-                match unsafe { SetDllDirectoryW(PCWSTR(wide.as_ptr())) } {
-                    Ok(()) => {
-                        info!(
-                            path = %abs.display(),
-                            "registered isolated CUDA runtime directory for worker process (CWD excluded)"
-                        );
-                        return;
+        if let Some(dir) = isolated_cuda_dir {
+            match resolve_verified_dll_directory(dir) {
+                Ok(abs) => {
+                    let wide: Vec<u16> = abs
+                        .as_os_str()
+                        .encode_wide()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    // SAFETY: `wide` is a valid NUL-terminated UTF-16 local-drive directory path
+                    // verified non-reparse-point and non-UNC/non-device that remains alive across
+                    // `SetDllDirectoryW`. Registering `abs` simultaneously removes CWD from the
+                    // Win32 DLL search order (preventing CWD DLL hijacking) and allows
+                    // `cudnn64_9.dll` to resolve its cuDNN 9 sub-libraries inside this worker
+                    // process only without modifying system `PATH`.
+                    match unsafe { SetDllDirectoryW(PCWSTR(wide.as_ptr())) } {
+                        Ok(()) => {
+                            info!(
+                                path = %abs.display(),
+                                "registered isolated CUDA runtime directory for worker process (CWD excluded)"
+                            );
+                            return;
+                        }
+                        Err(err) => {
+                            warn!(
+                                path = %abs.display(),
+                                error = %err,
+                                "SetDllDirectoryW(isolated_cuda_dir) failed; falling back to SetDllDirectoryW(\"\")"
+                            );
+                        }
                     }
-                    Err(err) => {
-                        warn!(
-                            path = %abs.display(),
-                            error = %err,
-                            "SetDllDirectoryW(isolated_cuda_dir) failed; falling back to SetDllDirectoryW(\"\")"
-                        );
-                    }
+                }
+                Err(err) => {
+                    warn!(
+                        path = %dir.display(),
+                        reason = %err,
+                        "isolated CUDA runtime directory failed safety validation; falling back to SetDllDirectoryW(\"\")"
+                    );
                 }
             }
         }
@@ -1115,19 +1328,7 @@ fn probe_cuda_dependency_dll(path: &Path) -> Result<(), String> {
         .and_then(|name| name.to_str())
         .unwrap_or("CUDA runtime DLL");
 
-    let canonical = fs::canonicalize(path).map_err(|err| {
-        format!(
-            "Failed to resolve {dll_label} path '{}': {err}",
-            path.display()
-        )
-    })?;
-    let abs = strip_verbatim_local_drive_prefix(&canonical);
-    if !abs.is_absolute() {
-        return Err(format!(
-            "Refusing to load {dll_label} from non-absolute path '{}'",
-            abs.display()
-        ));
-    }
+    let abs = resolve_verified_probe_dll_path(path)?;
 
     configure_dll_search_order(None);
 
@@ -1140,8 +1341,8 @@ fn probe_cuda_dependency_dll(path: &Path) -> Result<(), String> {
     // SAFETY: `wide` is a NUL-terminated UTF-16 buffer that remains alive for the full
     // `LoadLibraryExW` call, `hfile` is reserved and passed as `None`, CWD has been removed from
     // the Win32 DLL search order via `configure_dll_search_order`, and
-    // `LOAD_WITH_ALTERED_SEARCH_PATH` is valid because `abs` was canonicalized and verified
-    // `abs.is_absolute()` above.
+    // `LOAD_WITH_ALTERED_SEARCH_PATH` is valid because `abs` was verified as a non-reparse-point
+    // canonical local-drive absolute file path above.
     let module =
         unsafe { LoadLibraryExW(PCWSTR(wide.as_ptr()), None, LOAD_WITH_ALTERED_SEARCH_PATH) }
             .map_err(|err| {
@@ -1835,13 +2036,14 @@ mod tests {
         fs::create_dir_all(&sys32).expect("sys32");
         let ort_dll = ort_dir.join(ORT_DLL_NAME);
         fs::write(&ort_dll, b"stub").expect("write ort");
-        let search_dirs = vec![ort_dir.clone(), cuda_bin.clone(), sys32.clone()];
+        let dep_search_dirs = vec![ort_dir.clone(), cuda_bin.clone(), sys32.clone()];
 
         // Step 1: CUDA EP not compiled into bundled ORT.
-        let step1 = run_cuda_preflight_with(&ort_dll, false, &search_dirs, |_| {
-            panic!("loader probe must never run when step 1 fails")
-        })
-        .expect_err("step 1 should fail");
+        let step1 =
+            run_cuda_preflight_with(&ort_dll, false, Some(&sys32), &dep_search_dirs, |_| {
+                panic!("loader probe must never run when step 1 fails")
+            })
+            .expect_err("step 1 should fail");
         assert_eq!(
             step1,
             "CUDA provider is not included in the bundled ONNX Runtime"
@@ -1849,7 +2051,7 @@ mod tests {
         assert!(!step1.contains("provider_bridge_ort"));
 
         // Step 2: Missing sibling provider DLLs.
-        let step2 = run_cuda_preflight_with(&ort_dll, true, &search_dirs, |_| {
+        let step2 = run_cuda_preflight_with(&ort_dll, true, Some(&sys32), &dep_search_dirs, |_| {
             panic!("loader probe must never run when step 2 fails")
         })
         .expect_err("step 2 should fail");
@@ -1872,17 +2074,19 @@ mod tests {
         )
         .expect("cuda provider pe");
 
-        // Step 3: Missing nvcuda.dll driver.
-        let step3 = run_cuda_preflight_with(&ort_dll, true, &search_dirs, |_| {
-            panic!("loader probe must never run when step 3 fails")
+        // Step 3: Missing nvcuda.dll driver in System32 (even if planted in ort_dir or cuda_bin!).
+        fs::write(ort_dir.join(NVCUDA_DLL_NAME), b"rogue-ort-nvcuda").expect("rogue ort nvcuda");
+        fs::write(cuda_bin.join(NVCUDA_DLL_NAME), b"rogue-bin-nvcuda").expect("rogue bin nvcuda");
+        let step3 = run_cuda_preflight_with(&ort_dll, true, Some(&sys32), &dep_search_dirs, |_| {
+            panic!("loader probe must never run when System32 nvcuda.dll is missing")
         })
-        .expect_err("step 3 should fail");
+        .expect_err("step 3 must reject non-System32 nvcuda.dll");
         assert_eq!(step3, "NVIDIA CUDA driver (nvcuda.dll) not found");
 
-        // Step 4: nvcuda.dll + cudart64_12.dll present, cudnn64_9.dll missing.
+        // Step 4: System32 nvcuda.dll + cudart64_12.dll present, cudnn64_9.dll missing.
         fs::write(sys32.join(NVCUDA_DLL_NAME), b"stub").expect("nvcuda");
         fs::write(cuda_bin.join("cudart64_12.dll"), b"stub").expect("cudart");
-        let step4 = run_cuda_preflight_with(&ort_dll, true, &search_dirs, |_| {
+        let step4 = run_cuda_preflight_with(&ort_dll, true, Some(&sys32), &dep_search_dirs, |_| {
             panic!("loader probe must never run when step 4 fails")
         })
         .expect_err("step 4 should fail");
@@ -1894,15 +2098,15 @@ mod tests {
         assert!(!step4.contains("cudart64_12"));
         assert!(!step4.contains("provider_bridge_ort"));
 
-        // Step 5: All DLLs present -> probes nvcuda.dll + resolved Step 4 CUDA/cuDNN DLLs
-        // (NEVER onnxruntime_providers_cuda.dll, whose C++ static initializer requires
-        // ORT Provider_SetHost() and otherwise fails with ERROR_DLL_INIT_FAILED).
+        // Step 5: All DLLs present -> probes System32 nvcuda.dll + resolved Step 4 CUDA/cuDNN DLLs
+        // (NEVER ort_dir/nvcuda.dll and NEVER onnxruntime_providers_cuda.dll).
         fs::write(cuda_bin.join("cudnn64_9.dll"), b"stub").expect("cudnn");
         let mut probed = Vec::new();
-        let step5_ok = run_cuda_preflight_with(&ort_dll, true, &search_dirs, |dll| {
-            probed.push(dll.to_path_buf());
-            Ok(())
-        });
+        let step5_ok =
+            run_cuda_preflight_with(&ort_dll, true, Some(&sys32), &dep_search_dirs, |dll| {
+                probed.push(dll.to_path_buf());
+                Ok(())
+            });
         assert!(step5_ok.is_ok());
         assert_eq!(
             probed,
@@ -1920,19 +2124,72 @@ mod tests {
             "Step 5 must never directly probe onnxruntime_providers_cuda.dll"
         );
 
-        let step5_err = run_cuda_preflight_with(&ort_dll, true, &search_dirs, |dll| {
-            if dll
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n == "cudnn64_9.dll")
-            {
-                Err("Failed to load cudnn64_9.dll: bad image".to_owned())
-            } else {
-                Ok(())
-            }
-        })
-        .expect_err("step 5 failure must propagate");
+        let step5_err =
+            run_cuda_preflight_with(&ort_dll, true, Some(&sys32), &dep_search_dirs, |dll| {
+                if dll
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n == "cudnn64_9.dll")
+                {
+                    Err("Failed to load cudnn64_9.dll: bad image".to_owned())
+                } else {
+                    Ok(())
+                }
+            })
+            .expect_err("step 5 failure must propagate");
         assert!(step5_err.contains("cudnn64_9.dll"));
+    }
+
+    #[test]
+    fn cuda_preflight_isolated_mode_and_corrupt_pe_fail_closed() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let ort_dir = root.path().join("cuda");
+        let cuda_bin = root.path().join("cuda_bin");
+        let sys32 = root.path().join("sys32");
+        fs::create_dir_all(&ort_dir).expect("ort dir");
+        fs::create_dir_all(&cuda_bin).expect("cuda_bin");
+        fs::create_dir_all(&sys32).expect("sys32");
+
+        let ort_dll = ort_dir.join(ORT_DLL_NAME);
+        fs::write(&ort_dll, b"stub").expect("write ort");
+        fs::write(ort_dir.join(ORT_PROVIDERS_SHARED_DLL_NAME), b"stub").expect("shared");
+        fs::write(
+            ort_dir.join(ORT_PROVIDERS_CUDA_DLL_NAME),
+            build_synthetic_pe(true, &["cudart64_12.dll", "cudnn64_9.dll"]),
+        )
+        .expect("cuda provider pe");
+        fs::write(sys32.join(NVCUDA_DLL_NAME), b"stub").expect("nvcuda");
+        fs::write(cuda_bin.join("cudart64_12.dll"), b"stub").expect("cudart");
+        fs::write(cuda_bin.join("cudnn64_9.dll"), b"stub").expect("cudnn");
+
+        // Isolated CUDA mode restricts Step 4/5 dependency search strictly to [ort_dir].
+        let isolated_dirs = collect_cuda_dep_search_dirs_from(
+            &ort_dir,
+            true,
+            Some(&cuda_bin),
+            std::slice::from_ref(&sys32),
+            Some(root.path()),
+        );
+        assert_eq!(isolated_dirs, vec![ort_dir.clone()]);
+        let isolated_err =
+            run_cuda_preflight_with(&ort_dll, true, Some(&sys32), &isolated_dirs, |_| {
+                panic!("isolated CUDA mode must not resolve deps from CUDA_PATH/PATH")
+            })
+            .expect_err("isolated CUDA mode must fail when deps are absent from ort_dir");
+        assert!(isolated_err.contains("cudart64_12.dll"));
+
+        // Corrupt PE header MUST fail Step 4 pre-flight (never fall through to Step 5).
+        fs::write(
+            ort_dir.join(ORT_PROVIDERS_CUDA_DLL_NAME),
+            b"not a valid pe header",
+        )
+        .expect("corrupt cuda provider dll");
+        let corrupt_pe_err =
+            run_cuda_preflight_with(&ort_dll, true, Some(&sys32), &[ort_dir, cuda_bin], |_| {
+                panic!("corrupt PE header in provider DLL must fail Step 4 before Step 5")
+            })
+            .expect_err("corrupt PE must fail Step 4");
+        assert!(corrupt_pe_err.contains("Failed to inspect onnxruntime_providers_cuda.dll"));
     }
 
     #[test]
@@ -1952,7 +2209,7 @@ mod tests {
         fs::write(&provider, b"stub").expect("provider");
 
         let targets = collect_step5_probe_targets(
-            &[ort_dir, sys32],
+            Some(&nvcuda),
             &[
                 cudart.clone(),
                 provider,
@@ -2039,7 +2296,7 @@ mod tests {
 
         for ep in [ExecutionProvider::DirectMl, ExecutionProvider::Cpu] {
             assert_eq!(
-                resolve_eligible_worker_cuda_dir(ep, Some(&corrupt_runtimes)),
+                resolve_verified_worker_cuda_dir(ep, Some(&corrupt_runtimes)),
                 None
             );
             let candidates = collect_worker_ort_dylib_candidates_from(
@@ -2058,22 +2315,145 @@ mod tests {
         }
 
         for ep in [ExecutionProvider::Auto, ExecutionProvider::Cuda] {
-            assert_eq!(resolve_eligible_worker_cuda_dir(ep, None), None);
+            assert_eq!(resolve_verified_worker_cuda_dir(ep, None), None);
             assert_eq!(
-                resolve_eligible_worker_cuda_dir(ep, Some(&missing_runtimes)),
+                resolve_verified_worker_cuda_dir(ep, Some(&missing_runtimes)),
                 None
             );
             assert_eq!(
-                resolve_eligible_worker_cuda_dir(ep, Some(&corrupt_runtimes)),
+                resolve_verified_worker_cuda_dir(ep, Some(&corrupt_runtimes)),
                 None
             );
         }
     }
 
     #[test]
+    fn worker_cuda_dir_gate_enforces_full_sha256_and_skips_directml_preload() {
+        use audex_core::hardware::{
+            CUDA_RUNTIME_MANIFEST_FILE_NAME, CudaRuntimeDllSpec, InstalledCudaDllRecord,
+            InstalledCudaRuntimeManifest,
+        };
+        use sha2::{Digest, Sha256};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let runtimes_dir = temp.path().join("runtimes");
+        let cuda_dir = cuda_runtime_dir(&runtimes_dir);
+        fs::create_dir_all(&cuda_dir).expect("mkdir cuda");
+
+        let payload = b"synthetic-ort-gpu-dll-payload".to_vec();
+        let digest_hex: &'static str = Box::leak(
+            crate::downloader::encode_hex_lower(&Sha256::digest(&payload)).into_boxed_str(),
+        );
+        let dlls = [CudaRuntimeDllSpec {
+            file_name: "onnxruntime.dll",
+            archive_id: "ort-gpu",
+            size_bytes: payload.len() as u64,
+            sha256: digest_hex,
+        }];
+        let spec = CudaRuntimePackSpec {
+            version: "synthetic-worker-gate-1",
+            archives: &[],
+            dlls: &dlls,
+        };
+
+        let ort_dll = cuda_dir.join("onnxruntime.dll");
+        fs::write(&ort_dll, &payload).expect("write dll");
+        let manifest = InstalledCudaRuntimeManifest {
+            version: spec.version.to_owned(),
+            installed_bytes: payload.len() as u64,
+            files: vec![InstalledCudaDllRecord {
+                file_name: "onnxruntime.dll".to_owned(),
+                size_bytes: payload.len() as u64,
+                sha256: digest_hex.to_owned(),
+            }],
+        };
+        manifest
+            .save_to_file_with_spec(
+                &cuda_dir.join(CUDA_RUNTIME_MANIFEST_FILE_NAME),
+                spec.version,
+                spec.dlls,
+            )
+            .expect("save manifest");
+
+        // Valid SHA-256 -> accepted for Auto / Cuda.
+        assert_eq!(
+            resolve_verified_worker_cuda_dir_with_spec(
+                ExecutionProvider::Auto,
+                Some(&runtimes_dir),
+                spec
+            ),
+            Some(cuda_dir.clone())
+        );
+
+        // Same-size 1-byte tamper -> rejected by full SHA-256 verification before DLL load!
+        let mut tampered = payload.clone();
+        tampered[0] ^= 0xFF;
+        fs::write(&ort_dll, &tampered).expect("tamper dll");
+        assert_eq!(
+            resolve_verified_worker_cuda_dir_with_spec(
+                ExecutionProvider::Auto,
+                Some(&runtimes_dir),
+                spec
+            ),
+            None
+        );
+
+        // Sibling DirectML.dll must NEVER be preloaded when isolated_cuda_runtime == true,
+        // and IS preloaded when isolated_cuda_runtime == false.
+        let dml_sibling = cuda_dir.join(DIRECTML_DLL_NAME);
+        fs::write(&dml_sibling, b"stub-dml").expect("write dml");
+        assert_eq!(sibling_directml_preload_path(&ort_dll, true), None);
+        assert_eq!(
+            sibling_directml_preload_path(&ort_dll, false),
+            Some(dml_sibling)
+        );
+    }
+
+    #[test]
+    fn convtasnet_live_ep_plan_routes_auto_cuda_then_directml_then_cpu() {
+        // Auto + CUDA pre-flight OK -> CUDA (no spurious DirectML attempt on onnxruntime-gpu!).
+        let (plan, sec) = resolve_convtasnet_ep_plan(ExecutionProvider::Auto, true, false);
+        assert_eq!(plan.primary_ep, ExecutionProvider::Cuda);
+        assert_eq!(sec, None);
+
+        let (plan, sec) = resolve_convtasnet_ep_plan(ExecutionProvider::Auto, true, true);
+        assert_eq!(plan.primary_ep, ExecutionProvider::Cuda);
+        assert_eq!(sec, Some(ExecutionProvider::DirectMl));
+
+        // Auto + CUDA unavailable + DirectML available -> DirectML.
+        let (plan, sec) = resolve_convtasnet_ep_plan(ExecutionProvider::Auto, false, true);
+        assert_eq!(plan.primary_ep, ExecutionProvider::DirectMl);
+        assert!(plan.disable_mem_pattern);
+        assert!(plan.sequential_execution);
+        assert_eq!(sec, None);
+
+        // Auto + neither GPU EP available -> CPU cleanly.
+        let (plan, sec) = resolve_convtasnet_ep_plan(ExecutionProvider::Auto, false, false);
+        assert_eq!(plan.primary_ep, ExecutionProvider::Cpu);
+        assert_eq!(sec, None);
+
+        // Explicit Cuda -> CUDA with optional DirectML secondary fallback.
+        let (plan, sec) = resolve_convtasnet_ep_plan(ExecutionProvider::Cuda, false, true);
+        assert_eq!(plan.primary_ep, ExecutionProvider::Cuda);
+        assert_eq!(sec, Some(ExecutionProvider::DirectMl));
+        let (plan, sec) = resolve_convtasnet_ep_plan(ExecutionProvider::Cuda, false, false);
+        assert_eq!(plan.primary_ep, ExecutionProvider::Cuda);
+        assert_eq!(sec, None);
+
+        // Explicit DirectMl and Cpu.
+        let (plan, sec) = resolve_convtasnet_ep_plan(ExecutionProvider::DirectMl, true, true);
+        assert_eq!(plan.primary_ep, ExecutionProvider::DirectMl);
+        assert_eq!(sec, None);
+        let (plan, sec) = resolve_convtasnet_ep_plan(ExecutionProvider::Cpu, true, true);
+        assert_eq!(plan.primary_ep, ExecutionProvider::Cpu);
+        assert_eq!(sec, None);
+    }
+
+    #[test]
     fn cuda_dll_search_dirs_follow_expected_priority_and_ignore_blanks() {
-        let dirs = collect_cuda_dll_search_dirs_from(
+        let dirs = collect_cuda_dep_search_dirs_from(
             Path::new("C:/Audex"),
+            false,
             Some(Path::new("C:/CUDA/v12.6")),
             &[
                 PathBuf::from(""),
@@ -2091,6 +2471,20 @@ mod tests {
                 PathBuf::from("C:/Tools/cuDNN/bin"),
                 PathBuf::from("C:/Windows/System32"),
             ]
+        );
+
+        let isolated = collect_cuda_dep_search_dirs_from(
+            Path::new("C:/Users/alice/AppData/Local/Audex/runtimes/cuda"),
+            true,
+            Some(Path::new("C:/CUDA/v12.6")),
+            &[PathBuf::from("C:/Tools/cuDNN/bin")],
+            Some(Path::new("C:/Windows")),
+        );
+        assert_eq!(
+            isolated,
+            vec![PathBuf::from(
+                "C:/Users/alice/AppData/Local/Audex/runtimes/cuda"
+            )]
         );
     }
 
@@ -2170,6 +2564,50 @@ mod tests {
             PathBuf::from(
                 r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\onnxruntime_providers_cuda.dll"
             )
+        );
+
+        // Strict canonical local-drive validator rejects UNC, Volume GUID, and device paths.
+        assert!(
+            validate_canonical_local_drive_path(
+                Path::new(r"\\?\C:\Program Files\Audex\cudnn64_9.dll"),
+                "cudnn64_9.dll"
+            )
+            .is_ok()
+        );
+        for unsafe_canonical in [
+            r"\\?\UNC\server\share\cudnn64_9.dll",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\cudnn64_9.dll",
+            r"\\.\PhysicalDrive0",
+            r"\\server\share\cudnn64_9.dll",
+            r"relative\cudnn64_9.dll",
+        ] {
+            assert!(
+                validate_canonical_local_drive_path(Path::new(unsafe_canonical), "cudnn64_9.dll")
+                    .is_err(),
+                "unsafe canonical path '{unsafe_canonical}' must be rejected before LoadLibraryExW/SetDllDirectoryW"
+            );
+        }
+
+        // NTFS junction directory must be rejected by resolve_verified_dll_directory.
+        let temp = tempfile::tempdir().expect("tempdir");
+        let real_dir = temp.path().join("real_cuda");
+        fs::create_dir_all(&real_dir).expect("mkdir real_cuda");
+        let junction_dir = temp.path().join("junction_cuda");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction_dir.to_string_lossy(),
+                &real_dir.to_string_lossy(),
+            ])
+            .status()
+            .expect("spawn mklink /J");
+        assert!(status.success());
+        assert!(resolve_verified_dll_directory(&real_dir).is_ok());
+        assert!(
+            resolve_verified_dll_directory(&junction_dir).is_err(),
+            "NTFS junction must be rejected before SetDllDirectoryW"
         );
     }
 

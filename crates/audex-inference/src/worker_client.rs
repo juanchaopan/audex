@@ -202,8 +202,8 @@ pub struct ActiveWorkerInfo {
     pub separation_active: bool,
 }
 
-/// Outcome of an initial worker `Init` handshake used to decide whether an `Auto`-mode
-/// isolated CUDA worker should be shut down and respawned on bundled `DirectML`.
+/// Outcome of an initial worker `Init` handshake used to decide whether an isolated CUDA
+/// worker (`Auto` or explicit `Cuda`) should be shut down and respawned on bundled `DirectML`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutoCudaInitOutcome {
     /// Worker reported `Ready` with `active_ep` and whether an internal fallback reason was set.
@@ -213,37 +213,51 @@ pub enum AutoCudaInitOutcome {
     },
     /// Worker returned a `WorkerResponse::Error` during `Init`.
     InitError { recoverable: bool },
+    /// Worker exited abruptly (EOF or pipe disconnect) before reporting `Ready`.
+    InitCrash,
 }
 
-/// Pure, deterministic decision helper for `Auto`-mode isolated CUDA -> bundled `DirectML`
-/// parent fallback respawn (Spike #37 / ADR 0020).
-///
-/// Because `onnxruntime-gpu 1.24.4` reports `CUDA=true, DirectML=false`, an isolated CUDA
-/// worker cannot fall back to `DirectML` in-process. When the parent started a worker with
-/// `requested_ep == ExecutionProvider::Auto` and a verified CUDA runtime pack installed, and
-/// that isolated CUDA worker either failed `Init` with a recoverable CUDA/GPU error or fell
-/// back to `CPU` after CUDA init failed while `DirectML` is available locally, returns `true`
-/// so the parent shuts down the CUDA worker and respawns a fresh worker pinned to bundled
-/// `DirectML` (`runtimes_dir: None`).
-pub fn should_respawn_auto_cuda_worker_on_directml(
+fn is_directml_respawn_candidate(
     requested_ep: ExecutionProvider,
-    cuda_pack_installed: bool,
-    profile_uses_gpu_in_auto: bool,
+    profile_uses_gpu: bool,
     outcome: AutoCudaInitOutcome,
-    directml_available: bool,
 ) -> bool {
-    if requested_ep != ExecutionProvider::Auto || !cuda_pack_installed || !directml_available {
+    if !matches!(
+        requested_ep,
+        ExecutionProvider::Auto | ExecutionProvider::Cuda
+    ) {
         return false;
     }
     match outcome {
+        AutoCudaInitOutcome::InitCrash => true,
         AutoCudaInitOutcome::InitError { recoverable } => recoverable,
         AutoCudaInitOutcome::Ready {
             active_ep,
             had_fallback_reason,
-        } => {
-            active_ep == ExecutionProvider::Cpu && (had_fallback_reason || profile_uses_gpu_in_auto)
-        }
+        } => active_ep == ExecutionProvider::Cpu && (had_fallback_reason || profile_uses_gpu),
     }
+}
+
+/// Pure, deterministic decision helper for isolated CUDA (`Auto` or explicit `Cuda`) -> bundled
+/// `DirectML` parent fallback respawn (Spike #37 / ADR 0020 / `.docs/design/rules.md` Section 4).
+///
+/// Because `onnxruntime-gpu 1.24.4` reports `CUDA=true, DirectML=false`, an isolated CUDA
+/// worker cannot fall back to `DirectML` in-process. When the parent started a worker with
+/// `requested_ep` in `{Auto, Cuda}` and a verified CUDA runtime pack installed, and that isolated
+/// CUDA worker either failed `Init` with a recoverable GPU error, crashed abruptly during `Init`,
+/// or fell back to `CPU` while `DirectML` is available locally, returns `true` so the parent shuts
+/// down the CUDA worker and respawns a fresh worker pinned to bundled `DirectML`
+/// (`runtimes_dir: None`).
+pub fn should_respawn_auto_cuda_worker_on_directml(
+    requested_ep: ExecutionProvider,
+    cuda_pack_installed: bool,
+    profile_uses_gpu: bool,
+    outcome: AutoCudaInitOutcome,
+    directml_available: bool,
+) -> bool {
+    cuda_pack_installed
+        && directml_available
+        && is_directml_respawn_candidate(requested_ep, profile_uses_gpu, outcome)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -815,23 +829,26 @@ impl ChildWorkerBackend {
         opts: HandshakeOptions,
         outcome: AutoCudaInitOutcome,
     ) -> bool {
-        if !opts.allow_fallback {
+        if !opts.allow_fallback || !opts.include_runtimes_dir {
             return false;
         }
-        let cuda_pack_installed = opts.include_runtimes_dir
-            && self
-                .spec
-                .runtimes_dir
-                .as_deref()
-                .is_some_and(|dir| (self.cuda_pack_checker)(dir));
-        let profile_uses_gpu_in_auto =
-            resolve_execution_provider(&config.active_model_profile, ExecutionProvider::Auto)
-                .primary_ep
+        let Some(runtimes_dir) = self.spec.runtimes_dir.as_deref() else {
+            return false;
+        };
+        let profile_uses_gpu =
+            resolve_execution_provider(&config.active_model_profile, opts.requested_ep).primary_ep
                 != ExecutionProvider::Cpu;
+        if !is_directml_respawn_candidate(opts.requested_ep, profile_uses_gpu, outcome) {
+            return false;
+        }
+        let cuda_pack_installed = (self.cuda_pack_checker)(runtimes_dir);
+        if !cuda_pack_installed {
+            return false;
+        }
         should_respawn_auto_cuda_worker_on_directml(
             opts.requested_ep,
             cuda_pack_installed,
-            profile_uses_gpu_in_auto,
+            profile_uses_gpu,
             outcome,
             (self.directml_available_checker)(),
         )
@@ -979,6 +996,12 @@ impl ChildWorkerBackend {
             }
             Ok(ReaderEvent::Eof) | Err(RecvTimeoutError::Disconnected) => {
                 pending.terminate(self.spec.shutdown_timeout, false);
+                if self.should_respawn_on_directml(config, opts, AutoCudaInitOutcome::InitCrash) {
+                    return self.respawn_auto_cuda_on_directml(
+                        config,
+                        Some("CUDA worker exited unexpectedly during initialization"),
+                    );
+                }
                 Err(PortError::Inference(
                     "inference worker exited before reporting Ready".to_owned(),
                 ))
@@ -1506,6 +1529,7 @@ mod tests {
         AutoCudaInitErrorThenDirectMl,
         AutoCudaCpuFallbackThenDirectMl,
         AutoCudaCpuFallbackThenDirectMlFailsToCpu,
+        AutoCudaInitCrashThenDirectMl,
         AutoCudaActive,
         CrashOnFirstAudioThenCpu,
         IgnoreShutdown,
@@ -1573,6 +1597,13 @@ mod tests {
                                         fallback_ep: Some(ExecutionProvider::Cpu),
                                     },
                                 );
+                                break;
+                            }
+
+                            if matches!(behavior, MockBehavior::AutoCudaInitCrashThenDirectMl)
+                                && attempt == 0
+                            {
+                                // Simulate abrupt native crash / EOF before Ready.
                                 break;
                             }
 
@@ -2109,86 +2140,92 @@ mod tests {
 
     #[test]
     fn should_respawn_auto_cuda_worker_on_directml_covers_all_combinations() {
-        // 1. Auto + CUDA pack installed + recoverable CUDA error + DirectML available -> respawn.
-        assert!(should_respawn_auto_cuda_worker_on_directml(
-            ExecutionProvider::Auto,
-            true,
-            true,
-            AutoCudaInitOutcome::InitError { recoverable: true },
-            true,
-        ));
-        // Non-recoverable Init error (e.g. missing model file) -> do NOT respawn.
-        assert!(!should_respawn_auto_cuda_worker_on_directml(
-            ExecutionProvider::Auto,
-            true,
-            true,
-            AutoCudaInitOutcome::InitError { recoverable: false },
-            true,
-        ));
+        // 1. Auto & explicit Cuda + CUDA pack installed + recoverable error or InitCrash + DirectML -> respawn.
+        for ep in [ExecutionProvider::Auto, ExecutionProvider::Cuda] {
+            assert!(should_respawn_auto_cuda_worker_on_directml(
+                ep,
+                true,
+                true,
+                AutoCudaInitOutcome::InitError { recoverable: true },
+                true,
+            ));
+            assert!(should_respawn_auto_cuda_worker_on_directml(
+                ep,
+                true,
+                true,
+                AutoCudaInitOutcome::InitCrash,
+                true,
+            ));
+            // Non-recoverable Init error (e.g. missing model file) -> do NOT respawn.
+            assert!(!should_respawn_auto_cuda_worker_on_directml(
+                ep,
+                true,
+                true,
+                AutoCudaInitOutcome::InitError { recoverable: false },
+                true,
+            ));
 
-        // 2. Auto + CUDA pack installed + Ready CPU fallback + DirectML available -> respawn.
-        assert!(should_respawn_auto_cuda_worker_on_directml(
-            ExecutionProvider::Auto,
-            true,
-            true,
-            AutoCudaInitOutcome::Ready {
-                active_ep: ExecutionProvider::Cpu,
-                had_fallback_reason: true,
-            },
-            true,
-        ));
-        assert!(should_respawn_auto_cuda_worker_on_directml(
-            ExecutionProvider::Auto,
-            true,
-            true,
-            AutoCudaInitOutcome::Ready {
-                active_ep: ExecutionProvider::Cpu,
-                had_fallback_reason: false,
-            },
-            true,
-        ));
-        // CPU-only profile (e.g. streaming-en) with no fallback reason -> do NOT respawn.
-        assert!(!should_respawn_auto_cuda_worker_on_directml(
-            ExecutionProvider::Auto,
-            true,
-            false,
-            AutoCudaInitOutcome::Ready {
-                active_ep: ExecutionProvider::Cpu,
-                had_fallback_reason: false,
-            },
-            true,
-        ));
-        // CPU-only ASR profile where an add-on GPU fallback occurred -> respawn.
-        assert!(should_respawn_auto_cuda_worker_on_directml(
-            ExecutionProvider::Auto,
-            true,
-            false,
-            AutoCudaInitOutcome::Ready {
-                active_ep: ExecutionProvider::Cpu,
-                had_fallback_reason: true,
-            },
-            true,
-        ));
+            // 2. Ready CPU fallback + DirectML available -> respawn.
+            assert!(should_respawn_auto_cuda_worker_on_directml(
+                ep,
+                true,
+                true,
+                AutoCudaInitOutcome::Ready {
+                    active_ep: ExecutionProvider::Cpu,
+                    had_fallback_reason: true,
+                },
+                true,
+            ));
+            assert!(should_respawn_auto_cuda_worker_on_directml(
+                ep,
+                true,
+                true,
+                AutoCudaInitOutcome::Ready {
+                    active_ep: ExecutionProvider::Cpu,
+                    had_fallback_reason: false,
+                },
+                true,
+            ));
+            // CPU-only profile (e.g. streaming-en) with no fallback reason -> do NOT respawn.
+            assert!(!should_respawn_auto_cuda_worker_on_directml(
+                ep,
+                true,
+                false,
+                AutoCudaInitOutcome::Ready {
+                    active_ep: ExecutionProvider::Cpu,
+                    had_fallback_reason: false,
+                },
+                true,
+            ));
+            // CPU-only ASR profile where an add-on GPU fallback occurred -> respawn.
+            assert!(should_respawn_auto_cuda_worker_on_directml(
+                ep,
+                true,
+                false,
+                AutoCudaInitOutcome::Ready {
+                    active_ep: ExecutionProvider::Cpu,
+                    had_fallback_reason: true,
+                },
+                true,
+            ));
 
-        // 3. Auto + CUDA active -> NO respawn.
-        assert!(!should_respawn_auto_cuda_worker_on_directml(
-            ExecutionProvider::Auto,
-            true,
-            true,
-            AutoCudaInitOutcome::Ready {
-                active_ep: ExecutionProvider::Cuda,
-                had_fallback_reason: false,
-            },
-            true,
-        ));
+            // 3. CUDA active -> NO respawn.
+            assert!(!should_respawn_auto_cuda_worker_on_directml(
+                ep,
+                true,
+                true,
+                AutoCudaInitOutcome::Ready {
+                    active_ep: ExecutionProvider::Cuda,
+                    had_fallback_reason: false,
+                },
+                true,
+            ));
+        }
 
-        // 4. DirectMl / Cpu / Cuda explicit -> NEVER Auto respawn.
-        for ep in [
-            ExecutionProvider::DirectMl,
-            ExecutionProvider::Cpu,
-            ExecutionProvider::Cuda,
-        ] {
+        // 4. DirectMl / Cpu explicit -> NEVER respawn onto DirectML.
+        for ep in [ExecutionProvider::DirectMl, ExecutionProvider::Cpu] {
             for outcome in [
+                AutoCudaInitOutcome::InitCrash,
                 AutoCudaInitOutcome::InitError { recoverable: true },
                 AutoCudaInitOutcome::Ready {
                     active_ep: ExecutionProvider::Cpu,
@@ -2197,98 +2234,200 @@ mod tests {
             ] {
                 assert!(
                     !should_respawn_auto_cuda_worker_on_directml(ep, true, true, outcome, true),
-                    "explicit {ep:?} must never trigger Auto respawn"
+                    "explicit {ep:?} must never trigger DirectML respawn"
                 );
             }
         }
 
         // 5. CUDA pack not installed OR DirectML unavailable -> NO respawn.
-        for (pack_installed, dml_available) in [(false, true), (true, false), (false, false)] {
-            for outcome in [
-                AutoCudaInitOutcome::InitError { recoverable: true },
-                AutoCudaInitOutcome::Ready {
-                    active_ep: ExecutionProvider::Cpu,
-                    had_fallback_reason: true,
-                },
-            ] {
-                assert!(!should_respawn_auto_cuda_worker_on_directml(
-                    ExecutionProvider::Auto,
-                    pack_installed,
-                    true,
-                    outcome,
-                    dml_available,
-                ));
+        for ep in [ExecutionProvider::Auto, ExecutionProvider::Cuda] {
+            for (pack_installed, dml_available) in [(false, true), (true, false), (false, false)] {
+                for outcome in [
+                    AutoCudaInitOutcome::InitCrash,
+                    AutoCudaInitOutcome::InitError { recoverable: true },
+                    AutoCudaInitOutcome::Ready {
+                        active_ep: ExecutionProvider::Cpu,
+                        had_fallback_reason: true,
+                    },
+                ] {
+                    assert!(!should_respawn_auto_cuda_worker_on_directml(
+                        ep,
+                        pack_installed,
+                        true,
+                        outcome,
+                        dml_available,
+                    ));
+                }
             }
         }
     }
 
     #[test]
-    fn auto_mode_cuda_worker_init_error_and_cpu_fallback_respawn_on_bundled_directml() {
-        for behavior in [
-            MockBehavior::AutoCudaInitErrorThenDirectMl,
-            MockBehavior::AutoCudaCpuFallbackThenDirectMl,
-        ] {
-            let spawns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let launcher = MockLauncher::new(behavior, Arc::clone(&spawns));
-            let requested_eps = Arc::clone(&launcher.requested_eps);
-            let requested_runtimes_dirs = Arc::clone(&launcher.requested_runtimes_dirs);
-            let runtimes_dir = PathBuf::from("C:/Audex/runtimes");
-            let spec = WorkerLaunchSpec::custom("mock-worker", vec![], PathBuf::from("C:/models"))
-                .with_runtimes_dir(runtimes_dir.clone());
-            let mut backend = ChildWorkerBackend::with_launcher_and_probes(
-                spec,
-                Box::new(launcher),
-                Box::new(|_| true),
-                Box::new(|| true),
-            );
+    fn auto_and_explicit_cuda_init_error_cpu_fallback_and_eof_crash_respawn_on_bundled_directml() {
+        for requested_ep in [ExecutionProvider::Auto, ExecutionProvider::Cuda] {
+            for behavior in [
+                MockBehavior::AutoCudaInitErrorThenDirectMl,
+                MockBehavior::AutoCudaCpuFallbackThenDirectMl,
+                MockBehavior::AutoCudaInitCrashThenDirectMl,
+            ] {
+                let spawns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let launcher = MockLauncher::new(behavior, Arc::clone(&spawns));
+                let requested_eps = Arc::clone(&launcher.requested_eps);
+                let requested_runtimes_dirs = Arc::clone(&launcher.requested_runtimes_dirs);
+                let runtimes_dir = PathBuf::from("C:/Audex/runtimes");
+                let spec =
+                    WorkerLaunchSpec::custom("mock-worker", vec![], PathBuf::from("C:/models"))
+                        .with_runtimes_dir(runtimes_dir.clone());
+                let mut backend = ChildWorkerBackend::with_launcher_and_probes(
+                    spec,
+                    Box::new(launcher),
+                    Box::new(|_| true),
+                    Box::new(|| true),
+                );
 
-            let mut config = AppConfig {
-                execution_provider: ExecutionProvider::Auto,
-                ..AppConfig::default()
-            };
-            config
-                .set_active_model_profile("whisper-large-v3-fp32-gpu")
-                .expect("whisper large v3");
+                let mut config = AppConfig {
+                    execution_provider: requested_ep,
+                    ..AppConfig::default()
+                };
+                config
+                    .set_active_model_profile("whisper-large-v3-fp32-gpu")
+                    .expect("whisper large v3");
 
-            backend
-                .ensure_started(&config)
-                .expect("auto CUDA fallback respawns on DirectML");
-            assert_eq!(spawns.load(Ordering::SeqCst), 2);
-            assert_eq!(
-                backend.active_info().map(|info| info.active_ep),
-                Some(ExecutionProvider::DirectMl)
-            );
-            assert_eq!(
-                *requested_eps.lock().expect("eps"),
-                vec![ExecutionProvider::Auto, ExecutionProvider::DirectMl]
-            );
-            assert_eq!(
-                *requested_runtimes_dirs.lock().expect("runtimes_dirs"),
-                vec![Some(runtimes_dir), None],
-                "respawned DirectML worker must receive runtimes_dir: None so it loads bundled DirectML"
-            );
+                backend
+                    .ensure_started(&config)
+                    .expect("CUDA fallback/crash respawns on DirectML");
+                assert_eq!(spawns.load(Ordering::SeqCst), 2);
+                assert_eq!(
+                    backend.active_info().map(|info| info.active_ep),
+                    Some(ExecutionProvider::DirectMl)
+                );
+                assert_eq!(
+                    *requested_eps.lock().expect("eps"),
+                    vec![requested_ep, ExecutionProvider::DirectMl]
+                );
+                assert_eq!(
+                    *requested_runtimes_dirs.lock().expect("runtimes_dirs"),
+                    vec![Some(runtimes_dir), None],
+                    "respawned DirectML worker must receive runtimes_dir: None so it loads bundled DirectML"
+                );
 
-            let notice = backend
-                .take_fallback_notice()
-                .expect("must surface ONE concise fallback notice");
-            assert!(
-                notice.contains("DirectML"),
-                "fallback notice must name DirectML: {notice}"
-            );
-            assert!(
-                !notice.contains("continuing on CPU"),
-                "DirectML fallback notice must not contain stale CPU wording: {notice}"
-            );
-            assert!(backend.take_fallback_notice().is_none());
+                let notice = backend
+                    .take_fallback_notice()
+                    .expect("must surface ONE concise fallback notice");
+                assert!(
+                    notice.contains("DirectML"),
+                    "fallback notice must name DirectML: {notice}"
+                );
+                assert!(
+                    !notice.contains("continuing on CPU"),
+                    "DirectML fallback notice must not contain stale CPU wording: {notice}"
+                );
+                assert!(backend.take_fallback_notice().is_none());
 
-            // Subsequent ensure_started with unchanged Auto config reuses the DirectML worker.
-            backend
-                .ensure_started(&config)
-                .expect("reuses DirectML fallback worker");
-            assert_eq!(spawns.load(Ordering::SeqCst), 2);
+                // Subsequent ensure_started with unchanged config reuses the DirectML worker.
+                backend
+                    .ensure_started(&config)
+                    .expect("reuses DirectML fallback worker");
+                assert_eq!(spawns.load(Ordering::SeqCst), 2);
 
-            backend.shutdown_worker().expect("shutdown");
+                backend.shutdown_worker().expect("shutdown");
+            }
         }
+    }
+
+    #[test]
+    fn should_respawn_on_directml_short_circuits_before_expensive_hardware_probes() {
+        let pack_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dml_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pack_calls_cb = Arc::clone(&pack_calls);
+        let dml_calls_cb = Arc::clone(&dml_calls);
+
+        let spawns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let launcher = MockLauncher::new(MockBehavior::AutoCudaActive, Arc::clone(&spawns));
+        let spec = WorkerLaunchSpec::custom("mock-worker", vec![], PathBuf::from("C:/models"))
+            .with_runtimes_dir(PathBuf::from("C:/Audex/runtimes"));
+        let mut backend = ChildWorkerBackend::with_launcher_and_probes(
+            spec,
+            Box::new(launcher),
+            Box::new(move |_| {
+                pack_calls_cb.fetch_add(1, Ordering::SeqCst);
+                false
+            }),
+            Box::new(move || {
+                dml_calls_cb.fetch_add(1, Ordering::SeqCst);
+                true
+            }),
+        );
+
+        let mut gpu_cfg = AppConfig {
+            execution_provider: ExecutionProvider::Auto,
+            ..AppConfig::default()
+        };
+        gpu_cfg
+            .set_active_model_profile("whisper-large-v3-fp32-gpu")
+            .expect("whisper large v3");
+
+        // When CUDA succeeds cleanly in Auto mode, NEITHER cuda_pack_checker NOR
+        // directml_available_checker should be called!
+        backend.ensure_started(&gpu_cfg).expect("CUDA active");
+        assert_eq!(pack_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(dml_calls.load(Ordering::SeqCst), 0);
+
+        // Short-circuit checks on pure conditions (zero probe calls).
+        for (opts, outcome) in [
+            (
+                HandshakeOptions {
+                    requested_ep: ExecutionProvider::Auto,
+                    allow_fallback: false,
+                    include_runtimes_dir: true,
+                },
+                AutoCudaInitOutcome::InitCrash,
+            ),
+            (
+                HandshakeOptions {
+                    requested_ep: ExecutionProvider::Auto,
+                    allow_fallback: true,
+                    include_runtimes_dir: false,
+                },
+                AutoCudaInitOutcome::InitCrash,
+            ),
+            (
+                HandshakeOptions {
+                    requested_ep: ExecutionProvider::DirectMl,
+                    allow_fallback: true,
+                    include_runtimes_dir: true,
+                },
+                AutoCudaInitOutcome::InitCrash,
+            ),
+            (
+                HandshakeOptions {
+                    requested_ep: ExecutionProvider::Auto,
+                    allow_fallback: true,
+                    include_runtimes_dir: true,
+                },
+                AutoCudaInitOutcome::InitError { recoverable: false },
+            ),
+        ] {
+            assert!(!backend.should_respawn_on_directml(&gpu_cfg, opts, outcome));
+        }
+        assert_eq!(pack_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(dml_calls.load(Ordering::SeqCst), 0);
+
+        // When pure conditions pass but cuda_pack_checker returns false, directml_available_checker
+        // must still NOT be called!
+        assert!(!backend.should_respawn_on_directml(
+            &gpu_cfg,
+            HandshakeOptions {
+                requested_ep: ExecutionProvider::Auto,
+                allow_fallback: true,
+                include_runtimes_dir: true,
+            },
+            AutoCudaInitOutcome::InitCrash,
+        ));
+        assert_eq!(pack_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(dml_calls.load(Ordering::SeqCst), 0);
+
+        backend.shutdown_worker().expect("shutdown");
     }
 
     #[test]

@@ -15,7 +15,8 @@ use audex_core::hardware::{
     CUDA_RUNTIME_ARCHIVES, CUDA_RUNTIME_DLLS, CUDA_RUNTIME_LICENSE_NOTICE,
     CUDA_RUNTIME_PACK_VERSION, CUDA_RUNTIME_TOTAL_ARCHIVE_BYTES,
     CUDA_RUNTIME_TOTAL_EXTRACTED_BYTES, InstalledCudaDllRecord, InstalledCudaRuntimeManifest,
-    extract_allowlisted_dll_name, validate_cuda_runtime_dir,
+    extract_allowlisted_dll_name, parse_safe_zip_entry_basename, validate_cuda_offline_source_dir,
+    validate_cuda_runtime_dir,
 };
 use audex_core::migrations::MigrationRunner;
 use audex_core::storage::{
@@ -523,6 +524,35 @@ fn cuda_runtime_dir_validation_rejects_unsafe_paths(#[case] raw_path: &str) {
     assert!(
         validate_cuda_runtime_dir(Path::new(raw_path)).is_err(),
         "unsafe CUDA runtime dir '{raw_path}' must be rejected"
+    );
+}
+
+#[test]
+fn cuda_offline_source_dir_and_zip_basename_enforce_security_boundaries() {
+    #[cfg(windows)]
+    assert!(validate_cuda_offline_source_dir(Path::new(r"E:\")).is_ok());
+
+    for unsafe_path in [
+        r"\\server\share\cuda",
+        r"\\?\UNC\server\share\cuda",
+        r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\cuda",
+        r"\\.\PhysicalDrive0",
+        r"E:\..\cuda",
+        "E:\\cuda\0",
+        r"E:\AUX",
+    ] {
+        assert!(
+            validate_cuda_offline_source_dir(Path::new(unsafe_path)).is_err(),
+            "unsafe offline source dir '{unsafe_path}' must be rejected"
+        );
+    }
+
+    assert!(parse_safe_zip_entry_basename("../cudart64_12.dll", false).is_err());
+    assert!(parse_safe_zip_entry_basename(r"C:\cudart64_12.dll", false).is_err());
+    assert!(parse_safe_zip_entry_basename("bin/cudart64_12.dll:stream", false).is_err());
+    assert_eq!(
+        parse_safe_zip_entry_basename("bin/12.8/cudart64_12.dll", false),
+        Ok(Some("cudart64_12.dll"))
     );
 }
 
