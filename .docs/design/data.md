@@ -129,10 +129,10 @@ The default `.msi` and `.zip` installers bundle only `onnxruntime-directml 1.24.
 | Archive | Version | Official Login-Free URL | Archive Size | Archive SHA-256 |
 |---|---|---|---:|---|
 | `Microsoft.ML.OnnxRuntime.Gpu.Windows` (NuGet) | `1.24.4` | `https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.gpu.windows/1.24.4/microsoft.ml.onnxruntime.gpu.windows.1.24.4.nupkg` | `172,417,405 B` (`164.43 MiB`) | `e897a13d318483e71e1eef91005634846201ab50bc6a582ae913dc5a6ccc0240` |
-| NVIDIA `cuda_cudart` | `12.8.90` | `https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.8.90-archive.zip` | `3,040,121 B` (`2.90 MiB`) | `4a39058fd8519444a81cfc7ae055d136f48d1a31ffa41ae255b35b2edd61e13b` |
-| NVIDIA `libcublas` | `12.8.4.1` | `https://developer.download.nvidia.com/compute/cuda/redist/libcublas/windows-x86_64/libcublas-windows-x86_64-12.8.4.1-archive.zip` | `563,661,440 B` (`537.55 MiB`) | `57a470112cec7e112c95253dde8b3c7184d795dbd92b0bde77a4cb7f8c94c8aa` |
-| NVIDIA `libcufft` | `11.3.3.83` | `https://developer.download.nvidia.com/compute/cuda/redist/libcufft/windows-x86_64/libcufft-windows-x86_64-11.3.3.83-archive.zip` | `190,567,679 B` (`181.74 MiB`) | `cc6e0ba958cf23387b462017a24464c72bd901549046133f3d1ebcc3d7444c90` |
-| NVIDIA `cudnn` (CUDA 12) | `9.10.2.21` | `https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/windows-x86_64/cudnn-windows-x86_64-9.10.2.21_cuda12-archive.zip` | `683,334,032 B` (`651.68 MiB`) | `c1a4567d822ebda7373fa1f19255dff4942302de741f830160b6c7d1fb31af23` |
+| NVIDIA `cuda_cudart` | `12.8.90` | `https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.8.90-archive.zip` | `3,037,735 B` (`2.90 MiB`) | `4a39058fd8519444a81cfc7ae055d136f48d1a31ffa41ae255b35b2edd61e13b` |
+| NVIDIA `libcublas` | `12.8.4.1` | `https://developer.download.nvidia.com/compute/cuda/redist/libcublas/windows-x86_64/libcublas-windows-x86_64-12.8.4.1-archive.zip` | `563,660,944 B` (`537.55 MiB`) | `57a470112cec7e112c95253dde8b3c7184d795dbd92b0bde77a4cb7f8c94c8aa` |
+| NVIDIA `libcufft` | `11.3.3.83` | `https://developer.download.nvidia.com/compute/cuda/redist/libcufft/windows-x86_64/libcufft-windows-x86_64-11.3.3.83-archive.zip` | `190,568,498 B` (`181.74 MiB`) | `cc6e0ba958cf23387b462017a24464c72bd901549046133f3d1ebcc3d7444c90` |
+| NVIDIA `cudnn` (CUDA 12) | `9.10.2.21` | `https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/windows-x86_64/cudnn-windows-x86_64-9.10.2.21_cuda12-archive.zip` | `683,336,095 B` (`651.68 MiB`) | `c1a4567d822ebda7373fa1f19255dff4942302de741f830160b6c7d1fb31af23` |
 
 ### Pinned Extracted DLLs (`14` DLLs, `1,983.55 MiB` / `2,079,901,176 B`; omits `269.36 MiB` `cudnn_adv64_9.dll`)
 
@@ -164,4 +164,4 @@ The default `.msi` and `.zip` installers bundle only `onnxruntime-directml 1.24.
 - `CudaRuntimeState`: `NotInstalled`, `Installing { stage: String, archive_index: usize, archive_count: usize, bytes_downloaded: u64, total_bytes: Option<u64> }`, `Ready { version: String, installed_bytes: u64 }`, `Error(String)`.
 - `HardwareProbeResult`: `{ adapters: Vec<GpuAdapterInfo>, has_nvidia_gpu: bool, has_nvidia_driver: bool, directml_available: bool, cuda_runtime: CudaRuntimeState }`.
 
-Last changed: #38 (2026-12-26)
+Last changed: #42 (2026-12-28)
