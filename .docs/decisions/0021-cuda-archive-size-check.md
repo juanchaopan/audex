@@ -31,7 +31,7 @@ The CUDA runtime pack installer and offline importer reject an archive whose byt
 ## Reasons
 
 - The check compares against the only authoritative source, at the moment a wrong value would enter the code.
-- Response headers are enough to learn the size, so the 1.54 GiB pack is never downloaded in CI.
+- Response headers are enough to learn the size, so the 1.50 GiB pack is never downloaded in CI.
 
 ## Costs
 
