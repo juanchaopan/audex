@@ -47,7 +47,7 @@
 
 - Active downloads write to `<file>.part` and verify SHA-256 before atomic rename to the final filename. Large multi-gigabyte external-weight artifacts (`encoder_model.onnx_data`, `decoder_model_merged.onnx_data`) are streamed and verified against their exact pinned `size_bytes` (`u64`) and `sha256` directly in the flat profile directory so ONNX Runtime resolves external weights cleanly without subdirectories.
 - Canceled or failed downloads delete `.part` files immediately without touching existing installed models.
-- `Rebuild Cache` removes all subdirectories under a marked model cache directory (`%LOCALAPPDATA%\Audex\models\`) and recreates `.audex-cache-marker`. It intentionally leaves `%LOCALAPPDATA%\Audex\runtimes\cuda\` untouched so clearing model caches does not accidentally delete a `1.54 GiB` CUDA runtime pack.
+- `Rebuild Cache` removes all subdirectories under a marked model cache directory (`%LOCALAPPDATA%\Audex\models\`) and recreates `.audex-cache-marker`. It intentionally leaves `%LOCALAPPDATA%\Audex\runtimes\cuda\` untouched so clearing model caches does not accidentally delete a CUDA runtime pack that takes a `1.50 GiB` download to restore.
 - The speaker diarization add-on retains its catalog directory ID `remote-diarization-pack` so existing user caches remain valid without re-downloading.
 
 ## 3. Pinned Model Catalog (from Spikes `#3`, `#21`, & `#31`)
@@ -134,7 +134,7 @@ The default `.msi` and `.zip` installers bundle only `onnxruntime-directml 1.24.
 | NVIDIA `libcufft` | `11.3.3.83` | `https://developer.download.nvidia.com/compute/cuda/redist/libcufft/windows-x86_64/libcufft-windows-x86_64-11.3.3.83-archive.zip` | `190,568,498 B` (`181.74 MiB`) | `cc6e0ba958cf23387b462017a24464c72bd901549046133f3d1ebcc3d7444c90` |
 | NVIDIA `cudnn` (CUDA 12) | `9.10.2.21` | `https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/windows-x86_64/cudnn-windows-x86_64-9.10.2.21_cuda12-archive.zip` | `683,336,095 B` (`651.68 MiB`) | `c1a4567d822ebda7373fa1f19255dff4942302de741f830160b6c7d1fb31af23` |
 
-### Pinned Extracted DLLs (`14` DLLs, `1,983.55 MiB` / `2,079,901,176 B`; omits `269.36 MiB` `cudnn_adv64_9.dll`)
+### Pinned Extracted DLLs (`14` DLLs, `1,983.55 MiB` / `2,079,903,056 B`; omits `269.36 MiB` `cudnn_adv64_9.dll`)
 
 | DLL Filename | Source Archive | Extracted Size | Extracted SHA-256 |
 |---|---|---:|---|

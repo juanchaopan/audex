@@ -103,9 +103,9 @@ Worker -> Parent (`WorkerResponse`):
     - Compact **CUDA Runtime Pack** row (directly below `Execution Provider`, above `Auto-Listen VAD`):
       - Non-NVIDIA system: shows `Unavailable on non-NVIDIA GPU` + `Requires NVIDIA GPU` pill (no `Install` button).
       - NVIDIA system, driver missing: shows `NVIDIA driver >= 528.33 required (nvcuda.dll not found)` + `Import Offline Folder…` disabled / `Install` disabled.
-      - NVIDIA system, not installed: shows `Not installed (~1.54 GB download / 1.98 GB disk)` with inline license notice (`Official NuGet & NVIDIA Redist · Subject to MIT & NVIDIA CUDA / cuDNN EULAs · Never downloads automatically`) and explicit `Install` (`UiEvent::InstallCudaRuntime`) + `Import Offline Folder…` (`UiEvent::ImportCudaRuntimeOffline(PathBuf)`) buttons.
-      - NVIDIA system, installing: shows active archive stage (`Downloading archive N/5 (...)` or `Extracting & verifying SHA-256...`), progress bar (`XX% · downloaded / 1.54 GB`), and `Cancel` (`UiEvent::CancelCudaRuntimeInstall`) button.
-      - NVIDIA system, ready: shows `Ready (1.98 GB · ORT 1.24.4 + CUDA 12.8 / cuDNN 9)` with `Delete` (`UiEvent::DeleteCudaRuntime`) button.
+      - NVIDIA system, not installed: shows `Not installed (~1.50 GB download / 1.94 GB disk)` with inline license notice (`Official NuGet & NVIDIA Redist · Subject to MIT & NVIDIA CUDA / cuDNN EULAs · Never downloads automatically`) and explicit `Install` (`UiEvent::InstallCudaRuntime`) + `Import Offline Folder…` (`UiEvent::ImportCudaRuntimeOffline(PathBuf)`) buttons.
+      - NVIDIA system, installing: shows active archive stage (`Downloading archive N/5 (...)` or `Extracting & verifying SHA-256...`), progress bar (`XX% · downloaded / 1.50 GB`), and `Cancel` (`UiEvent::CancelCudaRuntimeInstall`) button.
+      - NVIDIA system, ready: shows `Ready (1.94 GB · ORT 1.24.4 + CUDA 12.8 / cuDNN 9)` with `Delete` (`UiEvent::DeleteCudaRuntime`) button.
       - NVIDIA system, error: shows concise inline error message with `Retry` (`UiEvent::InstallCudaRuntime`) and `Import Offline Folder…` buttons.
   - **Two-list `Settings -> Models` contract**:
     - Compact top `Auto-Listen VAD` status row displays `Silero VAD v6.3` state (`Ready`, `Downloading (N%)`, or `Error: <reason>`) with a `Retry` button emitting `UiEvent::DownloadModel("silero-vad-v6.3")`; `silero-vad-v6.3` never appears in either model list.
@@ -152,4 +152,4 @@ Worker -> Parent (`WorkerResponse`):
   - `Import Offline Folder…` inspects the selected local folder without making any network calls: if all 14 allowlisted `.dll` files exist in the folder, it copies and SHA-256-verifies them into staging; otherwise if the 5 pinned `.nupkg`/`.zip` archive filenames exist, it verifies their archive SHA-256s, extracts the 14 allowlisted DLLs, and verifies each DLL's SHA-256 before atomic promotion.
   - `Delete` removes `%LOCALAPPDATA%\Audex\runtimes\cuda\` cleanly after the runtime shuts down any active `--inference-worker` holding CUDA DLL locks, never touching `%LOCALAPPDATA%\Audex\models\`, system `PATH`, or `C:\Program Files\Audex\`.
 
-Last changed: #38 (2026-12-26)
+Last changed: #42 (2026-12-28)
