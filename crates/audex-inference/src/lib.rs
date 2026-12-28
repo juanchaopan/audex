@@ -9,6 +9,8 @@
 //! isolated user-initiated [`downloader`] module.
 
 pub mod asr;
+#[cfg(test)]
+mod cuda_archive_sizes;
 pub mod cuda_runtime;
 pub mod diarization;
 pub mod downloader;

@@ -27,7 +27,8 @@ Always use the root `Taskfile.yml` commands rather than ad-hoc invocations:
 | `task lint` | Run Clippy (`-D warnings`) and unused-dependency check (`cargo machete`) |
 | `task typecheck` | Run strict warning-free type checking (`cargo check --workspace --all-targets`) |
 | `task build` | Build the workspace (`cargo build --workspace`) |
-| `task check` | Run all static checks (`format`, `lint`, `typecheck`, `check-deny`, `check-dup`, `check-secrets`, `check-docs`, `check-workflows`) |
+| `task check` | Run all static checks (`format`, `lint`, `typecheck`, `check-deny`, `check-dup`, `check-secrets`, `check-docs`, `check-workflows`, `check-cuda-pins`) |
+| `task check-cuda-pins` | Check pinned CUDA archive sizes against the official servers (needs the network) |
 | `task test-unit` | Run unit and property tests (`cargo nextest run --workspace --lib`) |
 | `task test-component` | Run Direct2D WARP offscreen component and screenshot baseline tests |
 | `task test-integration` | Run cross-crate pipeline integration tests |
