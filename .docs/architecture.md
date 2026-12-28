@@ -221,6 +221,7 @@ Git hooks are managed via native Git `core.hooksPath` pointing to `.githooks/` (
 | Secret leaks | `gitleaks` + GitHub native secret scanning & push protection | Runs locally on staged files and in CI. |
 | Licenses | `cargo-deny licenses` | Enforces permissive OSI license allowlist (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `MPL-2.0`, `Zlib`, `Unicode-3.0`, `CC0-1.0`, `OpenSSL`). |
 | Container & deployment config | Skipped for containers/IaC (no Docker/cloud infra); `actionlint` + `zizmor` for `.github/workflows/*.yml` | Validates GitHub Actions syntax, shell scripts, and workflow security. |
+| Pinned CUDA archive sizes | Rust network test in `audex-inference` (`task check-cuda-pins`) | Compares every pinned CUDA runtime pack archive size with the size its official server reports, reading response headers only and retrying on network errors. Skipped by the ordinary test commands, which stay offline. |
 | Commit message format | `scripts/check-commit-msg.ps1` (Conventional Commits + `#N` issue reference + commit type matches branch) | Enforced in `commit-msg` hook and PR CI (`pr-title` / commit check). |
 | Step check | `scripts/check-step.ps1` (`Step: <step>` trailer validated against changed file paths) | Enforced in `commit-msg` hook and PR CI (`step-check`). |
 | Document format | `rumdl` | Pure Rust Markdown linter compatible with markdownlint rules; covers `.docs/**/*.md` and root `*.md`. |
@@ -266,6 +267,7 @@ No staging environment exists, so six timings are active. Public GitHub reposito
 | Commit message format & `step-check` | Yes (`commit-msg`) | — | Yes | Yes | — | Yes |
 | Type check (`rustc`), Compile & build | — | Yes | Yes | Yes (incl. `--release`) | Yes (incl. `--release`) | Yes (incl. `.zip` + `.msi`) |
 | Architecture rules (`cargo-deny bans` + workspace), Duplicate code (`jscpd`), SCA (`cargo-deny advisories`), Licenses (`cargo-deny licenses`), SAST (`CodeQL`) | — | — | Yes (excl. GitHub CodeQL) | Yes | Yes | Yes |
+| Pinned CUDA archive sizes (`task check-cuda-pins`) | — | — | Yes | Yes (step in an existing required Windows job) | Yes | Yes |
 | AI simplification, AI review (`max`), AI security review | — | — | Yes | — | — | — |
 | `pr-title` & `risk-gate` | — | — | — | Yes | — | Yes |
 | Unit tests | — | Yes | Yes | Yes | Yes | Yes |
@@ -317,4 +319,4 @@ No staging environment exists, so six timings are active. Public GitHub reposito
 - **Custom secrets**: None required (no CI AI reviewer API key, no cloud deployment credentials, no external test accounts). Built-in `GITHUB_TOKEN` with least-privilege job permissions handles PR risk labeling, `risk-gate`, CodeQL SARIF upload, and GitHub Releases asset publishing.
 - **External test accounts**: None.
 
-Last changed: #38 (2026-12-26)
+Last changed: #42 (2026-12-28)
