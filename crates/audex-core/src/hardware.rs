@@ -378,7 +378,7 @@ pub const CUDA_RUNTIME_ARCHIVES: &[CudaRuntimeArchiveSpec] = &[
         version: "12.8.90",
         file_name: "cuda_cudart-windows-x86_64-12.8.90-archive.zip",
         url: "https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-12.8.90-archive.zip",
-        size_bytes: 3_040_121,
+        size_bytes: 3_037_735,
         sha256: "4a39058fd8519444a81cfc7ae055d136f48d1a31ffa41ae255b35b2edd61e13b",
     },
     CudaRuntimeArchiveSpec {
@@ -387,7 +387,7 @@ pub const CUDA_RUNTIME_ARCHIVES: &[CudaRuntimeArchiveSpec] = &[
         version: "12.8.4.1",
         file_name: "libcublas-windows-x86_64-12.8.4.1-archive.zip",
         url: "https://developer.download.nvidia.com/compute/cuda/redist/libcublas/windows-x86_64/libcublas-windows-x86_64-12.8.4.1-archive.zip",
-        size_bytes: 563_661_440,
+        size_bytes: 563_660_944,
         sha256: "57a470112cec7e112c95253dde8b3c7184d795dbd92b0bde77a4cb7f8c94c8aa",
     },
     CudaRuntimeArchiveSpec {
@@ -396,7 +396,7 @@ pub const CUDA_RUNTIME_ARCHIVES: &[CudaRuntimeArchiveSpec] = &[
         version: "11.3.3.83",
         file_name: "libcufft-windows-x86_64-11.3.3.83-archive.zip",
         url: "https://developer.download.nvidia.com/compute/cuda/redist/libcufft/windows-x86_64/libcufft-windows-x86_64-11.3.3.83-archive.zip",
-        size_bytes: 190_567_679,
+        size_bytes: 190_568_498,
         sha256: "cc6e0ba958cf23387b462017a24464c72bd901549046133f3d1ebcc3d7444c90",
     },
     CudaRuntimeArchiveSpec {
@@ -405,7 +405,7 @@ pub const CUDA_RUNTIME_ARCHIVES: &[CudaRuntimeArchiveSpec] = &[
         version: "9.10.2.21",
         file_name: "cudnn-windows-x86_64-9.10.2.21_cuda12-archive.zip",
         url: "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/windows-x86_64/cudnn-windows-x86_64-9.10.2.21_cuda12-archive.zip",
-        size_bytes: 683_334_032,
+        size_bytes: 683_336_095,
         sha256: "c1a4567d822ebda7373fa1f19255dff4942302de741f830160b6c7d1fb31af23",
     },
 ];
