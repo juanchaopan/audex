@@ -28,7 +28,7 @@ Always use the root `Taskfile.yml` commands rather than ad-hoc invocations:
 | `task typecheck` | Run strict warning-free type checking (`cargo check --workspace --all-targets`) |
 | `task build` | Build the workspace (`cargo build --workspace`) |
 | `task check` | Run all static checks (`format`, `lint`, `typecheck`, `check-deny`, `check-dup`, `check-secrets`, `check-docs`, `check-workflows`, `check-pins`) |
-| `task check-pins` | Check the address and size of every pinned model file and CUDA archive against the servers (needs the network) |
+| `task check-pins` | Check the address, size and, where the server reports it, SHA-256 of every pinned model file and CUDA archive against the servers (needs the network) |
 | `task test-unit` | Run unit and property tests (`cargo nextest run --workspace --lib --bins`) |
 | `task test-component` | Run Direct2D WARP offscreen component and screenshot baseline tests |
 | `task test-integration` | Run cross-crate pipeline integration tests |

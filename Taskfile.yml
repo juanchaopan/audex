@@ -83,7 +83,7 @@ tasks:
       - zizmor .github/workflows
 
   check-pins:
-    desc: Check the address and size of every pinned model file and CUDA archive against the servers (needs the network)
+    desc: Check the address, size and, where the server reports it, SHA-256 of every pinned model file and CUDA archive against the servers (needs the network)
     cmds:
       - cargo nextest run --workspace --lib --bins --run-ignored only --no-tests fail -E 'package(audex-inference) & test(=pinned_downloads::pinned_downloads_match_servers)'
 

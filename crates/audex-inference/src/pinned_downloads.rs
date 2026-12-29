@@ -1,4 +1,5 @@
-//! Test-only check that every pinned download exists on its server with the pinned size.
+//! Test-only check that every pinned download exists on its server with the pinned size and,
+//! where the server reports it, the pinned SHA-256.
 //!
 //! It covers the files of the model catalog and the CUDA runtime archives. A pinned address that
 //! the server does not serve makes the download fail for every user. A CUDA archive must have
@@ -6,10 +7,13 @@
 //! download and the offline import of the official files fail, even when their SHA-256 matches. The
 //! check demands the exact size of both.
 //!
-//! Only the servers know the real addresses and sizes, so the check of the shipped pins needs the
-//! network: it is ignored by default and run by `task check-pins`. It reaches the servers the way
-//! the application's downloads do, through the same proxy settings and redirects, but sends `HEAD`
-//! requests only and never downloads a file.
+//! Hugging Face reports the SHA-256 of files in its large-file storage. For every other file only
+//! the address and the size are checked.
+//!
+//! Only the servers know the real files, so the check of the shipped pins needs the network: it is
+//! ignored by default and run by `task check-pins`. It reaches the servers the way the application's
+//! downloads do, through the same proxy settings and redirects, but sends `HEAD` requests only and
+//! never downloads a file.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -17,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use audex_core::catalog::default_catalog;
+use audex_core::catalog::{default_catalog, is_valid_sha256_hex};
 use audex_core::hardware::CUDA_RUNTIME_ARCHIVES;
 
 use crate::downloader::{
@@ -46,6 +50,15 @@ struct PinnedDownload {
     label: String,
     url: String,
     size_bytes: u64,
+    sha256: &'static str,
+}
+
+/// What a server reports about one file.
+#[derive(Debug)]
+struct PublishedFile {
+    size_bytes: u64,
+    /// `None` when the server reports no SHA-256.
+    sha256: Option<String>,
 }
 
 struct RequestError {
@@ -120,14 +133,21 @@ fn send_head(
         .map_err(|err| RequestError::from_ureq(err, proxy.as_deref()))
 }
 
-/// Asks once for the size of the file at `url`, following redirects.
-fn request_size(downloader: &ModelDownloader, url: &str) -> Result<u64, RequestError> {
+/// Asks once for the size and SHA-256 of the file at `url`, following redirects.
+fn request_published_file(
+    downloader: &ModelDownloader,
+    url: &str,
+) -> Result<PublishedFile, RequestError> {
     let mut current_url = url.to_owned();
+    let mut sha256 = None;
     for hop in 0..=MAX_REDIRECTS {
         let response = send_head(downloader, &current_url, hop)?;
         let status = response.status();
+        // Hugging Face sends the digest with its redirect, not with the final response.
+        sha256 = sha256.or_else(|| linked_sha256(response.headers()));
         if !is_followed_redirect(status.as_u16()) {
-            return size_from_response(&response);
+            return size_from_response(&response)
+                .map(|size_bytes| PublishedFile { size_bytes, sha256 });
         }
         current_url = response
             .headers()
@@ -142,6 +162,14 @@ fn request_size(downloader: &ModelDownloader, url: &str) -> Result<u64, RequestE
     Err(RequestError::permanent(format!(
         "server redirected more than {MAX_REDIRECTS} times"
     )))
+}
+
+/// Reads the SHA-256 from the quoted `X-Linked-ETag` header of Hugging Face. For a file outside the
+/// large-file storage the header holds a 40-digit Git blob ID instead, which is ignored.
+fn linked_sha256(headers: &ureq::http::HeaderMap) -> Option<String> {
+    let etag = headers.get("X-Linked-ETag")?.to_str().ok()?;
+    let digest = etag.trim_matches('"');
+    is_valid_sha256_hex(digest).then(|| digest.to_owned())
 }
 
 /// Reads the file size from the final response.
@@ -192,15 +220,15 @@ fn wait_before_retry(err: &RequestError, attempt: u32, retry_delay: Duration) ->
     (retry_delay * attempt).max(err.rate_limit_wait.unwrap_or_default())
 }
 
-/// Asks for the size of the file at `url`, retrying temporary failures.
-fn published_size(
+/// Asks for the size and SHA-256 of the file at `url`, retrying temporary failures.
+fn published_file(
     downloader: &ModelDownloader,
     url: &str,
     retry_delay: Duration,
-) -> Result<u64, RequestError> {
+) -> Result<PublishedFile, RequestError> {
     let mut attempt = 1;
     loop {
-        match request_size(downloader, url) {
+        match request_published_file(downloader, url) {
             Err(err) if err.is_temporary && attempt < MAX_ATTEMPTS => {
                 thread::sleep(wait_before_retry(&err, attempt, retry_delay));
                 attempt += 1;
@@ -210,9 +238,9 @@ fn published_size(
     }
 }
 
-/// Compares one pinned size with the published one and describes the problem, if there is one. Sets
-/// `is_login_refused` when the proxy refuses the login.
-fn find_size_problem(
+/// Compares one pinned download with the published file and describes in one line what is wrong, if
+/// anything is. Sets `is_login_refused` when the proxy refuses the login.
+fn find_problem(
     downloader: &ModelDownloader,
     download: &PinnedDownload,
     retry_delay: Duration,
@@ -222,12 +250,23 @@ fn find_size_problem(
         label,
         url,
         size_bytes,
+        sha256,
     } = download;
-    match published_size(downloader, url, retry_delay) {
-        Ok(published) if published == *size_bytes => None,
-        Ok(published) => Some(format!(
-            "{label}: pinned {size_bytes} bytes, server reports {published} bytes"
-        )),
+    match published_file(downloader, url, retry_delay) {
+        Ok(published) => {
+            let wrong_size = (published.size_bytes != *size_bytes).then(|| {
+                format!(
+                    "pinned {size_bytes} bytes, server reports {} bytes",
+                    published.size_bytes
+                )
+            });
+            let wrong_digest = published
+                .sha256
+                .filter(|digest| digest != sha256)
+                .map(|digest| format!("pinned SHA-256 {sha256}, server reports {digest}"));
+            let problems: Vec<_> = wrong_size.into_iter().chain(wrong_digest).collect();
+            (!problems.is_empty()).then(|| format!("{label}: {}", problems.join("; ")))
+        }
         Err(err) => {
             if err.is_refused_proxy_login {
                 is_login_refused.store(true, Ordering::Release);
@@ -240,11 +279,11 @@ fn find_size_problem(
     }
 }
 
-/// Checks every download and returns one line per problem, in the order of `downloads`.
+/// Checks every download and returns one line per failed download, in the order of `downloads`.
 ///
 /// Every download logs in to the proxy, and repeated refusals could lock the account. After a
 /// refused login no further batch starts, and its downloads are reported as not checked.
-fn find_size_problems(
+fn find_problems(
     downloader: &ModelDownloader,
     downloads: &[PinnedDownload],
     retry_delay: Duration,
@@ -261,13 +300,13 @@ fn find_size_problems(
                     .iter()
                     .map(|download| {
                         scope.spawn(move || {
-                            find_size_problem(downloader, download, retry_delay, is_login_refused)
+                            find_problem(downloader, download, retry_delay, is_login_refused)
                         })
                     })
                     .collect();
                 checks
                     .into_iter()
-                    .filter_map(|check| check.join().expect("size check thread"))
+                    .filter_map(|check| check.join().expect("download check thread"))
                     .collect::<Vec<_>>()
             })
         })
@@ -288,12 +327,14 @@ fn pinned_downloads() -> Vec<PinnedDownload> {
             label: format!("{}/{}", profile.id, file.relative_path),
             url: file.download_url(profile),
             size_bytes: file.size_bytes,
+            sha256: file.sha256,
         })
     });
     let cuda_archives = CUDA_RUNTIME_ARCHIVES.iter().map(|archive| PinnedDownload {
         label: archive.file_name.to_owned(),
         url: archive.url.to_owned(),
         size_bytes: archive.size_bytes,
+        sha256: archive.sha256,
     });
     model_files.chain(cuda_archives).collect()
 }
@@ -302,7 +343,7 @@ fn pinned_downloads() -> Vec<PinnedDownload> {
 #[ignore = "needs the network; run with `task check-pins`"]
 fn pinned_downloads_match_servers() {
     let downloads = pinned_downloads();
-    let problems = find_size_problems(
+    let problems = find_problems(
         &ModelDownloader::default(),
         &downloads,
         Duration::from_secs(1),
@@ -319,9 +360,12 @@ fn pinned_downloads_match_servers() {
 #[test]
 fn lists_every_catalog_file_and_cuda_archive() {
     let downloads = pinned_downloads();
-    let is_listed = |label: &str, url: &str, size_bytes: u64| {
+    let is_listed = |label: &str, url: &str, size_bytes: u64, sha256: &str| {
         downloads.iter().any(|download| {
-            download.label == label && download.url == url && download.size_bytes == size_bytes
+            download.label == label
+                && download.url == url
+                && download.size_bytes == size_bytes
+                && download.sha256 == sha256
         })
     };
 
@@ -331,14 +375,24 @@ fn lists_every_catalog_file_and_cuda_archive() {
         for file in profile.files {
             let label = format!("{}/{}", profile.id, file.relative_path);
             assert!(
-                is_listed(&label, &file.download_url(profile), file.size_bytes),
+                is_listed(
+                    &label,
+                    &file.download_url(profile),
+                    file.size_bytes,
+                    file.sha256
+                ),
                 "{label} is not checked"
             );
         }
     }
     for archive in CUDA_RUNTIME_ARCHIVES {
         assert!(
-            is_listed(archive.file_name, archive.url, archive.size_bytes),
+            is_listed(
+                archive.file_name,
+                archive.url,
+                archive.size_bytes,
+                archive.sha256
+            ),
             "{} is not checked",
             archive.file_name
         );
@@ -437,11 +491,15 @@ fn proxy_settings(proxy_url: &str) -> EnvProxyConfig {
     }
 }
 
+/// SHA-256 that every [`download`] pins.
+const PINNED_SHA256: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
 fn download(label: &str, url: impl Into<String>, size_bytes: u64) -> PinnedDownload {
     PinnedDownload {
         label: label.to_owned(),
         url: url.into(),
         size_bytes,
+        sha256: PINNED_SHA256,
     }
 }
 
@@ -450,7 +508,7 @@ fn find_loopback_problems(downloads: &[PinnedDownload]) -> Vec<String> {
 }
 
 fn find_proxied_problems(downloads: &[PinnedDownload], proxy: EnvProxyConfig) -> Vec<String> {
-    find_size_problems(
+    find_problems(
         &ModelDownloader::new_for_loopback_proxy_tests(Duration::from_secs(5), proxy, None),
         downloads,
         Duration::from_millis(1),
@@ -475,6 +533,53 @@ fn reports_every_wrong_size_even_when_the_total_is_right() {
         [
             "a.zip: pinned 101 bytes, server reports 100 bytes",
             "b.zip: pinned 199 bytes, server reports 200 bytes",
+        ]
+    );
+}
+
+#[test]
+fn accepts_a_matching_digest_and_ignores_a_git_blob_id() {
+    let matching = serve(&[(
+        "200 OK",
+        "Content-Length: 100\r\nX-Linked-ETag: \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\r\n",
+    )]);
+    let git_blob_id = serve(&[(
+        "200 OK",
+        "Content-Length: 100\r\nX-Linked-ETag: \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\r\n",
+    )]);
+    let downloads = [
+        download("a.zip", matching, 100),
+        download("b.json", git_blob_id, 100),
+    ];
+    assert_eq!(find_loopback_problems(&downloads), Vec::<String>::new());
+}
+
+#[test]
+fn reports_a_wrong_digest_from_any_hop() {
+    const REDIRECT: (&str, &str) = (
+        "302 Found",
+        "Location: /moved.zip\r\nX-Linked-ETag: \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\r\n",
+    );
+    const FOUND: (&str, &str) = ("200 OK", "Content-Length: 100\r\n");
+    let on_final_response = serve(&[(
+        "200 OK",
+        "Content-Length: 100\r\nX-Linked-ETag: \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\r\n",
+    )]);
+    let downloads = [
+        download("redirect.zip", serve(&[REDIRECT, FOUND]), 100),
+        download("final.zip", on_final_response, 100),
+        download("size-too.zip", serve(&[REDIRECT, FOUND]), 101),
+    ];
+    let wrong_digest = format!(
+        "pinned SHA-256 {PINNED_SHA256}, server reports {}",
+        "b".repeat(64)
+    );
+    assert_eq!(
+        find_loopback_problems(&downloads),
+        [
+            format!("redirect.zip: {wrong_digest}"),
+            format!("final.zip: {wrong_digest}"),
+            format!("size-too.zip: pinned 101 bytes, server reports 100 bytes; {wrong_digest}"),
         ]
     );
 }
@@ -589,7 +694,7 @@ fn takes_the_wait_from_a_rate_limit_only() {
             EnvProxyConfig::default(),
             None,
         );
-        let err = request_size(&downloader, &url).expect_err("temporary failure");
+        let err = request_published_file(&downloader, &url).expect_err("temporary failure");
         assert!(err.is_temporary);
         err.rate_limit_wait
     };
