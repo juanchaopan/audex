@@ -82,6 +82,11 @@ tasks:
       - actionlint
       - zizmor .github/workflows
 
+  check-cuda-pins:
+    desc: Check pinned CUDA archive sizes against the official servers (needs the network)
+    cmds:
+      - cargo nextest run --workspace --lib --bins --run-ignored only --no-tests fail -E 'package(audex-inference) & test(=cuda_archive_sizes::pinned_sizes_match_official_servers)'
+
   check:
     desc: Run all static checks
     cmds:
@@ -93,6 +98,7 @@ tasks:
       - task: check-secrets
       - task: check-docs
       - task: check-workflows
+      - task: check-cuda-pins
 
   test-unit:
     desc: Run unit and property tests

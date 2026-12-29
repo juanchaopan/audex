@@ -23,7 +23,7 @@ Issue `#38` adds real-time GPU adapter and execution provider availability detec
 ### 3. Rebuildable CUDA Runtime Pack Storage & `Rebuild Cache` Boundary
 
 1. **Keep `%LOCALAPPDATA%\Audex\runtimes\cuda\` separate from `Rebuild Cache` (Chosen)**:
-   - Stores the 14 verified DLLs (~`1,983.55 MiB`) + `manifest.json` as rebuildable/user-deletable data independent of `%LOCALAPPDATA%\Audex\models\`. Clearing model caches via `Rebuild Cache` / `--rebuild-cache` never accidentally destroys a `1.54 GiB` CUDA download; users remove the CUDA pack explicitly via its dedicated `Delete` button in Settings. No `V3` `config.toml` migration is required (`V2` `execution_provider` already supports `auto`, `directml`, `cuda`, and `cpu`).
+   - Stores the 14 verified DLLs (~`1,983.55 MiB`) + `manifest.json` as rebuildable/user-deletable data independent of `%LOCALAPPDATA%\Audex\models\`. Clearing model caches via `Rebuild Cache` / `--rebuild-cache` never accidentally destroys a `1.50 GiB` CUDA download; users remove the CUDA pack explicitly via its dedicated `Delete` button in Settings. No `V3` `config.toml` migration is required (`V2` `execution_provider` already supports `auto`, `directml`, `cuda`, and `cpu`).
 2. **Wipe `%LOCALAPPDATA%\Audex\runtimes\cuda\` together with `%LOCALAPPDATA%\Audex\models\` inside `Rebuild Cache`**:
    - Simpler single reset action, but risks accidental loss of a multi-archive CUDA runtime download when users only want to reset cached ONNX models.
 
@@ -59,4 +59,4 @@ Issue `#38` adds real-time GPU adapter and execution provider availability detec
 - When upgrading `onnxruntime-directml` / `onnxruntime-gpu` beyond `1.24.4`, re-verify the minimal PE-imported and runtime-loaded CUDA/cuDNN DLL list and update the pinned SHA-256 manifest in `audex-core`.
 - If a future `onnxruntime-directml` release resolves merged KV-cache `If` subgraph issues and closes the performance gap with CUDA `IoBinding`, revisit whether the optional CUDA runtime pack remains necessary.
 
-Last changed: #38 (2026-12-26)
+Last changed: #42 (2026-12-28)

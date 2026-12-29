@@ -1,12 +1,14 @@
 //! Isolated synchronous HTTPS model downloader and zero-network offline importer.
 //!
-//! `ureq` lives exclusively in this module. Under ADR 0014, automatic background downloads
-//! are strictly scoped to the pinned, SHA-256-verified `Silero VAD v6.3` runtime component
-//! (`silero-vad-v6.3`, 1.2 MB, MIT) when `Auto-listen` mode is active. All ASR profiles and
-//! optional add-on packs remain explicit user-initiated downloads only, and zero-network
-//! offline folder import is supported for all models (including `Silero VAD v6.3`). Audio
-//! capture and transcription paths must never import or invoke network functions from this
-//! module.
+//! `ureq` lives exclusively in this module, apart from the test-only `cuda_archive_sizes` check,
+//! which sends its requests through the agents built here.
+//!
+//! Under ADR 0014, automatic background downloads are strictly scoped to the pinned,
+//! SHA-256-verified `Silero VAD v6.3` runtime component (`silero-vad-v6.3`, 1.2 MB, MIT) when
+//! `Auto-listen` mode is active. All ASR profiles and optional add-on packs remain explicit
+//! user-initiated downloads only, and zero-network offline folder import is supported for all
+//! models (including `Silero VAD v6.3`). Audio capture and transcription paths must never import
+//! or invoke network functions from this module.
 
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
@@ -48,7 +50,7 @@ pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_MAX_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 const STREAM_BUFFER_BYTES: usize = 64 * 1024;
-const MAX_REDIRECTS: usize = 10;
+pub(crate) const MAX_REDIRECTS: usize = 10;
 const MAX_CACHED_PROXY_AGENTS: usize = 16;
 
 static PART_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -318,6 +320,42 @@ impl ModelDownloader {
         Ok(())
     }
 
+    /// Validates `url` and returns the agent that reaches it under the user's proxy settings,
+    /// with the redacted URL of the proxy in use for error messages.
+    ///
+    /// Every redirect hop needs its own call, because proxy bypass rules depend on the host.
+    /// `cancel` is checked again after proxy resolution, which can block on proxy auto-discovery.
+    pub(crate) fn agent_for_hop(
+        &self,
+        url: &str,
+        hop: usize,
+        cancel: &AtomicBool,
+    ) -> Result<(Agent, Option<String>), DownloadError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(DownloadError::Cancelled);
+        }
+        self.validate_download_url(url)?;
+
+        let resolved_proxy = self.resolve_proxy_for_request(url)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(DownloadError::Cancelled);
+        }
+
+        match resolved_proxy {
+            Some(proxy_info) => {
+                debug!(
+                    proxy = %proxy_info.redacted_url(),
+                    source = proxy_info.source().label(),
+                    hop,
+                    "routing model download through proxy"
+                );
+                let agent = self.get_or_build_proxy_agent(&proxy_info)?;
+                Ok((agent, Some(proxy_info.redacted_url().to_owned())))
+            }
+            None => Ok((self.agent.clone(), None)),
+        }
+    }
+
     fn open_response_with_redirects(
         &self,
         initial_url: &str,
@@ -326,29 +364,7 @@ impl ModelDownloader {
         let mut current_url = initial_url.to_owned();
 
         for hop in 0..=MAX_REDIRECTS {
-            if cancel.load(Ordering::Acquire) {
-                return Err(DownloadError::Cancelled);
-            }
-            self.validate_download_url(&current_url)?;
-
-            let resolved_proxy = self.resolve_proxy_for_request(&current_url)?;
-            if cancel.load(Ordering::Acquire) {
-                return Err(DownloadError::Cancelled);
-            }
-
-            let (agent, proxy_redacted) = match resolved_proxy {
-                Some(proxy_info) => {
-                    debug!(
-                        proxy = %proxy_info.redacted_url(),
-                        source = proxy_info.source().label(),
-                        hop,
-                        "routing model download through proxy"
-                    );
-                    let agent = self.get_or_build_proxy_agent(&proxy_info)?;
-                    (agent, Some(proxy_info.redacted_url().to_owned()))
-                }
-                None => (self.agent.clone(), None),
-            };
+            let (agent, proxy_redacted) = self.agent_for_hop(&current_url, hop, cancel)?;
 
             let response = agent
                 .get(&current_url)
@@ -356,7 +372,7 @@ impl ModelDownloader {
                 .map_err(|err| classify_ureq_error(err, proxy_redacted.as_deref()))?;
 
             let status = response.status().as_u16();
-            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if is_followed_redirect(status) {
                 let via = proxy_redacted
                     .as_deref()
                     .map_or_else(String::new, |p| format!(" via proxy {p}"));
@@ -423,11 +439,6 @@ impl ModelDownloader {
     /// Returns the configured connection timeout.
     pub fn connect_timeout(&self) -> Duration {
         self.connect_timeout
-    }
-
-    /// Exposes the underlying configured `ureq` agent for explicit user-triggered fetches.
-    pub fn agent(&self) -> &Agent {
-        &self.agent
     }
 
     /// Streams a single URL into `dest_part`, computing its SHA-256 digest and checking
@@ -865,7 +876,12 @@ fn is_loopback_http_url(url: &str) -> bool {
         || url.starts_with("http://[::1]:")
 }
 
-fn resolve_redirect_url(current_url: &str, location: &str) -> Option<String> {
+/// Returns `true` for the redirect statuses whose `Location` is followed.
+pub(crate) const fn is_followed_redirect(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+pub(crate) fn resolve_redirect_url(current_url: &str, location: &str) -> Option<String> {
     let trimmed = location.trim();
     if trimmed.is_empty()
         || trimmed
@@ -1341,7 +1357,7 @@ pub(crate) fn encode_hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn classify_ureq_error(err: ureq::Error, proxy_redacted: Option<&str>) -> DownloadError {
+pub(crate) fn classify_ureq_error(err: ureq::Error, proxy_redacted: Option<&str>) -> DownloadError {
     let via = proxy_redacted.map_or_else(String::new, |proxy| format!(" via proxy {proxy}"));
 
     match err {
@@ -1617,7 +1633,7 @@ mod tests {
     fn downloader_constructs_without_network_io() {
         let client = ModelDownloader::default();
         assert_eq!(client.connect_timeout(), DEFAULT_CONNECT_TIMEOUT);
-        assert!(client.agent().config().proxy().is_none());
+        assert!(client.agent.config().proxy().is_none());
     }
 
     #[test]
