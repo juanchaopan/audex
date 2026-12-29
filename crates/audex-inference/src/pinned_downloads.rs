@@ -1,19 +1,20 @@
-//! Test-only check that pinned CUDA archive sizes match what the official servers report.
+//! Test-only check that every pinned download exists on its server with the pinned size.
 //!
-//! The installer rejects an archive whose size differs from its pin, so a wrong pin makes both the
-//! download and the import of the official archives fail; only importing a folder of extracted DLLs
-//! still works. Only the servers know the real sizes, so the check of the shipped pins needs the
-//! network: it is ignored by default and run by `task check-cuda-pins`. It reaches the servers the
-//! way the installer does, through the same proxy settings and redirects, but sends `HEAD` requests
-//! only and never downloads an archive.
+//! It covers the files of the model catalog and the CUDA runtime archives. A pinned address that
+//! the server does not serve, or a pinned size that differs from the real one, makes the download
+//! fail for every user. Only the servers know the real addresses and sizes, so the check of the
+//! shipped pins needs the network: it is ignored by default and run by `task check-pins`. It
+//! reaches the servers the way the application's downloads do, through the same proxy settings and
+//! redirects, but sends `HEAD` requests only and never downloads a file.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use audex_core::hardware::{CUDA_RUNTIME_ARCHIVES, CudaRuntimeArchiveSpec};
+use audex_core::catalog::default_catalog;
+use audex_core::hardware::CUDA_RUNTIME_ARCHIVES;
 
 use crate::downloader::{
     MAX_REDIRECTS, ModelDownloader, classify_ureq_error, is_followed_redirect, resolve_redirect_url,
@@ -21,6 +22,17 @@ use crate::downloader::{
 use crate::proxy::EnvProxyConfig;
 
 const MAX_ATTEMPTS: u32 = 3;
+
+/// Most downloads share one host, which may rate-limit a client that asks for all of them at once.
+const MAX_CONCURRENT_REQUESTS: usize = 8;
+
+/// One file the application downloads from a pinned address.
+struct PinnedDownload {
+    /// Name that identifies the file in failure messages.
+    label: String,
+    url: String,
+    size_bytes: u64,
+}
 
 struct RequestError {
     message: String,
@@ -130,52 +142,123 @@ fn published_size(
     }
 }
 
-/// Compares every pinned size with the published one and returns one line per problem.
+/// Compares one pinned size with the published one and describes the problem, if there is one.
+fn find_size_problem(
+    downloader: &ModelDownloader,
+    download: &PinnedDownload,
+    retry_delay: Duration,
+) -> Option<String> {
+    let PinnedDownload {
+        label,
+        url,
+        size_bytes,
+    } = download;
+    match published_size(downloader, url, retry_delay) {
+        Ok(published) if published == *size_bytes => None,
+        Ok(published) => Some(format!(
+            "{label}: pinned {size_bytes} bytes, server reports {published} bytes"
+        )),
+        Err(message) => Some(format!("{label}: pinned {size_bytes} bytes, {message}")),
+    }
+}
+
+/// Checks every download and returns one line per problem, in the order of `downloads`.
 fn find_size_problems(
     downloader: &ModelDownloader,
-    archives: &[CudaRuntimeArchiveSpec],
+    downloads: &[PinnedDownload],
     retry_delay: Duration,
 ) -> Vec<String> {
-    thread::scope(|scope| {
-        let requests: Vec<_> = archives
-            .iter()
-            .map(|archive| {
-                scope.spawn(move || published_size(downloader, archive.url, retry_delay))
-            })
-            .collect();
+    let next_index = AtomicUsize::new(0);
+    let check_remaining = || {
+        let mut problems = Vec::new();
+        loop {
+            let index = next_index.fetch_add(1, Ordering::Relaxed);
+            let Some(download) = downloads.get(index) else {
+                return problems;
+            };
+            if let Some(problem) = find_size_problem(downloader, download, retry_delay) {
+                problems.push((index, problem));
+            }
+        }
+    };
 
-        archives
-            .iter()
-            .zip(requests)
-            .filter_map(|(archive, request)| {
-                let (file, pinned) = (archive.file_name, archive.size_bytes);
-                match request.join().expect("size request thread") {
-                    Ok(published) if published == pinned => None,
-                    Ok(published) => Some(format!(
-                        "{file}: pinned {pinned} bytes, server reports {published} bytes"
-                    )),
-                    Err(message) => Some(format!("{file}: pinned {pinned} bytes, {message}")),
-                }
-            })
+    let mut problems: Vec<_> = thread::scope(|scope| {
+        let workers: Vec<_> = (0..MAX_CONCURRENT_REQUESTS)
+            .map(|_| scope.spawn(check_remaining))
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("size check worker"))
             .collect()
-    })
+    });
+    problems.sort_unstable();
+    problems.into_iter().map(|(_, problem)| problem).collect()
+}
+
+/// Lists every model catalog file and every CUDA runtime archive.
+fn pinned_downloads() -> Vec<PinnedDownload> {
+    let model_files = default_catalog().iter().flat_map(|profile| {
+        profile.files.iter().map(|file| PinnedDownload {
+            label: format!("{}/{}", profile.id, file.relative_path),
+            url: file.download_url(profile),
+            size_bytes: file.size_bytes,
+        })
+    });
+    let cuda_archives = CUDA_RUNTIME_ARCHIVES.iter().map(|archive| PinnedDownload {
+        label: archive.file_name.to_owned(),
+        url: archive.url.to_owned(),
+        size_bytes: archive.size_bytes,
+    });
+    model_files.chain(cuda_archives).collect()
 }
 
 #[test]
-#[ignore = "needs the network; run with `task check-cuda-pins`"]
-fn pinned_sizes_match_official_servers() {
+#[ignore = "needs the network; run with `task check-pins`"]
+fn pinned_downloads_match_servers() {
+    let downloads = pinned_downloads();
     let problems = find_size_problems(
         &ModelDownloader::default(),
-        CUDA_RUNTIME_ARCHIVES,
+        &downloads,
         Duration::from_secs(1),
     );
     assert!(
         problems.is_empty(),
-        "{} of {} pinned CUDA archives failed the size check:\n{}",
+        "{} of {} pinned downloads failed the check:\n{}",
         problems.len(),
-        CUDA_RUNTIME_ARCHIVES.len(),
+        downloads.len(),
         problems.join("\n")
     );
+}
+
+#[test]
+fn lists_every_catalog_file_and_cuda_archive() {
+    let downloads = pinned_downloads();
+    let is_listed = |url: &str, size_bytes: u64| {
+        downloads
+            .iter()
+            .any(|download| download.url == url && download.size_bytes == size_bytes)
+    };
+
+    let mut pin_count = CUDA_RUNTIME_ARCHIVES.len();
+    for profile in default_catalog() {
+        pin_count += profile.files.len();
+        for file in profile.files {
+            assert!(
+                is_listed(&file.download_url(profile), file.size_bytes),
+                "{}/{} is not checked",
+                profile.id,
+                file.relative_path
+            );
+        }
+    }
+    for archive in CUDA_RUNTIME_ARCHIVES {
+        assert!(
+            is_listed(archive.url, archive.size_bytes),
+            "{} is not checked",
+            archive.file_name
+        );
+    }
+    assert_eq!(downloads.len(), pin_count);
 }
 
 /// Drops the connection after reading the request, instead of answering it.
@@ -186,7 +269,7 @@ const DROPPED: (&str, &str) = ("", "");
 ///
 /// Used as a proxy, the server accepts the `CONNECT` tunnel and answers the request sent through it
 /// itself, whatever its target.
-fn serve(responses: &'static [(&'static str, &'static str)]) -> &'static str {
+fn serve(responses: &'static [(&'static str, &'static str)]) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let addr = listener.local_addr().expect("local addr");
     thread::spawn(move || {
@@ -212,7 +295,7 @@ fn serve(responses: &'static [(&'static str, &'static str)]) -> &'static str {
             .expect("write response");
         }
     });
-    Box::leak(format!("http://{addr}/archive.zip").into_boxed_str())
+    format!("http://{addr}/archive.zip")
 }
 
 /// Reads the request line and headers, in lower case.
@@ -236,29 +319,22 @@ fn proxy_settings(proxy_url: &str) -> EnvProxyConfig {
     }
 }
 
-fn archive(file_name: &'static str, url: &'static str, size_bytes: u64) -> CudaRuntimeArchiveSpec {
-    CudaRuntimeArchiveSpec {
-        id: file_name,
-        display_name: file_name,
-        version: "1.0",
-        file_name,
-        url,
+fn download(label: &str, url: impl Into<String>, size_bytes: u64) -> PinnedDownload {
+    PinnedDownload {
+        label: label.to_owned(),
+        url: url.into(),
         size_bytes,
-        sha256: "",
     }
 }
 
-fn find_loopback_problems(archives: &[CudaRuntimeArchiveSpec]) -> Vec<String> {
-    find_proxied_problems(archives, EnvProxyConfig::default())
+fn find_loopback_problems(downloads: &[PinnedDownload]) -> Vec<String> {
+    find_proxied_problems(downloads, EnvProxyConfig::default())
 }
 
-fn find_proxied_problems(
-    archives: &[CudaRuntimeArchiveSpec],
-    proxy: EnvProxyConfig,
-) -> Vec<String> {
+fn find_proxied_problems(downloads: &[PinnedDownload], proxy: EnvProxyConfig) -> Vec<String> {
     find_size_problems(
         &ModelDownloader::new_for_loopback_proxy_tests(Duration::from_secs(5), proxy, None),
-        archives,
+        downloads,
         Duration::from_millis(1),
     )
 }
@@ -267,17 +343,17 @@ fn find_proxied_problems(
 fn accepts_matching_sizes() {
     let url_a = serve(&[("200 OK", "Content-Length: 100\r\n")]);
     let url_b = serve(&[("200 OK", "Content-Length: 200\r\n")]);
-    let archives = [archive("a.zip", url_a, 100), archive("b.zip", url_b, 200)];
-    assert_eq!(find_loopback_problems(&archives), Vec::<String>::new());
+    let downloads = [download("a.zip", url_a, 100), download("b.zip", url_b, 200)];
+    assert_eq!(find_loopback_problems(&downloads), Vec::<String>::new());
 }
 
 #[test]
 fn reports_every_wrong_size_even_when_the_total_is_right() {
     let url_a = serve(&[("200 OK", "Content-Length: 100\r\n")]);
     let url_b = serve(&[("200 OK", "Content-Length: 200\r\n")]);
-    let archives = [archive("a.zip", url_a, 101), archive("b.zip", url_b, 199)];
+    let downloads = [download("a.zip", url_a, 101), download("b.zip", url_b, 199)];
     assert_eq!(
-        find_loopback_problems(&archives),
+        find_loopback_problems(&downloads),
         [
             "a.zip: pinned 101 bytes, server reports 100 bytes",
             "b.zip: pinned 199 bytes, server reports 200 bytes",
@@ -286,10 +362,26 @@ fn reports_every_wrong_size_even_when_the_total_is_right() {
 }
 
 #[test]
+fn checks_more_downloads_than_workers_in_order() {
+    let labels: Vec<_> = (0..=2 * MAX_CONCURRENT_REQUESTS)
+        .map(|index| format!("{index}.zip"))
+        .collect();
+    let downloads: Vec<_> = labels
+        .iter()
+        .map(|label| download(label, serve(&[("200 OK", "Content-Length: 100\r\n")]), 101))
+        .collect();
+    let expected: Vec<_> = labels
+        .iter()
+        .map(|label| format!("{label}: pinned 101 bytes, server reports 100 bytes"))
+        .collect();
+    assert_eq!(find_loopback_problems(&downloads), expected);
+}
+
+#[test]
 fn reports_a_missing_content_length() {
-    let archives = [archive("a.zip", serve(&[("200 OK", "")]), 100)];
+    let downloads = [download("a.zip", serve(&[("200 OK", "")]), 100)];
     assert_eq!(
-        find_loopback_problems(&archives),
+        find_loopback_problems(&downloads),
         ["a.zip: pinned 100 bytes, server reported no valid Content-Length"]
     );
 }
@@ -299,7 +391,7 @@ fn reports_not_found_without_retrying() {
     // A retry would find the port closed and report a failed request instead of the status.
     let url = serve(&[("404 Not Found", "Content-Length: 100\r\n")]);
     assert_eq!(
-        find_loopback_problems(&[archive("a.zip", url, 100)]),
+        find_loopback_problems(&[download("a.zip", url, 100)]),
         ["a.zip: pinned 100 bytes, server answered HTTP 404 Not Found"]
     );
 }
@@ -315,12 +407,12 @@ fn recovers_from_temporary_failures() {
         ("200 OK", "Content-Length: 100\r\n"),
     ]);
     let url_c = serve(&[DROPPED, ("200 OK", "Content-Length: 100\r\n")]);
-    let archives = [
-        archive("server-error.zip", url_a, 100),
-        archive("rate-limit.zip", url_b, 100),
-        archive("dropped.zip", url_c, 100),
+    let downloads = [
+        download("server-error.zip", url_a, 100),
+        download("rate-limit.zip", url_b, 100),
+        download("dropped.zip", url_c, 100),
     ];
-    assert_eq!(find_loopback_problems(&archives), Vec::<String>::new());
+    assert_eq!(find_loopback_problems(&downloads), Vec::<String>::new());
 }
 
 #[test]
@@ -332,7 +424,7 @@ fn gives_up_after_the_last_attempt() {
         ("200 OK", "Content-Length: 100\r\n"),
     ]);
     assert_eq!(
-        find_loopback_problems(&[archive("a.zip", url, 100)]),
+        find_loopback_problems(&[download("a.zip", url, 100)]),
         ["a.zip: pinned 100 bytes, server answered HTTP 503 Service Unavailable"]
     );
 }
@@ -344,7 +436,7 @@ fn follows_a_redirect_to_the_size() {
         ("200 OK", "Content-Length: 100\r\n"),
     ]);
     assert_eq!(
-        find_loopback_problems(&[archive("a.zip", url, 100)]),
+        find_loopback_problems(&[download("a.zip", url, 100)]),
         Vec::<String>::new()
     );
 }
@@ -355,13 +447,13 @@ fn reports_unusable_redirects_without_retrying() {
     let looping = serve(&[("302 Found", "Location: /archive.zip\r\n"); MAX_REDIRECTS + 1]);
     let without_location = serve(&[("302 Found", "")]);
     let to_invalid_url = serve(&[("302 Found", "Location: ftp://127.0.0.1/a.zip\r\n")]);
-    let archives = [
-        archive("a.zip", looping, 100),
-        archive("b.zip", without_location, 100),
-        archive("c.zip", to_invalid_url, 100),
+    let downloads = [
+        download("a.zip", looping, 100),
+        download("b.zip", without_location, 100),
+        download("c.zip", to_invalid_url, 100),
     ];
     assert_eq!(
-        find_loopback_problems(&archives),
+        find_loopback_problems(&downloads),
         [
             "a.zip: pinned 100 bytes, server redirected more than 10 times",
             "b.zip: pinned 100 bytes, server answered HTTP 302 Found without a valid Location",
@@ -374,18 +466,18 @@ fn reports_unusable_redirects_without_retrying() {
 fn resolves_the_proxy_for_every_hop() {
     // Nothing answers at the redirect target itself, so the size can only come from the proxy.
     let url = serve(&[("302 Found", "Location: http://localhost:9/archive.zip\r\n")]);
-    let proxy = proxy_settings(serve(&[("200 OK", "Content-Length: 100\r\n")]));
+    let proxy = proxy_settings(&serve(&[("200 OK", "Content-Length: 100\r\n")]));
     assert_eq!(
-        find_proxied_problems(&[archive("a.zip", url, 100)], proxy),
+        find_proxied_problems(&[download("a.zip", url, 100)], proxy),
         Vec::<String>::new()
     );
 }
 
 #[test]
 fn reports_a_proxy_failure_without_credentials() {
-    let proxy = proxy_settings(serve(&[DROPPED; MAX_ATTEMPTS as usize]));
+    let proxy = proxy_settings(&serve(&[DROPPED; MAX_ATTEMPTS as usize]));
     let problems = find_proxied_problems(
-        &[archive("a.zip", "http://localhost:9/archive.zip", 100)],
+        &[download("a.zip", "http://localhost:9/archive.zip", 100)],
         proxy,
     );
     assert_eq!(problems.len(), 1);

@@ -29,7 +29,7 @@ Audex is a resident Windows desktop application written in Rust that captures sy
    task dev
    ```
 
-3. Run all static checks (format, lint, typecheck, dependency policy, duplicate code, secret scan, Markdown lint, workflow lint, and pinned CUDA archive sizes, which needs the network):
+3. Run all static checks (format, lint, typecheck, dependency policy, duplicate code, secret scan, Markdown lint, workflow lint, and the addresses and sizes of pinned downloads, which needs the network):
 
    ```powershell
    task check

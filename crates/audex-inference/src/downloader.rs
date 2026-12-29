@@ -1,6 +1,6 @@
 //! Isolated synchronous HTTPS model downloader and zero-network offline importer.
 //!
-//! `ureq` lives exclusively in this module, apart from the test-only `cuda_archive_sizes` check,
+//! `ureq` lives exclusively in this module, apart from the test-only `pinned_downloads` check,
 //! which sends its requests through the agents built here.
 //!
 //! Under ADR 0014, automatic background downloads are strictly scoped to the pinned,
