@@ -85,7 +85,7 @@ tasks:
   check-cuda-pins:
     desc: Check pinned CUDA archive sizes against the official servers (needs the network)
     cmds:
-      - cargo nextest run -p audex-inference --lib --run-ignored only --no-tests fail -E 'test(=cuda_archive_sizes::pinned_sizes_match_official_servers)'
+      - cargo nextest run --workspace --lib --bins --run-ignored only --no-tests fail -E 'package(audex-inference) & test(=cuda_archive_sizes::pinned_sizes_match_official_servers)'
 
   check:
     desc: Run all static checks
