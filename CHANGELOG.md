@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-29
+
+### Fixed
+
+- fix(catalog): pin available Parakeet-TDT 0.6B v3 revision and check pinned downloads (#44)
+- fix(cuda): pin the published CUDA archive sizes (#42)
+
 ## [0.7.0] - 2026-12-28
 
 ### Added
