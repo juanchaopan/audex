@@ -1,15 +1,19 @@
 //! Test-only check that every pinned download exists on its server with the pinned size.
 //!
 //! It covers the files of the model catalog and the CUDA runtime archives. A pinned address that
-//! the server does not serve, or a pinned size that differs from the real one, makes the download
-//! fail for every user. Only the servers know the real addresses and sizes, so the check of the
-//! shipped pins needs the network: it is ignored by default and run by `task check-pins`. It
-//! reaches the servers the way the application's downloads do, through the same proxy settings and
-//! redirects, but sends `HEAD` requests only and never downloads a file.
+//! the server does not serve makes the download fail for every user. A CUDA archive must have
+//! exactly the pinned size, and a model file must not be larger than its pin; otherwise both the
+//! download and the offline import of the official files fail, even when their SHA-256 matches. The
+//! check demands the exact size of both.
+//!
+//! Only the servers know the real addresses and sizes, so the check of the shipped pins needs the
+//! network: it is ignored by default and run by `task check-pins`. It reaches the servers the way
+//! the application's downloads do, through the same proxy settings and redirects, but sends `HEAD`
+//! requests only and never downloads a file.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::Duration;
 
@@ -17,14 +21,19 @@ use audex_core::catalog::default_catalog;
 use audex_core::hardware::CUDA_RUNTIME_ARCHIVES;
 
 use crate::downloader::{
-    MAX_REDIRECTS, ModelDownloader, classify_ureq_error, is_followed_redirect, resolve_redirect_url,
+    DownloadError, MAX_REDIRECTS, ModelDownloader, classify_ureq_error, is_followed_redirect,
+    resolve_redirect_url,
 };
 use crate::proxy::EnvProxyConfig;
 
 const MAX_ATTEMPTS: u32 = 3;
 
-/// Most downloads share one host, which may rate-limit a client that asks for all of them at once.
+/// Bounds the load on one host at any moment, because most downloads share a host. It does not limit
+/// how many requests fall into one rate-limit window.
 const MAX_CONCURRENT_REQUESTS: usize = 8;
+
+/// Longest wait a server can ask for after a rate limit: one full window of Hugging Face.
+const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(300);
 
 /// One file the application downloads from a pinned address.
 struct PinnedDownload {
@@ -37,6 +46,8 @@ struct PinnedDownload {
 struct RequestError {
     message: String,
     is_temporary: bool,
+    /// Time until the rate limit resets, when the server names it.
+    rate_limit_wait: Option<Duration>,
 }
 
 impl RequestError {
@@ -44,6 +55,30 @@ impl RequestError {
         Self {
             message,
             is_temporary: false,
+            rate_limit_wait: None,
+        }
+    }
+
+    fn from_ureq(err: ureq::Error, proxy: Option<&str>) -> Self {
+        // Connection trouble can pass; an invalid URL or proxy setting fails every time.
+        let is_connection_trouble = matches!(
+            err,
+            ureq::Error::Io(_)
+                | ureq::Error::Timeout(_)
+                | ureq::Error::Protocol(_)
+                | ureq::Error::HostNotFound
+                | ureq::Error::ConnectionFailed
+                | ureq::Error::ConnectProxyFailed(_)
+        );
+        let err = classify_ureq_error(err, proxy);
+        let is_tls_failure = matches!(err, DownloadError::Tls { .. });
+        let message = format!("request failed: {err}");
+        // Repeating a login that the proxy refuses could lock the account.
+        let is_refused_login = message.contains("HTTP 407");
+        Self {
+            message,
+            is_temporary: is_connection_trouble && !is_tls_failure && !is_refused_login,
+            rate_limit_wait: None,
         }
     }
 }
@@ -61,23 +96,7 @@ fn send_head(
         .head(url)
         .header("Accept-Encoding", "identity")
         .call()
-        .map_err(|err| {
-            // Connection trouble can pass; an invalid URL or proxy setting fails every time.
-            let is_temporary = matches!(
-                err,
-                ureq::Error::Io(_)
-                    | ureq::Error::Timeout(_)
-                    | ureq::Error::Protocol(_)
-                    | ureq::Error::HostNotFound
-                    | ureq::Error::ConnectionFailed
-                    | ureq::Error::ConnectProxyFailed(_)
-            );
-            let err = classify_ureq_error(err, proxy.as_deref());
-            RequestError {
-                message: format!("request failed: {err}"),
-                is_temporary,
-            }
-        })
+        .map_err(|err| RequestError::from_ureq(err, proxy.as_deref()))
 }
 
 /// Asks once for the size of the file at `url`, following redirects.
@@ -108,9 +127,13 @@ fn request_size(downloader: &ModelDownloader, url: &str) -> Result<u64, RequestE
 fn size_from_response(response: &ureq::http::Response<ureq::Body>) -> Result<u64, RequestError> {
     let status = response.status();
     if !status.is_success() {
+        let is_rate_limited = status.as_u16() == 429;
         return Err(RequestError {
             message: format!("server answered HTTP {status}"),
-            is_temporary: status.is_server_error() || status.as_u16() == 429,
+            is_temporary: status.is_server_error() || is_rate_limited,
+            rate_limit_wait: is_rate_limited
+                .then(|| rate_limit_wait(response.headers()))
+                .flatten(),
         });
     }
 
@@ -124,7 +147,25 @@ fn size_from_response(response: &ureq::http::Response<ureq::Body>) -> Result<u64
         })
 }
 
-/// Asks for the size of the file at `url`, retrying temporary failures with a growing delay.
+/// Reads how long to wait from `Retry-After: <seconds>` or from the `t=<seconds>` parameter of
+/// `RateLimit`, up to [`MAX_RATE_LIMIT_WAIT`].
+fn rate_limit_wait(headers: &ureq::http::HeaderMap) -> Option<Duration> {
+    let header = |name| headers.get(name)?.to_str().ok();
+    let retry_after = header("Retry-After").and_then(|value| value.trim().parse().ok());
+    let window_reset = || {
+        // Several limits may be listed; the request passes once the last of them has reset.
+        header("RateLimit")?
+            .split([';', ','])
+            .filter_map(|part| part.trim().strip_prefix("t=")?.parse().ok())
+            .max()
+    };
+    retry_after
+        .or_else(window_reset)
+        .map(|seconds| Duration::from_secs(seconds).min(MAX_RATE_LIMIT_WAIT))
+}
+
+/// Asks for the size of the file at `url`, retrying temporary failures with a growing delay, or
+/// after the wait a rate-limiting server names when that is longer.
 fn published_size(
     downloader: &ModelDownloader,
     url: &str,
@@ -134,7 +175,8 @@ fn published_size(
     loop {
         match request_size(downloader, url) {
             Err(err) if err.is_temporary && attempt < MAX_ATTEMPTS => {
-                thread::sleep(retry_delay * attempt);
+                let delay = retry_delay * attempt;
+                thread::sleep(err.rate_limit_wait.map_or(delay, |wait| wait.max(delay)));
                 attempt += 1;
             }
             result => return result.map_err(|err| err.message),
@@ -168,31 +210,23 @@ fn find_size_problems(
     downloads: &[PinnedDownload],
     retry_delay: Duration,
 ) -> Vec<String> {
-    let next_index = AtomicUsize::new(0);
-    let check_remaining = || {
-        let mut problems = Vec::new();
-        loop {
-            let index = next_index.fetch_add(1, Ordering::Relaxed);
-            let Some(download) = downloads.get(index) else {
-                return problems;
-            };
-            if let Some(problem) = find_size_problem(downloader, download, retry_delay) {
-                problems.push((index, problem));
-            }
-        }
-    };
-
-    let mut problems: Vec<_> = thread::scope(|scope| {
-        let workers: Vec<_> = (0..MAX_CONCURRENT_REQUESTS)
-            .map(|_| scope.spawn(check_remaining))
-            .collect();
-        workers
-            .into_iter()
-            .flat_map(|worker| worker.join().expect("size check worker"))
-            .collect()
-    });
-    problems.sort_unstable();
-    problems.into_iter().map(|(_, problem)| problem).collect()
+    downloads
+        .chunks(MAX_CONCURRENT_REQUESTS)
+        .flat_map(|batch| {
+            thread::scope(|scope| {
+                let checks: Vec<_> = batch
+                    .iter()
+                    .map(|download| {
+                        scope.spawn(move || find_size_problem(downloader, download, retry_delay))
+                    })
+                    .collect();
+                checks
+                    .into_iter()
+                    .filter_map(|check| check.join().expect("size check thread"))
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect()
 }
 
 /// Lists every model catalog file and every CUDA runtime archive.
@@ -233,27 +267,26 @@ fn pinned_downloads_match_servers() {
 #[test]
 fn lists_every_catalog_file_and_cuda_archive() {
     let downloads = pinned_downloads();
-    let is_listed = |url: &str, size_bytes: u64| {
-        downloads
-            .iter()
-            .any(|download| download.url == url && download.size_bytes == size_bytes)
+    let is_listed = |label: &str, url: &str, size_bytes: u64| {
+        downloads.iter().any(|download| {
+            download.label == label && download.url == url && download.size_bytes == size_bytes
+        })
     };
 
     let mut pin_count = CUDA_RUNTIME_ARCHIVES.len();
     for profile in default_catalog() {
         pin_count += profile.files.len();
         for file in profile.files {
+            let label = format!("{}/{}", profile.id, file.relative_path);
             assert!(
-                is_listed(&file.download_url(profile), file.size_bytes),
-                "{}/{} is not checked",
-                profile.id,
-                file.relative_path
+                is_listed(&label, &file.download_url(profile), file.size_bytes),
+                "{label} is not checked"
             );
         }
     }
     for archive in CUDA_RUNTIME_ARCHIVES {
         assert!(
-            is_listed(archive.url, archive.size_bytes),
+            is_listed(archive.file_name, archive.url, archive.size_bytes),
             "{} is not checked",
             archive.file_name
         );
@@ -268,7 +301,7 @@ const DROPPED: (&str, &str) = ("", "");
 /// beyond the expected ones fails to connect. Returns the URL to request.
 ///
 /// Used as a proxy, the server accepts the `CONNECT` tunnel and answers the request sent through it
-/// itself, whatever its target.
+/// itself, whatever its target. A 407 response refuses the tunnel instead.
 fn serve(responses: &'static [(&'static str, &'static str)]) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let addr = listener.local_addr().expect("local addr");
@@ -280,6 +313,10 @@ fn serve(responses: &'static [(&'static str, &'static str)]) -> String {
                 continue;
             }
             if request[0].starts_with("connect ") {
+                if status.starts_with("407") {
+                    write_response(&mut stream, status, headers);
+                    continue;
+                }
                 stream
                     .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                     .expect("accept tunnel");
@@ -288,14 +325,18 @@ fn serve(responses: &'static [(&'static str, &'static str)]) -> String {
             // A failed assertion drops the connection, which the client reports as a problem.
             assert!(request[0].starts_with("head "));
             assert!(request.contains(&"accept-encoding: identity".to_owned()));
-            write!(
-                stream,
-                "HTTP/1.1 {status}\r\n{headers}Connection: close\r\n\r\n"
-            )
-            .expect("write response");
+            write_response(&mut stream, status, headers);
         }
     });
     format!("http://{addr}/archive.zip")
+}
+
+fn write_response(stream: &mut TcpStream, status: &str, headers: &str) {
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\n{headers}Connection: close\r\n\r\n"
+    )
+    .expect("write response");
 }
 
 /// Reads the request line and headers, in lower case.
@@ -362,7 +403,7 @@ fn reports_every_wrong_size_even_when_the_total_is_right() {
 }
 
 #[test]
-fn checks_more_downloads_than_workers_in_order() {
+fn checks_several_batches_in_order() {
     let labels: Vec<_> = (0..=2 * MAX_CONCURRENT_REQUESTS)
         .map(|index| format!("{index}.zip"))
         .collect();
@@ -398,21 +439,96 @@ fn reports_not_found_without_retrying() {
 
 #[test]
 fn recovers_from_temporary_failures() {
-    let url_a = serve(&[
-        ("503 Service Unavailable", "Content-Length: 0\r\n"),
-        ("200 OK", "Content-Length: 100\r\n"),
-    ]);
-    let url_b = serve(&[
-        ("429 Too Many Requests", "Content-Length: 0\r\n"),
-        ("200 OK", "Content-Length: 100\r\n"),
-    ]);
-    let url_c = serve(&[DROPPED, ("200 OK", "Content-Length: 100\r\n")]);
+    const FOUND: (&str, &str) = ("200 OK", "Content-Length: 100\r\n");
+    const UNAVAILABLE: (&str, &str) = ("503 Service Unavailable", "Content-Length: 0\r\n");
+    const LAST_ATTEMPT: [(&str, &str); MAX_ATTEMPTS as usize] = {
+        let mut responses = [UNAVAILABLE; MAX_ATTEMPTS as usize];
+        responses[MAX_ATTEMPTS as usize - 1] = FOUND;
+        responses
+    };
     let downloads = [
-        download("server-error.zip", url_a, 100),
-        download("rate-limit.zip", url_b, 100),
-        download("dropped.zip", url_c, 100),
-    ];
+        ("last-attempt.zip", serve(&LAST_ATTEMPT)),
+        (
+            "rate-limit.zip",
+            serve(&[("429 Too Many Requests", ""), FOUND]),
+        ),
+        (
+            "window-reset.zip",
+            serve(&[
+                (
+                    "429 Too Many Requests",
+                    "RateLimit: \"resolvers\";r=0;t=0\r\n",
+                ),
+                FOUND,
+            ]),
+        ),
+        (
+            "retry-after.zip",
+            serve(&[("429 Too Many Requests", "Retry-After: 0\r\n"), FOUND]),
+        ),
+        ("dropped.zip", serve(&[DROPPED, FOUND])),
+    ]
+    .map(|(label, url)| download(label, url, 100));
     assert_eq!(find_loopback_problems(&downloads), Vec::<String>::new());
+}
+
+#[test]
+fn reads_the_rate_limit_wait_from_the_headers() {
+    let cases = [
+        (vec![("RateLimit", "\"resolvers\";r=0;t=243")], Some(243)),
+        (
+            vec![("RateLimit", "\"a\";r=0;t=20, \"b\";r=0;t=10")],
+            Some(20),
+        ),
+        (vec![("Retry-After", "7")], Some(7)),
+        (
+            vec![("Retry-After", "soon"), ("RateLimit", "\"a\";t=5")],
+            Some(5),
+        ),
+        (vec![("RateLimit", "\"resolvers\";r=0;t=301")], Some(300)),
+        (vec![("Retry-After", "86400")], Some(300)),
+        (vec![], None),
+        (vec![("RateLimit", "\"resolvers\";r=0;t=x")], None),
+        (vec![("Retry-After", "-1")], None),
+    ];
+    for (pairs, seconds) in cases {
+        let mut headers = ureq::http::HeaderMap::new();
+        for (name, value) in &pairs {
+            headers.insert(*name, value.parse().expect("header value"));
+        }
+        assert_eq!(
+            rate_limit_wait(&headers),
+            seconds.map(Duration::from_secs),
+            "{pairs:?}"
+        );
+    }
+}
+
+#[test]
+fn takes_the_wait_from_a_rate_limit_only() {
+    let wait_after = |url: String| {
+        let downloader = ModelDownloader::new_for_loopback_proxy_tests(
+            Duration::from_secs(5),
+            EnvProxyConfig::default(),
+            None,
+        );
+        let err = request_size(&downloader, &url).expect_err("temporary failure");
+        assert!(err.is_temporary);
+        err.rate_limit_wait
+    };
+    let rate_limited = serve(&[("429 Too Many Requests", "Retry-After: 243\r\n")]);
+    let unavailable = serve(&[("503 Service Unavailable", "Retry-After: 243\r\n")]);
+    assert_eq!(wait_after(rate_limited), Some(Duration::from_secs(243)));
+    assert_eq!(wait_after(unavailable), None);
+}
+
+#[test]
+fn treats_tls_failures_as_permanent() {
+    let is_temporary =
+        |err: std::io::Error| RequestError::from_ureq(ureq::Error::Io(err), None).is_temporary;
+    let untrusted = rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer);
+    assert!(!is_temporary(std::io::Error::other(untrusted)));
+    assert!(is_temporary(std::io::ErrorKind::ConnectionReset.into()));
 }
 
 #[test]
@@ -483,4 +599,16 @@ fn reports_a_proxy_failure_without_credentials() {
     assert_eq!(problems.len(), 1);
     assert!(problems[0].contains("via proxy http://127.0.0.1:"));
     assert!(!problems[0].contains("alice") && !problems[0].contains("s3cr3t"));
+}
+
+#[test]
+fn reports_a_refused_proxy_login_without_retrying() {
+    // A retry would find the port closed and report a failed connection instead of the refusal.
+    let proxy = proxy_settings(&serve(&[("407 Proxy Authentication Required", "")]));
+    let problems = find_proxied_problems(
+        &[download("a.zip", "http://localhost:9/archive.zip", 100)],
+        proxy,
+    );
+    assert_eq!(problems.len(), 1);
+    assert!(problems[0].contains("HTTP 407"), "{}", problems[0]);
 }
