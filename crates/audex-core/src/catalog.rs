@@ -896,7 +896,7 @@ const CATALOG: &[ModelProfileSpec] = &[
         languages: "25 European + EN",
         disk_size_mb: 639.0,
         hf_repo: "istupakov/parakeet-tdt-0.6b-v3-onnx",
-        hf_revision: "36f28a2de19134f6ff12d6fe9da639041b92ae7f",
+        hf_revision: "96a516af41686ac16739edcdf3f3292d8cab5789",
         license: "CC-BY-4.0",
         attribution_note: Some(
             "NVIDIA Parakeet-TDT 0.6B v3 is licensed under CC-BY-4.0 (attribution required).",
