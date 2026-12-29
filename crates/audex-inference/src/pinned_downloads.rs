@@ -17,7 +17,8 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -25,7 +26,7 @@ use audex_core::catalog::{default_catalog, is_valid_sha256_hex};
 use audex_core::hardware::CUDA_RUNTIME_ARCHIVES;
 
 use crate::downloader::{
-    MAX_REDIRECTS, ModelDownloader, classify_ureq_error, find_nested_rustls_error,
+    DownloadError, MAX_REDIRECTS, ModelDownloader, classify_ureq_error, find_nested_rustls_error,
     is_followed_redirect, resolve_redirect_url,
 };
 use crate::proxy::EnvProxyConfig;
@@ -39,10 +40,16 @@ const MAX_CONCURRENT_REQUESTS: usize = 8;
 /// Longest wait a server can ask for after a rate limit: one full window of Hugging Face.
 const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(300);
 
-/// Text of the I/O error `ureq` returns when a SOCKS5 proxy refuses the username and password. Its
-/// kind, `PermissionDenied`, does not identify it: a firewall that blocks the connection causes the
-/// same kind.
-const SOCKS5_LOGIN_REFUSED: &str = "password authentication failed";
+/// Messages of the I/O errors `ureq` returns when a SOCKS5 proxy refuses authentication or the
+/// configured credentials cannot be sent. Their `ErrorKind` values (`PermissionDenied`, `Other`,
+/// `InvalidInput`) do not identify them on their own: a firewall or unrelated I/O error can cause
+/// the same kind.
+const SOCKS5_LOGIN_REFUSED_MESSAGES: &[&str] = &[
+    "password authentication failed",
+    "no acceptable auth methods",
+    "invalid username",
+    "invalid password",
+];
 
 /// One file the application downloads from a pinned address.
 struct PinnedDownload {
@@ -65,8 +72,17 @@ struct RequestError {
     message: String,
     is_temporary: bool,
     is_refused_proxy_login: bool,
+    is_aborted: bool,
     /// Time until the rate limit resets, when the server names it.
     rate_limit_wait: Option<Duration>,
+}
+
+fn is_refused_socks5_login(err: &ureq::Error) -> bool {
+    matches!(
+        err,
+        ureq::Error::Io(io_err)
+            if SOCKS5_LOGIN_REFUSED_MESSAGES.contains(&io_err.to_string().as_str())
+    )
 }
 
 impl RequestError {
@@ -75,6 +91,17 @@ impl RequestError {
             message,
             is_temporary: false,
             is_refused_proxy_login: false,
+            is_aborted: false,
+            rate_limit_wait: None,
+        }
+    }
+
+    fn aborted() -> Self {
+        Self {
+            message: String::new(),
+            is_temporary: false,
+            is_refused_proxy_login: false,
+            is_aborted: true,
             rate_limit_wait: None,
         }
     }
@@ -99,10 +126,7 @@ impl RequestError {
                 Some(rustls::Error::InvalidCertificate(_))
             )
         );
-        let is_refused_socks5_login = matches!(
-            &err,
-            ureq::Error::Io(io_err) if io_err.to_string() == SOCKS5_LOGIN_REFUSED
-        );
+        let is_refused_socks5_login = is_refused_socks5_login(&err);
         let message = format!("request failed: {}", classify_ureq_error(err, proxy));
         let is_refused_proxy_login = is_refused_socks5_login || message.contains("HTTP 407");
         Self {
@@ -112,6 +136,7 @@ impl RequestError {
                 && !is_invalid_certificate
                 && !is_refused_proxy_login,
             is_refused_proxy_login,
+            is_aborted: false,
             rate_limit_wait: None,
         }
     }
@@ -122,10 +147,14 @@ fn send_head(
     downloader: &ModelDownloader,
     url: &str,
     hop: usize,
+    is_login_refused: &AtomicBool,
 ) -> Result<ureq::http::Response<ureq::Body>, RequestError> {
     let (agent, proxy) = downloader
-        .agent_for_hop(url, hop, &AtomicBool::new(false))
-        .map_err(|err| RequestError::permanent(format!("request failed: {err}")))?;
+        .agent_for_hop(url, hop, is_login_refused)
+        .map_err(|err| match err {
+            DownloadError::Cancelled => RequestError::aborted(),
+            other => RequestError::permanent(format!("request failed: {other}")),
+        })?;
     agent
         .head(url)
         .header("Accept-Encoding", "identity")
@@ -137,11 +166,15 @@ fn send_head(
 fn request_published_file(
     downloader: &ModelDownloader,
     url: &str,
+    is_login_refused: &AtomicBool,
 ) -> Result<PublishedFile, RequestError> {
     let mut current_url = url.to_owned();
     let mut sha256 = None;
     for hop in 0..=MAX_REDIRECTS {
-        let response = send_head(downloader, &current_url, hop)?;
+        if is_login_refused.load(Ordering::Acquire) {
+            return Err(RequestError::aborted());
+        }
+        let response = send_head(downloader, &current_url, hop, is_login_refused)?;
         let status = response.status();
         // Hugging Face sends the digest with its redirect, not with the final response.
         sha256 = sha256.or_else(|| linked_sha256(response.headers()));
@@ -168,8 +201,8 @@ fn request_published_file(
 /// large-file storage the header holds a 40-digit Git blob ID instead, which is ignored.
 fn linked_sha256(headers: &ureq::http::HeaderMap) -> Option<String> {
     let etag = headers.get("X-Linked-ETag")?.to_str().ok()?;
-    let digest = etag.trim_matches('"');
-    is_valid_sha256_hex(digest).then(|| digest.to_owned())
+    let digest = etag.trim_matches('"').to_ascii_lowercase();
+    is_valid_sha256_hex(&digest).then_some(digest)
 }
 
 /// Reads the file size from the final response.
@@ -181,6 +214,7 @@ fn size_from_response(response: &ureq::http::Response<ureq::Body>) -> Result<u64
             message: format!("server answered HTTP {status}"),
             is_temporary: status.is_server_error() || is_rate_limited,
             is_refused_proxy_login: false,
+            is_aborted: false,
             rate_limit_wait: is_rate_limited
                 .then(|| rate_limit_wait(response.headers()))
                 .flatten(),
@@ -200,12 +234,17 @@ fn size_from_response(response: &ureq::http::Response<ureq::Body>) -> Result<u64
 /// Reads how long to wait from `Retry-After: <seconds>` or from the `t=<seconds>` parameter of
 /// `RateLimit`, up to [`MAX_RATE_LIMIT_WAIT`].
 fn rate_limit_wait(headers: &ureq::http::HeaderMap) -> Option<Duration> {
-    let header = |name| headers.get(name)?.to_str().ok();
-    let retry_after = header("Retry-After").and_then(|value| value.trim().parse().ok());
+    let retry_after = headers
+        .get("Retry-After")
+        .and_then(|value| value.to_str().ok()?.trim().parse().ok());
     let window_reset = || {
-        // Several limits may be listed; the request passes once the last of them has reset.
-        header("RateLimit")?
-            .split([';', ','])
+        // Several limits may be listed across one or more header lines; the request passes once
+        // the last of them has reset.
+        headers
+            .get_all("RateLimit")
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split([';', ',']))
             .filter_map(|part| part.trim().strip_prefix("t=")?.parse().ok())
             .max()
     };
@@ -216,8 +255,12 @@ fn rate_limit_wait(headers: &ureq::http::HeaderMap) -> Option<Duration> {
 
 /// Returns the wait before the retry that follows failed attempt number `attempt`: a delay that
 /// grows with every attempt, or the wait a rate-limiting server names when that is longer.
-fn wait_before_retry(err: &RequestError, attempt: u32, retry_delay: Duration) -> Duration {
-    (retry_delay * attempt).max(err.rate_limit_wait.unwrap_or_default())
+fn wait_before_retry(
+    rate_limit_wait: Option<Duration>,
+    attempt: u32,
+    retry_delay: Duration,
+) -> Duration {
+    (retry_delay * attempt).max(rate_limit_wait.unwrap_or_default())
 }
 
 /// Asks for the size and SHA-256 of the file at `url`, retrying temporary failures.
@@ -225,12 +268,19 @@ fn published_file(
     downloader: &ModelDownloader,
     url: &str,
     retry_delay: Duration,
+    is_login_refused: &AtomicBool,
 ) -> Result<PublishedFile, RequestError> {
     let mut attempt = 1;
     loop {
-        match request_published_file(downloader, url) {
+        if is_login_refused.load(Ordering::Acquire) {
+            return Err(RequestError::aborted());
+        }
+        match request_published_file(downloader, url, is_login_refused) {
             Err(err) if err.is_temporary && attempt < MAX_ATTEMPTS => {
-                thread::sleep(wait_before_retry(&err, attempt, retry_delay));
+                if is_login_refused.load(Ordering::Acquire) {
+                    return Err(RequestError::aborted());
+                }
+                thread::sleep(wait_before_retry(err.rate_limit_wait, attempt, retry_delay));
                 attempt += 1;
             }
             result => return result,
@@ -252,7 +302,7 @@ fn find_problem(
         size_bytes,
         sha256,
     } = download;
-    match published_file(downloader, url, retry_delay) {
+    match published_file(downloader, url, retry_delay, is_login_refused) {
         Ok(published) => {
             let wrong_size = (published.size_bytes != *size_bytes).then(|| {
                 format!(
@@ -267,6 +317,7 @@ fn find_problem(
             let problems: Vec<_> = wrong_size.into_iter().chain(wrong_digest).collect();
             (!problems.is_empty()).then(|| format!("{label}: {}", problems.join("; ")))
         }
+        Err(err) if err.is_aborted => Some(describe_unchecked(download)),
         Err(err) => {
             if err.is_refused_proxy_login {
                 is_login_refused.store(true, Ordering::Release);
@@ -282,7 +333,8 @@ fn find_problem(
 /// Checks every download and returns one line per failed download, in the order of `downloads`.
 ///
 /// Every download logs in to the proxy, and repeated refusals could lock the account. After a
-/// refused login no further batch starts, and its downloads are reported as not checked.
+/// refused login no further batch starts, and active sibling workers stop before their next
+/// redirect hop or retry, reporting those downloads as not checked.
 fn find_problems(
     downloader: &ModelDownloader,
     downloads: &[PinnedDownload],
@@ -479,6 +531,27 @@ fn refuse_socks5_logins(connections: usize) -> EnvProxyConfig {
     }
 }
 
+/// Replies `[5, 0xff]` (no acceptable authentication methods) to `connections` SOCKS5 clients,
+/// then closes the port. Returns the proxy settings that send every request through it.
+fn refuse_socks5_auth_methods(connections: usize) -> EnvProxyConfig {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    thread::spawn(move || {
+        for _ in 0..connections {
+            let (mut stream, _) = listener.accept().expect("accept");
+            // Version 5 with one offered method: none (0).
+            let mut greeting = [0; 3];
+            stream.read_exact(&mut greeting).expect("read greeting");
+            assert_eq!(greeting, [5, 1, 0]);
+            stream.write_all(&[5, 0xff]).expect("refuse auth methods");
+        }
+    });
+    EnvProxyConfig {
+        all: Some(format!("socks5://{addr}")),
+        ..EnvProxyConfig::default()
+    }
+}
+
 /// Proxy settings that send every host except `127.0.0.1` through the server at `proxy_url`.
 fn proxy_settings(proxy_url: &str) -> EnvProxyConfig {
     let addr = proxy_url
@@ -552,6 +625,29 @@ fn accepts_a_matching_digest_and_ignores_a_git_blob_id() {
         download("b.json", git_blob_id, 100),
     ];
     assert_eq!(find_loopback_problems(&downloads), Vec::<String>::new());
+}
+
+#[test]
+fn normalizes_uppercase_hex_linked_etag() {
+    let matching = serve(&[(
+        "200 OK",
+        "Content-Length: 100\r\nX-Linked-ETag: \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\r\n",
+    )]);
+    let mismatched = serve(&[(
+        "200 OK",
+        "Content-Length: 100\r\nX-Linked-ETag: \"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\"\r\n",
+    )]);
+    let downloads = [
+        download("ok.zip", matching, 100),
+        download("wrong.zip", mismatched, 100),
+    ];
+    assert_eq!(
+        find_loopback_problems(&downloads),
+        [format!(
+            "wrong.zip: pinned SHA-256 {PINNED_SHA256}, server reports {}",
+            "b".repeat(64)
+        )]
+    );
 }
 
 #[test]
@@ -662,6 +758,27 @@ fn reads_the_rate_limit_wait_from_the_headers() {
             vec![("RateLimit", "\"a\";r=0;t=20, \"b\";r=0;t=10")],
             Some(20),
         ),
+        (
+            vec![
+                ("RateLimit", "\"burst\";r=0;t=5"),
+                ("RateLimit", "\"resolvers\";r=0;t=243"),
+            ],
+            Some(243),
+        ),
+        (
+            vec![
+                ("RateLimit", "\"resolvers\";r=0;t=243"),
+                ("RateLimit", "\"burst\";r=0;t=5"),
+            ],
+            Some(243),
+        ),
+        (
+            vec![
+                ("RateLimit", "\"burst\";r=0"),
+                ("RateLimit", "\"resolvers\";r=0;t=243"),
+            ],
+            Some(243),
+        ),
         (vec![("Retry-After", "7")], Some(7)),
         (
             vec![("Retry-After", "soon"), ("RateLimit", "\"a\";t=5")],
@@ -676,7 +793,7 @@ fn reads_the_rate_limit_wait_from_the_headers() {
     for (pairs, seconds) in cases {
         let mut headers = ureq::http::HeaderMap::new();
         for (name, value) in &pairs {
-            headers.insert(*name, value.parse().expect("header value"));
+            headers.append(*name, value.parse().expect("header value"));
         }
         assert_eq!(
             rate_limit_wait(&headers),
@@ -688,32 +805,33 @@ fn reads_the_rate_limit_wait_from_the_headers() {
 
 #[test]
 fn takes_the_wait_from_a_rate_limit_only() {
+    let downloader = ModelDownloader::new_for_loopback_http_tests(Duration::from_secs(5));
     let wait_after = |url: String| {
-        let downloader = ModelDownloader::new_for_loopback_proxy_tests(
-            Duration::from_secs(5),
-            EnvProxyConfig::default(),
-            None,
-        );
-        let err = request_published_file(&downloader, &url).expect_err("temporary failure");
+        let err = request_published_file(&downloader, &url, &AtomicBool::new(false))
+            .expect_err("temporary failure");
         assert!(err.is_temporary);
         err.rate_limit_wait
     };
     let rate_limited = serve(&[("429 Too Many Requests", "Retry-After: 243\r\n")]);
+    let multi_rate_limit = serve(&[(
+        "429 Too Many Requests",
+        "RateLimit: \"burst\";r=0;t=5\r\nRateLimit: \"resolvers\";r=0;t=243\r\n",
+    )]);
     let unavailable = serve(&[("503 Service Unavailable", "Retry-After: 243\r\n")]);
     assert_eq!(wait_after(rate_limited), Some(Duration::from_secs(243)));
+    assert_eq!(wait_after(multi_rate_limit), Some(Duration::from_secs(243)));
     assert_eq!(wait_after(unavailable), None);
 }
 
 #[test]
 fn waits_for_the_longer_of_growing_delay_and_rate_limit() {
     let wait_seconds = |attempt, rate_limit_seconds: Option<u64>| {
-        let err = RequestError {
-            message: String::new(),
-            is_temporary: true,
-            is_refused_proxy_login: false,
-            rate_limit_wait: rate_limit_seconds.map(Duration::from_secs),
-        };
-        wait_before_retry(&err, attempt, Duration::from_secs(10)).as_secs()
+        wait_before_retry(
+            rate_limit_seconds.map(Duration::from_secs),
+            attempt,
+            Duration::from_secs(10),
+        )
+        .as_secs()
     };
     assert_eq!(wait_seconds(1, None), 10);
     assert_eq!(wait_seconds(2, None), 20);
@@ -735,6 +853,23 @@ fn retries_every_connection_failure_except_an_invalid_certificate() {
     assert!(is_temporary(std::io::ErrorKind::ConnectionReset.into()));
     // A firewall that blocks the connection.
     assert!(is_temporary(std::io::ErrorKind::PermissionDenied.into()));
+
+    for (kind, message) in [
+        (
+            std::io::ErrorKind::PermissionDenied,
+            "password authentication failed",
+        ),
+        (std::io::ErrorKind::Other, "no acceptable auth methods"),
+        (std::io::ErrorKind::InvalidInput, "invalid username"),
+        (std::io::ErrorKind::InvalidInput, "invalid password"),
+    ] {
+        let req_err = RequestError::from_ureq(
+            ureq::Error::Io(std::io::Error::new(kind, message)),
+            Some("socks5://127.0.0.1:1080"),
+        );
+        assert!(!req_err.is_temporary, "{message}");
+        assert!(req_err.is_refused_proxy_login, "{message}");
+    }
 }
 
 #[test]
@@ -810,8 +945,6 @@ fn reports_a_proxy_failure_without_credentials() {
 #[test]
 fn stops_after_a_refused_proxy_login() {
     const REFUSED: (&str, &str) = ("407 Proxy Authentication Required", "");
-    let http_proxy = proxy_settings(&serve(&[REFUSED; MAX_CONCURRENT_REQUESTS]));
-    let socks5_proxy = refuse_socks5_logins(MAX_CONCURRENT_REQUESTS);
     let downloads: Vec<_> = (0..=2 * MAX_CONCURRENT_REQUESTS)
         .map(|index| {
             download(
@@ -821,26 +954,124 @@ fn stops_after_a_refused_proxy_login() {
             )
         })
         .collect();
-    for (proxy, refusal) in [
-        (http_proxy, "HTTP 407"),
-        (socks5_proxy, SOCKS5_LOGIN_REFUSED),
+    for (single_proxy, batch_proxy, refusal) in [
+        (
+            proxy_settings(&serve(&[REFUSED])),
+            proxy_settings(&serve(&[REFUSED; MAX_CONCURRENT_REQUESTS])),
+            "HTTP 407",
+        ),
+        (
+            refuse_socks5_logins(1),
+            refuse_socks5_logins(MAX_CONCURRENT_REQUESTS),
+            "password authentication failed",
+        ),
+        (
+            refuse_socks5_auth_methods(1),
+            refuse_socks5_auth_methods(MAX_CONCURRENT_REQUESTS),
+            "no acceptable auth methods",
+        ),
     ] {
-        let problems = find_proxied_problems(&downloads, proxy);
-        // Each proxy closes its port after one login per download of the first batch, so a retry
-        // would make at least one of these downloads report a failed connection.
+        // The single-download proxy closes its port after one connection, so a retry would report
+        // a failed connection instead of the refusal.
+        let single_problems = find_proxied_problems(&downloads[..1], single_proxy);
+        assert_eq!(single_problems.len(), 1);
+        assert!(
+            single_problems[0].contains(refusal),
+            "{}",
+            single_problems[0]
+        );
+
+        let problems = find_proxied_problems(&downloads, batch_proxy);
         let (first_batch, rest) = problems.split_at(MAX_CONCURRENT_REQUESTS);
-        for problem in first_batch {
-            assert!(problem.contains(refusal), "{problem}");
+        assert!(
+            first_batch.iter().any(|problem| problem.contains(refusal)),
+            "{first_batch:?}"
+        );
+        for (item, problem) in downloads[..MAX_CONCURRENT_REQUESTS].iter().zip(first_batch) {
+            assert!(
+                problem.contains(refusal) || *problem == describe_unchecked(item),
+                "{problem}"
+            );
         }
         let unchecked: Vec<_> = downloads[MAX_CONCURRENT_REQUESTS..]
             .iter()
-            .map(|download| {
-                format!(
-                    "{}: not checked, because the proxy refused the login",
-                    download.label
-                )
-            })
+            .map(describe_unchecked)
             .collect();
         assert_eq!(rest, unchecked);
     }
+}
+
+#[test]
+fn aborts_in_flight_check_when_login_is_refused() {
+    let downloader = ModelDownloader::new_for_loopback_http_tests(Duration::from_secs(5));
+    let serve_and_flag = |status: &'static str,
+                          headers: &'static str,
+                          flag: Arc<AtomicBool>|
+     -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&requests);
+        thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                let _ = read_request(&stream);
+                counter.fetch_add(1, Ordering::SeqCst);
+                flag.store(true, Ordering::Release);
+                write_response(&mut stream, status, headers);
+            }
+        });
+        (format!("http://{addr}/archive.zip"), requests)
+    };
+
+    // Already refused before the first request: no connection is opened.
+    let already_refused = Arc::new(AtomicBool::new(true));
+    let (url, requests) = serve_and_flag(
+        "200 OK",
+        "Content-Length: 100\r\n",
+        Arc::clone(&already_refused),
+    );
+    let item = download("already-refused.zip", url, 100);
+    assert_eq!(
+        find_problem(
+            &downloader,
+            &item,
+            Duration::from_secs(60),
+            &already_refused
+        ),
+        Some(describe_unchecked(&item))
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+    // Refused before a redirect hop: hop 1 is never requested.
+    let before_redirect = Arc::new(AtomicBool::new(false));
+    let (url, requests) = serve_and_flag(
+        "302 Found",
+        "Location: /moved.zip\r\n",
+        Arc::clone(&before_redirect),
+    );
+    let item = download("redirect.zip", url, 100);
+    assert_eq!(
+        find_problem(
+            &downloader,
+            &item,
+            Duration::from_secs(60),
+            &before_redirect
+        ),
+        Some(describe_unchecked(&item))
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+    // Refused before retry sleep: returns immediately without sleeping or retrying.
+    let before_retry = Arc::new(AtomicBool::new(false));
+    let (url, requests) = serve_and_flag(
+        "503 Service Unavailable",
+        "Content-Length: 0\r\n",
+        Arc::clone(&before_retry),
+    );
+    let item = download("retry.zip", url, 100);
+    assert_eq!(
+        find_problem(&downloader, &item, Duration::from_secs(60), &before_retry),
+        Some(describe_unchecked(&item))
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
 }

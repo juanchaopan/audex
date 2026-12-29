@@ -1384,11 +1384,11 @@ mod tests {
             .filter_map(|profile| {
                 #[allow(clippy::cast_precision_loss)]
                 let actual_mib = profile.total_size_bytes() as f64 / (1024.0 * 1024.0);
-                let stated_mib = f64::from(profile.disk_size_mb);
-                // Half of the last decimal, plus a margin for the `f32` representation.
-                ((stated_mib - actual_mib).abs() > 0.051).then(|| {
+                let expected = format!("{actual_mib:.1}");
+                let stated = format!("{:.1}", profile.disk_size_mb);
+                (!profile.disk_size_mb.is_finite() || stated != expected).then(|| {
                     format!(
-                        "{}: states {stated_mib:.1}, files total {actual_mib:.2}",
+                        "{}: states {stated}, files total {actual_mib:.2} (expected {expected})",
                         profile.id
                     )
                 })
