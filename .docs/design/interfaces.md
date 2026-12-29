@@ -103,7 +103,7 @@ Worker -> Parent (`WorkerResponse`):
     - Compact **CUDA Runtime Pack** row (directly below `Execution Provider`, above `Auto-Listen VAD`):
       - Non-NVIDIA system: shows `Unavailable on non-NVIDIA GPU` + `Requires NVIDIA GPU` pill (no `Install` button).
       - NVIDIA system, driver missing: shows `NVIDIA driver >= 528.33 required (nvcuda.dll not found)` + `Import Offline Folder…` disabled / `Install` disabled.
-      - NVIDIA system, not installed: shows `Not installed (~1.50 GB download / 1.94 GB disk)` with inline license notice (`Official NuGet & NVIDIA Redist · Subject to MIT & NVIDIA CUDA / cuDNN EULAs · Never downloads automatically`) and explicit `Install` (`UiEvent::InstallCudaRuntime`) + `Import Offline Folder…` (`UiEvent::ImportCudaRuntimeOffline(PathBuf)`) buttons.
+      - NVIDIA system, not installed: shows `Not installed (~1.50 GB download / 1.94 GB disk)` with inline license notice (`Official NuGet & NVIDIA Redist (~1.50 GB download / ~1.94 GB disk) · Subject to MIT & NVIDIA CUDA / cuDNN EULAs · Never downloads automatically`) and explicit `Install` (`UiEvent::InstallCudaRuntime`) + `Import Offline Folder…` (`UiEvent::ImportCudaRuntimeOffline(PathBuf)`) buttons.
       - NVIDIA system, installing: shows active archive stage (`Downloading archive N/5 (...)` or `Extracting & verifying SHA-256...`), progress bar (`XX% · downloaded / 1.50 GB`), and `Cancel` (`UiEvent::CancelCudaRuntimeInstall`) button.
       - NVIDIA system, ready: shows `Ready (1.94 GB · ORT 1.24.4 + CUDA 12.8 / cuDNN 9)` with `Delete` (`UiEvent::DeleteCudaRuntime`) button.
       - NVIDIA system, error: shows concise inline error message with `Retry` (`UiEvent::InstallCudaRuntime`) and `Import Offline Folder…` buttons.
