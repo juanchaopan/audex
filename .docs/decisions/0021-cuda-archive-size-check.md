@@ -2,7 +2,7 @@
 
 ## Context
 
-The CUDA runtime pack installer and offline importer reject an archive whose byte size differs from the size pinned in `audex-core`, before its SHA-256 is compared. A wrong pinned size therefore makes the pack impossible to install even when the pinned SHA-256 is right. The ordinary tests cannot notice this: they run offline with synthetic archives, and a sum over all pinned sizes stays correct when individual errors cancel out. Only the official servers know the real sizes.
+The CUDA runtime pack installer and offline importer reject an archive whose byte size differs from the size pinned in `audex-core`, even when its SHA-256 matches. A wrong pinned size therefore makes both the download and the import of the official archives fail. The ordinary tests cannot notice this: they run offline with synthetic archives, and a sum over all pinned sizes stays correct when individual errors cancel out. Only the official servers know the real sizes.
 
 ## Options Compared
 
@@ -24,7 +24,7 @@ The CUDA runtime pack installer and offline importer reject an archive whose byt
 
 ## Decision
 
-1. A Rust test in `audex-inference` asks each official server for the size of every pinned CUDA archive, reading response headers only, and fails when a size differs from the pinned one or when a server reports none. Network errors are retried before they fail the check.
+1. A Rust test in `audex-inference` asks each official server for the size of every pinned CUDA archive, reading response headers only, and fails when a size differs from the pinned one or when a server reports none. It reaches the servers the way the installer does, through the same proxy settings and following redirects. Network errors are retried before they fail the check.
 2. The ordinary test commands skip it, so they stay offline. `task check-cuda-pins` runs it, and `task check` includes it.
 3. In CI it is a step in an existing required Windows job, so the required checks of the `main` ruleset cover it without a settings change.
 

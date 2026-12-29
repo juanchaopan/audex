@@ -118,7 +118,7 @@ Generated with `cargo init` / Cargo workspace manifests. Direct runtime and test
 - `ort` — ONNX Runtime Rust bindings (`load-dynamic`) with DirectML, opt-in CUDA, and CPU execution providers in `audex-inference` — MIT OR Apache-2.0
 - `rustfft` — Pure-Rust FFT for lightweight stationary microphone noise suppression in `audex-audio` and Mel filterbank/spectrogram feature extraction in `audex-inference` — MIT OR Apache-2.0
 - `serde_json` — JSON parsing and serialization for model tokenizers, catalog manifests, and worker IPC messages — MIT OR Apache-2.0
-- `ureq` — Synchronous HTTPS client (`rustls-no-provider`, `platform-verifier`, `socks-proxy`, `gzip`) isolated in `audex-inference` (`downloader` and `cuda_runtime`) for automatic `Silero VAD v6.3` setup in `Auto-listen` mode and explicit user-initiated ASR/add-on/CUDA runtime pack downloads only — MIT OR Apache-2.0
+- `ureq` — Synchronous HTTPS client (`rustls-no-provider`, `platform-verifier`, `socks-proxy`, `gzip`) isolated in `audex-inference` (`downloader` and `cuda_runtime`) for automatic `Silero VAD v6.3` setup in `Auto-listen` mode and explicit user-initiated ASR/add-on/CUDA runtime pack downloads only, plus the test-only pinned CUDA archive size check — MIT OR Apache-2.0
 - `rustls` — Modern TLS 1.2/1.3 client with `ring` crypto provider paired with `ureq` and `rustls-platform-verifier` in `audex-inference` — Apache-2.0 OR ISC OR MIT
 - `zip` — Pure-Rust ZIP archive reader (`deflate-flate2-zlib-rs`, zero C/C++ build dependencies) in `audex-inference` for allowlisted, zip-slip-safe DLL extraction of the user-initiated CUDA runtime pack archives — MIT
 - `jiff` — Local wall-clock date/time formatting for `<date> <time> <summary>.txt` filenames and `[HH:MM]` utterance timestamps — MIT OR Unlicense
@@ -267,7 +267,7 @@ No staging environment exists, so six timings are active. Public GitHub reposito
 | Commit message format & `step-check` | Yes (`commit-msg`) | — | Yes | Yes | — | Yes |
 | Type check (`rustc`), Compile & build | — | Yes | Yes | Yes (incl. `--release`) | Yes (incl. `--release`) | Yes (incl. `.zip` + `.msi`) |
 | Architecture rules (`cargo-deny bans` + workspace), Duplicate code (`jscpd`), SCA (`cargo-deny advisories`), Licenses (`cargo-deny licenses`), SAST (`CodeQL`) | — | — | Yes (excl. GitHub CodeQL) | Yes | Yes | Yes |
-| Pinned CUDA archive sizes (`task check-cuda-pins`) | — | — | Yes | Yes (step in an existing required Windows job) | Yes | Yes |
+| Pinned CUDA archive sizes (`task check-cuda-pins`) | — | — | Yes | Yes (step in `test-unit`) | Yes | Yes |
 | AI simplification, AI review (`max`), AI security review | — | — | Yes | — | — | — |
 | `pr-title` & `risk-gate` | — | — | — | Yes | — | Yes |
 | Unit tests | — | Yes | Yes | Yes | Yes | Yes |
