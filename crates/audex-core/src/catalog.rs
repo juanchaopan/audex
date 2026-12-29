@@ -894,9 +894,9 @@ const CATALOG: &[ModelProfileSpec] = &[
         speed_mode: SpeedMode::Chunked,
         speed_label: "Chunked",
         languages: "25 European + EN",
-        disk_size_mb: 639.0,
+        disk_size_mb: 639.6,
         hf_repo: "istupakov/parakeet-tdt-0.6b-v3-onnx",
-        hf_revision: "36f28a2de19134f6ff12d6fe9da639041b92ae7f",
+        hf_revision: "96a516af41686ac16739edcdf3f3292d8cab5789",
         license: "CC-BY-4.0",
         attribution_note: Some(
             "NVIDIA Parakeet-TDT 0.6B v3 is licensed under CC-BY-4.0 (attribution required).",
@@ -1375,6 +1375,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn every_catalog_profile_states_its_size_in_mib_to_one_decimal() {
+        let mismatches: Vec<_> = default_catalog()
+            .iter()
+            .filter_map(|profile| {
+                #[allow(clippy::cast_precision_loss)]
+                let actual_mib = profile.total_size_bytes() as f64 / (1024.0 * 1024.0);
+                let expected = format!("{actual_mib:.1}");
+                let stated = format!("{:.1}", profile.disk_size_mb);
+                (!profile.disk_size_mb.is_finite() || stated != expected).then(|| {
+                    format!(
+                        "{}: states {stated}, files total {actual_mib:.2} (expected {expected})",
+                        profile.id
+                    )
+                })
+            })
+            .collect();
+        assert_eq!(mismatches, Vec::<String>::new());
     }
 
     #[rstest]

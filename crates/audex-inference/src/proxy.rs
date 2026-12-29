@@ -1,7 +1,7 @@
 //! Proxy discovery, Windows `WinHTTP` integration, bypass rule evaluation, and credential redaction.
 //!
 //! Private helper through which [`crate::downloader`] picks the proxy for each request, including
-//! those of the test-only `cuda_archive_sizes` check. Never opens network connections on
+//! those of the test-only `pinned_downloads` check. Never opens network connections on
 //! construction and never logs proxy credentials.
 
 use std::fmt;

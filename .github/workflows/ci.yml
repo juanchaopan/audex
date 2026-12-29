@@ -335,9 +335,9 @@ jobs:
           TEST_SUBJECT: ${{ matrix.subject }}
         run: task "test-$env:TEST_SUBJECT"
 
-      - name: Check pinned CUDA archive sizes
+      - name: Check pinned model files and CUDA archives
         if: matrix.subject == 'unit'
-        run: task check-cuda-pins
+        run: task check-pins
 
   build-and-smoke:
     name: build-and-smoke

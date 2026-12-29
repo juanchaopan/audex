@@ -45,7 +45,7 @@
     <model files & optional external .onnx_data files...>
 ```
 
-- Active downloads write to `<file>.part` and verify SHA-256 before atomic rename to the final filename. Large multi-gigabyte external-weight artifacts (`encoder_model.onnx_data`, `decoder_model_merged.onnx_data`) are streamed and verified against their exact pinned `size_bytes` (`u64`) and `sha256` directly in the flat profile directory so ONNX Runtime resolves external weights cleanly without subdirectories.
+- Active downloads write to `<file>.part` and verify SHA-256 before atomic rename to the final filename. Large multi-gigabyte external-weight artifacts (`encoder_model.onnx_data`, `decoder_model_merged.onnx_data`) are streamed directly into the flat profile directory, rejected as soon as they exceed their pinned `size_bytes` (`u64`), and verified against their pinned `sha256`, so ONNX Runtime resolves external weights cleanly without subdirectories.
 - Canceled or failed downloads delete `.part` files immediately without touching existing installed models.
 - `Rebuild Cache` removes all subdirectories under a marked model cache directory (`%LOCALAPPDATA%\Audex\models\`) and recreates `.audex-cache-marker`. It intentionally leaves `%LOCALAPPDATA%\Audex\runtimes\cuda\` untouched so clearing model caches does not accidentally delete a CUDA runtime pack that takes a `1.50 GiB` download to restore.
 - The speaker diarization add-on retains its catalog directory ID `remote-diarization-pack` so existing user caches remain valid without re-downloading.
@@ -63,7 +63,7 @@ Disk sizes below use binary MiB (`< 1024 MiB` formatted as `MB`) and GiB (`>= 10
 | `moonshine-base-en` | Fast English (Punctuated) | Ultra-light (`<= 300 MB`) | Chunked | English | 63.6 MB | MIT | CPU |
 | `whisper-base-int8` | Multilingual 99-Lang Compact | Ultra-light (`<= 300 MB`) | Chunked | 99 languages | 75.7 MB | Apache-2.0 / MIT | CPU |
 | `parakeet-tdt-0.6b-v2-int8` | NVIDIA Parakeet-TDT 0.6B v2 | Balanced (`<= 600 MB`) | Chunked | English | 616.3 MB | CC-BY-4.0 (attribution in UI) | CPU (opt CUDA/DML) |
-| `parakeet-tdt-0.6b-v3-int8` | EU + EN High-Precision | Balanced (`<= 600 MB`) | Chunked | 25 European + EN | 639.0 MB | CC-BY-4.0 (attribution in UI) | CPU (opt CUDA/DML) |
+| `parakeet-tdt-0.6b-v3-int8` | EU + EN High-Precision | Balanced (`<= 600 MB`) | Chunked | 25 European + EN | 639.6 MB | CC-BY-4.0 (attribution in UI) | CPU (opt CUDA/DML) |
 | `whisper-base-fp32-gpu` | Multilingual 99-Lang GPU | High-accuracy (`<= 2 GB`) | Chunked | 99 languages | 279.9 MB | Apache-2.0 / MIT | DirectML Enc + CPU Dec (opt-in CUDA / CPU fallback) |
 | `canary-1b-v2-int8` | NVIDIA Canary 1B v2 | High-accuracy (`<= 2 GB`) | Chunked | English | 1001.6 MB | CC-BY-4.0 (attribution in UI) | CPU (opt CUDA/DML) |
 | `distil-whisper-large-v3.5-fp32-gpu` | Distil-Whisper Large v3.5 | Large GPU (`<= 4 GB`) | Chunked | English | 2.82 GB | MIT | DirectML Enc + CPU Dec (opt-in CUDA / CPU fallback) |
@@ -164,4 +164,4 @@ The default `.msi` and `.zip` installers bundle only `onnxruntime-directml 1.24.
 - `CudaRuntimeState`: `NotInstalled`, `Installing { stage: String, archive_index: usize, archive_count: usize, bytes_downloaded: u64, total_bytes: Option<u64> }`, `Ready { version: String, installed_bytes: u64 }`, `Error(String)`.
 - `HardwareProbeResult`: `{ adapters: Vec<GpuAdapterInfo>, has_nvidia_gpu: bool, has_nvidia_driver: bool, directml_available: bool, cuda_runtime: CudaRuntimeState }`.
 
-Last changed: #42 (2026-12-28)
+Last changed: #44 (2026-12-29)

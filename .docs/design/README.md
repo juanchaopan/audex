@@ -10,7 +10,7 @@ This directory holds the confirmed functional design, data contracts, interfaces
 
 ## Confirmed Screen Prototypes
 
-Prototype sources (`prototypes/*.html`, `prototypes/shared.css`, `prototypes/render.mjs`) are stored on scratch branch **`scratch/42-cuda-archive-sizes`** (branched from `scratch/38-gpu-detection-cuda-runtime`).
+Prototype sources (`prototypes/*.html`, `prototypes/shared.css`, `prototypes/render.mjs`) are stored on scratch branch **`scratch/44-parakeet-v3-revision`** (branched from `scratch/42-cuda-archive-sizes`).
 
 | Screen / State | Image | Viewport |
 |---|---|---|
@@ -30,4 +30,4 @@ Prototype sources (`prototypes/*.html`, `prototypes/shared.css`, `prototypes/ren
 | MSI Installer Wizard — Installing Progress | [installer-wizard-progress.png](screens/installer-wizard-progress.png) | 620×460 |
 | MSI Installer Wizard — Completed (`Launch Audex`) | [installer-wizard-complete.png](screens/installer-wizard-complete.png) | 620×460 |
 
-Last changed: #42 (2026-12-28)
+Last changed: #44 (2026-12-29)

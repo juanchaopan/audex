@@ -1,6 +1,6 @@
 //! Isolated synchronous HTTPS model downloader and zero-network offline importer.
 //!
-//! `ureq` lives exclusively in this module, apart from the test-only `cuda_archive_sizes` check,
+//! `ureq` lives exclusively in this module, apart from the test-only `pinned_downloads` check,
 //! which sends its requests through the agents built here.
 //!
 //! Under ADR 0014, automatic background downloads are strictly scoped to the pinned,
@@ -1491,7 +1491,7 @@ fn format_rustls_error(err: &rustls::Error, via: &str) -> DownloadError {
     }
 }
 
-fn find_nested_rustls_error(io_err: &std::io::Error) -> Option<&rustls::Error> {
+pub(crate) fn find_nested_rustls_error(io_err: &std::io::Error) -> Option<&rustls::Error> {
     let mut current: Option<&(dyn std::error::Error + 'static)> = io_err
         .get_ref()
         .map(|inner| inner as &(dyn std::error::Error + 'static));
