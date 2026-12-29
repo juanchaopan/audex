@@ -11,9 +11,9 @@
 //! the application's downloads do, through the same proxy settings and redirects, but sends `HEAD`
 //! requests only and never downloads a file.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -21,8 +21,8 @@ use audex_core::catalog::default_catalog;
 use audex_core::hardware::CUDA_RUNTIME_ARCHIVES;
 
 use crate::downloader::{
-    DownloadError, MAX_REDIRECTS, ModelDownloader, classify_ureq_error, is_followed_redirect,
-    resolve_redirect_url,
+    MAX_REDIRECTS, ModelDownloader, classify_ureq_error, find_nested_rustls_error,
+    is_followed_redirect, resolve_redirect_url,
 };
 use crate::proxy::EnvProxyConfig;
 
@@ -35,6 +35,11 @@ const MAX_CONCURRENT_REQUESTS: usize = 8;
 /// Longest wait a server can ask for after a rate limit: one full window of Hugging Face.
 const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(300);
 
+/// Text of the I/O error `ureq` returns when a SOCKS5 proxy refuses the username and password. Its
+/// kind, `PermissionDenied`, does not identify it: a firewall that blocks the connection causes the
+/// same kind.
+const SOCKS5_LOGIN_REFUSED: &str = "password authentication failed";
+
 /// One file the application downloads from a pinned address.
 struct PinnedDownload {
     /// Name that identifies the file in failure messages.
@@ -46,6 +51,7 @@ struct PinnedDownload {
 struct RequestError {
     message: String,
     is_temporary: bool,
+    is_refused_proxy_login: bool,
     /// Time until the rate limit resets, when the server names it.
     rate_limit_wait: Option<Duration>,
 }
@@ -55,6 +61,7 @@ impl RequestError {
         Self {
             message,
             is_temporary: false,
+            is_refused_proxy_login: false,
             rate_limit_wait: None,
         }
     }
@@ -70,14 +77,28 @@ impl RequestError {
                 | ureq::Error::ConnectionFailed
                 | ureq::Error::ConnectProxyFailed(_)
         );
-        let err = classify_ureq_error(err, proxy);
-        let is_tls_failure = matches!(err, DownloadError::Tls { .. });
-        let message = format!("request failed: {err}");
-        // Repeating a login that the proxy refuses could lock the account.
-        let is_refused_login = message.contains("HTTP 407");
+        // An untrusted certificate stays untrusted; other TLS failures can come from a broken
+        // connection or an overloaded server.
+        let is_invalid_certificate = matches!(
+            &err,
+            ureq::Error::Io(io_err) if matches!(
+                find_nested_rustls_error(io_err),
+                Some(rustls::Error::InvalidCertificate(_))
+            )
+        );
+        let is_refused_socks5_login = matches!(
+            &err,
+            ureq::Error::Io(io_err) if io_err.to_string() == SOCKS5_LOGIN_REFUSED
+        );
+        let message = format!("request failed: {}", classify_ureq_error(err, proxy));
+        let is_refused_proxy_login = is_refused_socks5_login || message.contains("HTTP 407");
         Self {
             message,
-            is_temporary: is_connection_trouble && !is_tls_failure && !is_refused_login,
+            // Repeating a login that the proxy refuses could lock the account.
+            is_temporary: is_connection_trouble
+                && !is_invalid_certificate
+                && !is_refused_proxy_login,
+            is_refused_proxy_login,
             rate_limit_wait: None,
         }
     }
@@ -131,6 +152,7 @@ fn size_from_response(response: &ureq::http::Response<ureq::Body>) -> Result<u64
         return Err(RequestError {
             message: format!("server answered HTTP {status}"),
             is_temporary: status.is_server_error() || is_rate_limited,
+            is_refused_proxy_login: false,
             rate_limit_wait: is_rate_limited
                 .then(|| rate_limit_wait(response.headers()))
                 .flatten(),
@@ -164,31 +186,37 @@ fn rate_limit_wait(headers: &ureq::http::HeaderMap) -> Option<Duration> {
         .map(|seconds| Duration::from_secs(seconds).min(MAX_RATE_LIMIT_WAIT))
 }
 
-/// Asks for the size of the file at `url`, retrying temporary failures with a growing delay, or
-/// after the wait a rate-limiting server names when that is longer.
+/// Returns the wait before the retry that follows failed attempt number `attempt`: a delay that
+/// grows with every attempt, or the wait a rate-limiting server names when that is longer.
+fn wait_before_retry(err: &RequestError, attempt: u32, retry_delay: Duration) -> Duration {
+    (retry_delay * attempt).max(err.rate_limit_wait.unwrap_or_default())
+}
+
+/// Asks for the size of the file at `url`, retrying temporary failures.
 fn published_size(
     downloader: &ModelDownloader,
     url: &str,
     retry_delay: Duration,
-) -> Result<u64, String> {
+) -> Result<u64, RequestError> {
     let mut attempt = 1;
     loop {
         match request_size(downloader, url) {
             Err(err) if err.is_temporary && attempt < MAX_ATTEMPTS => {
-                let delay = retry_delay * attempt;
-                thread::sleep(err.rate_limit_wait.map_or(delay, |wait| wait.max(delay)));
+                thread::sleep(wait_before_retry(&err, attempt, retry_delay));
                 attempt += 1;
             }
-            result => return result.map_err(|err| err.message),
+            result => return result,
         }
     }
 }
 
-/// Compares one pinned size with the published one and describes the problem, if there is one.
+/// Compares one pinned size with the published one and describes the problem, if there is one. Sets
+/// `is_login_refused` when the proxy refuses the login.
 fn find_size_problem(
     downloader: &ModelDownloader,
     download: &PinnedDownload,
     retry_delay: Duration,
+    is_login_refused: &AtomicBool,
 ) -> Option<String> {
     let PinnedDownload {
         label,
@@ -200,24 +228,41 @@ fn find_size_problem(
         Ok(published) => Some(format!(
             "{label}: pinned {size_bytes} bytes, server reports {published} bytes"
         )),
-        Err(message) => Some(format!("{label}: pinned {size_bytes} bytes, {message}")),
+        Err(err) => {
+            if err.is_refused_proxy_login {
+                is_login_refused.store(true, Ordering::Release);
+            }
+            Some(format!(
+                "{label}: pinned {size_bytes} bytes, {}",
+                err.message
+            ))
+        }
     }
 }
 
 /// Checks every download and returns one line per problem, in the order of `downloads`.
+///
+/// Every download logs in to the proxy, and repeated refusals could lock the account. After a
+/// refused login no further batch starts, and its downloads are reported as not checked.
 fn find_size_problems(
     downloader: &ModelDownloader,
     downloads: &[PinnedDownload],
     retry_delay: Duration,
 ) -> Vec<String> {
+    let is_login_refused = &AtomicBool::new(false);
     downloads
         .chunks(MAX_CONCURRENT_REQUESTS)
         .flat_map(|batch| {
+            if is_login_refused.load(Ordering::Acquire) {
+                return batch.iter().map(describe_unchecked).collect();
+            }
             thread::scope(|scope| {
                 let checks: Vec<_> = batch
                     .iter()
                     .map(|download| {
-                        scope.spawn(move || find_size_problem(downloader, download, retry_delay))
+                        scope.spawn(move || {
+                            find_size_problem(downloader, download, retry_delay, is_login_refused)
+                        })
                     })
                     .collect();
                 checks
@@ -227,6 +272,13 @@ fn find_size_problems(
             })
         })
         .collect()
+}
+
+fn describe_unchecked(download: &PinnedDownload) -> String {
+    format!(
+        "{}: not checked, because the proxy refused the login",
+        download.label
+    )
 }
 
 /// Lists every model catalog file and every CUDA runtime archive.
@@ -346,6 +398,31 @@ fn read_request(stream: &TcpStream) -> Vec<String> {
         .map(|line| line.expect("read request").to_ascii_lowercase())
         .take_while(|line| !line.is_empty())
         .collect()
+}
+
+/// Refuses the username and password of `connections` SOCKS5 clients, then closes the port. Returns
+/// the proxy settings that send every request through it.
+fn refuse_socks5_logins(connections: usize) -> EnvProxyConfig {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    thread::spawn(move || {
+        for _ in 0..connections {
+            let (mut stream, _) = listener.accept().expect("accept");
+            // Version 5 with two offered methods: username/password (2) and none (0).
+            let mut greeting = [0; 4];
+            stream.read_exact(&mut greeting).expect("read greeting");
+            assert_eq!(greeting, [5, 2, 2, 0]);
+            stream.write_all(&[5, 2]).expect("choose password login");
+            let mut login = [0; b"\x01\x05alice\x06s3cr3t".len()];
+            stream.read_exact(&mut login).expect("read login");
+            assert_eq!(&login, b"\x01\x05alice\x06s3cr3t");
+            stream.write_all(&[1, 1]).expect("refuse login");
+        }
+    });
+    EnvProxyConfig {
+        all: Some(format!("socks5://alice:s3cr3t@{addr}")),
+        ..EnvProxyConfig::default()
+    }
 }
 
 /// Proxy settings that send every host except `127.0.0.1` through the server at `proxy_url`.
@@ -523,12 +600,36 @@ fn takes_the_wait_from_a_rate_limit_only() {
 }
 
 #[test]
-fn treats_tls_failures_as_permanent() {
+fn waits_for_the_longer_of_growing_delay_and_rate_limit() {
+    let wait_seconds = |attempt, rate_limit_seconds: Option<u64>| {
+        let err = RequestError {
+            message: String::new(),
+            is_temporary: true,
+            is_refused_proxy_login: false,
+            rate_limit_wait: rate_limit_seconds.map(Duration::from_secs),
+        };
+        wait_before_retry(&err, attempt, Duration::from_secs(10)).as_secs()
+    };
+    assert_eq!(wait_seconds(1, None), 10);
+    assert_eq!(wait_seconds(2, None), 20);
+    assert_eq!(wait_seconds(2, Some(243)), 243);
+    assert_eq!(wait_seconds(2, Some(15)), 20);
+}
+
+#[test]
+fn retries_every_connection_failure_except_an_invalid_certificate() {
     let is_temporary =
         |err: std::io::Error| RequestError::from_ureq(ureq::Error::Io(err), None).is_temporary;
     let untrusted = rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer);
+    let alert = rustls::Error::AlertReceived(rustls::AlertDescription::InternalError);
     assert!(!is_temporary(std::io::Error::other(untrusted)));
+    assert!(is_temporary(std::io::Error::other(alert)));
+    assert!(is_temporary(std::io::Error::other(
+        rustls::Error::DecryptError
+    )));
     assert!(is_temporary(std::io::ErrorKind::ConnectionReset.into()));
+    // A firewall that blocks the connection.
+    assert!(is_temporary(std::io::ErrorKind::PermissionDenied.into()));
 }
 
 #[test]
@@ -602,13 +703,39 @@ fn reports_a_proxy_failure_without_credentials() {
 }
 
 #[test]
-fn reports_a_refused_proxy_login_without_retrying() {
-    // A retry would find the port closed and report a failed connection instead of the refusal.
-    let proxy = proxy_settings(&serve(&[("407 Proxy Authentication Required", "")]));
-    let problems = find_proxied_problems(
-        &[download("a.zip", "http://localhost:9/archive.zip", 100)],
-        proxy,
-    );
-    assert_eq!(problems.len(), 1);
-    assert!(problems[0].contains("HTTP 407"), "{}", problems[0]);
+fn stops_after_a_refused_proxy_login() {
+    const REFUSED: (&str, &str) = ("407 Proxy Authentication Required", "");
+    let http_proxy = proxy_settings(&serve(&[REFUSED; MAX_CONCURRENT_REQUESTS]));
+    let socks5_proxy = refuse_socks5_logins(MAX_CONCURRENT_REQUESTS);
+    let downloads: Vec<_> = (0..=2 * MAX_CONCURRENT_REQUESTS)
+        .map(|index| {
+            download(
+                &format!("{index}.zip"),
+                "http://localhost:9/archive.zip",
+                100,
+            )
+        })
+        .collect();
+    for (proxy, refusal) in [
+        (http_proxy, "HTTP 407"),
+        (socks5_proxy, SOCKS5_LOGIN_REFUSED),
+    ] {
+        let problems = find_proxied_problems(&downloads, proxy);
+        // Each proxy closes its port after one login per download of the first batch, so a retry
+        // would make at least one of these downloads report a failed connection.
+        let (first_batch, rest) = problems.split_at(MAX_CONCURRENT_REQUESTS);
+        for problem in first_batch {
+            assert!(problem.contains(refusal), "{problem}");
+        }
+        let unchecked: Vec<_> = downloads[MAX_CONCURRENT_REQUESTS..]
+            .iter()
+            .map(|download| {
+                format!(
+                    "{}: not checked, because the proxy refused the login",
+                    download.label
+                )
+            })
+            .collect();
+        assert_eq!(rest, unchecked);
+    }
 }

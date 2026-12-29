@@ -1491,7 +1491,7 @@ fn format_rustls_error(err: &rustls::Error, via: &str) -> DownloadError {
     }
 }
 
-fn find_nested_rustls_error(io_err: &std::io::Error) -> Option<&rustls::Error> {
+pub(crate) fn find_nested_rustls_error(io_err: &std::io::Error) -> Option<&rustls::Error> {
     let mut current: Option<&(dyn std::error::Error + 'static)> = io_err
         .get_ref()
         .map(|inner| inner as &(dyn std::error::Error + 'static));
