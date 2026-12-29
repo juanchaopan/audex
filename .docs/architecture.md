@@ -118,7 +118,7 @@ Generated with `cargo init` / Cargo workspace manifests. Direct runtime and test
 - `ort` — ONNX Runtime Rust bindings (`load-dynamic`) with DirectML, opt-in CUDA, and CPU execution providers in `audex-inference` — MIT OR Apache-2.0
 - `rustfft` — Pure-Rust FFT for lightweight stationary microphone noise suppression in `audex-audio` and Mel filterbank/spectrogram feature extraction in `audex-inference` — MIT OR Apache-2.0
 - `serde_json` — JSON parsing and serialization for model tokenizers, catalog manifests, and worker IPC messages — MIT OR Apache-2.0
-- `ureq` — Synchronous HTTPS client (`rustls-no-provider`, `platform-verifier`, `socks-proxy`, `gzip`) isolated in `audex-inference` (`downloader` and `cuda_runtime`) for automatic `Silero VAD v6.3` setup in `Auto-listen` mode and explicit user-initiated ASR/add-on/CUDA runtime pack downloads only, plus the test-only pinned CUDA archive size check — MIT OR Apache-2.0
+- `ureq` — Synchronous HTTPS client (`rustls-no-provider`, `platform-verifier`, `socks-proxy`, `gzip`) isolated in `audex-inference` (`downloader` and `cuda_runtime`) for automatic `Silero VAD v6.3` setup in `Auto-listen` mode and explicit user-initiated ASR/add-on/CUDA runtime pack downloads only, plus the test-only pinned download check — MIT OR Apache-2.0
 - `rustls` — Modern TLS 1.2/1.3 client with `ring` crypto provider paired with `ureq` and `rustls-platform-verifier` in `audex-inference` — Apache-2.0 OR ISC OR MIT
 - `zip` — Pure-Rust ZIP archive reader (`deflate-flate2-zlib-rs`, zero C/C++ build dependencies) in `audex-inference` for allowlisted, zip-slip-safe DLL extraction of the user-initiated CUDA runtime pack archives — MIT
 - `jiff` — Local wall-clock date/time formatting for `<date> <time> <summary>.txt` filenames and `[HH:MM]` utterance timestamps — MIT OR Unlicense
@@ -221,7 +221,7 @@ Git hooks are managed via native Git `core.hooksPath` pointing to `.githooks/` (
 | Secret leaks | `gitleaks` + GitHub native secret scanning & push protection | Runs locally on staged files and in CI. |
 | Licenses | `cargo-deny licenses` | Enforces permissive OSI license allowlist (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `MPL-2.0`, `Zlib`, `Unicode-3.0`, `CC0-1.0`, `OpenSSL`). |
 | Container & deployment config | Skipped for containers/IaC (no Docker/cloud infra); `actionlint` + `zizmor` for `.github/workflows/*.yml` | Validates GitHub Actions syntax, shell scripts, and workflow security. |
-| Pinned CUDA archive sizes | Rust network test in `audex-inference` (`task check-cuda-pins`) | Compares every pinned CUDA runtime pack archive size with the size its official server reports, reading response headers only and retrying on network errors. Skipped by the ordinary test commands, which stay offline. |
+| Pinned downloads | Rust network test in `audex-inference` (`task check-pins`) | Checks that the server serves every pinned model catalog file and CUDA runtime pack archive with exactly the pinned size, reading response headers only and retrying on temporary failures. Skipped by the ordinary test commands, which stay offline. |
 | Commit message format | `scripts/check-commit-msg.ps1` (Conventional Commits + `#N` issue reference + commit type matches branch) | Enforced in `commit-msg` hook and PR CI (`pr-title` / commit check). |
 | Step check | `scripts/check-step.ps1` (`Step: <step>` trailer validated against changed file paths) | Enforced in `commit-msg` hook and PR CI (`step-check`). |
 | Document format | `rumdl` | Pure Rust Markdown linter compatible with markdownlint rules; covers `.docs/**/*.md` and root `*.md`. |
@@ -267,7 +267,7 @@ No staging environment exists, so six timings are active. Public GitHub reposito
 | Commit message format & `step-check` | Yes (`commit-msg`) | — | Yes | Yes | — | Yes |
 | Type check (`rustc`), Compile & build | — | Yes | Yes | Yes (incl. `--release`) | Yes (incl. `--release`) | Yes (incl. `.zip` + `.msi`) |
 | Architecture rules (`cargo-deny bans` + workspace), Duplicate code (`jscpd`), SCA (`cargo-deny advisories`), Licenses (`cargo-deny licenses`), SAST (`CodeQL`) | — | — | Yes (excl. GitHub CodeQL) | Yes | Yes | Yes |
-| Pinned CUDA archive sizes (`task check-cuda-pins`) | — | — | Yes | Yes (step in `test-unit`) | Yes | Yes |
+| Pinned downloads (`task check-pins`) | — | — | Yes | Yes (step in `test-unit`) | Yes | Yes |
 | AI simplification, AI review (`max`), AI security review | — | — | Yes | — | — | — |
 | `pr-title` & `risk-gate` | — | — | — | Yes | — | Yes |
 | Unit tests | — | Yes | Yes | Yes | Yes | Yes |
@@ -319,4 +319,4 @@ No staging environment exists, so six timings are active. Public GitHub reposito
 - **Custom secrets**: None required (no CI AI reviewer API key, no cloud deployment credentials, no external test accounts). Built-in `GITHUB_TOKEN` with least-privilege job permissions handles PR risk labeling, `risk-gate`, CodeQL SARIF upload, and GitHub Releases asset publishing.
 - **External test accounts**: None.
 
-Last changed: #42 (2026-12-28)
+Last changed: #44 (2026-12-29)
